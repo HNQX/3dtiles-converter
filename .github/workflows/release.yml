@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pack
+        run: |
+          zip -r "3dtiles-converter-${{ github.ref_name }}-win64.zip" . \
+            -x ".git/*" ".github/*" ".gitattributes" ".gitignore" "*.zip" \
+               "input/*" "output/*"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "3dtiles-converter ${{ github.ref_name }}" \
+            --generate-notes \
+            3dtiles-converter-*.zip
