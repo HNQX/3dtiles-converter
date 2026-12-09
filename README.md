@@ -11,12 +11,29 @@
 图形界面（推荐）：双击 `启动界面.bat`，选输入类型（SHP / OSGB）与输入，填输出目录，
 点「开始转换」。
 
+Docker 一键部署（Alpine，转 SHP 白模）：
+
+```bash
+git clone https://github.com/HNQX/3dtiles-converter.git
+cd 3dtiles-converter
+docker compose up -d --build     # 打开 http://127.0.0.1:8000/
+```
+
+只有一个挂载点 `./data` ↔ 容器 `/data`：SHP 丢进 `data\`，页面里填 `/data/建筑.shp`，
+输出填 `/data/out/名字`，产物直接落在宿主机的 `data\out\名字`，托管方式随你。容器里没有
+Windows 的 `_3dtile.exe`，走内置纯 Python 引擎，**只做 SHP 白模**；OSGB / GLB 请用
+Windows 便携包。
+
+网页界面不只有 Docker 能用：双击 `启动Web服务.bat`（或图形界面右下角「Web 界面」按钮）
+在本机 `http://127.0.0.1:8765/` 起同一个页面。页面没有鉴权，默认只绑 127.0.0.1。
+
 命令行方式：
 
 ```bash
-pip install numpy rasterio pyshp pyproj   # 首次使用
+pip install -r requirements.txt   # 或 pip install numpy rasterio pyshp pyproj
 python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名
 python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
+python build_3dtiles.py --shp "建筑.shp" --out "输出目录" --engine native   # 不调 _3dtile.exe
 ```
 
 SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 正常高，用
@@ -31,7 +48,7 @@ SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 �
 
 `bin\` 内的 `_3dtile.exe` 与依赖 DLL 为 [fanvanzh/3dtiles](https://github.com/fanvanzh/3dtiles)（MIT）
 及 GDAL、PROJ、OpenSceneGraph 等开源组件的编译产物，版权归原作者所有；
-纠偏脚本、图形界面与 geoid_offset.py 为本包新增。
+纠偏脚本、图形界面、Web 界面、纯 Python 写出引擎与 geoid_offset.py 为本包新增。
 
 ## 更新发布
 
@@ -43,4 +60,5 @@ git push origin v1.0.1
 ```
 
 打包逻辑见 [.github/workflows/release.yml](.github/workflows/release.yml)（排除 .git、
-input/output 内容等仓库文件，产出 `3dtiles-converter-<tag>-win64.zip` 附加到 Release）。
+Docker 相关文件、input/output 内容等，产出 `3dtiles-converter-<tag>-win64.zip` 附加到
+Release）。镜像不进 zip，克隆仓库后 `docker compose up -d --build` 本地构建。

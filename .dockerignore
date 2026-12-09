@@ -1,0 +1,17 @@
+# 构建上下文只用到根目录的几个 .py 和 data/ 下的 Geoid 栅格，其余一律排除，
+# 否则每次 build 都要把 98 MB 的 Windows 转换器 DLL 传给 daemon。
+bin
+input
+output
+.git
+.github
+__pycache__
+Dockerfile
+docker-compose.yml
+.dockerignore
+*.pyc
+*.zip
+*.log
+*.md
+rel.json
+asset_url.txt

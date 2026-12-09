@@ -1,0 +1,236 @@
+"""界面字段 -> build_3dtiles.py 命令行的共用拼装。
+
+tkinter GUI 与 web_gui 都用这里，所以本模块只依赖标准库：容器镜像里没有 tkinter，
+也不该因为要拼一条命令行而把 GUI 拖进来。
+"""
+
+import os
+import sys
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(BASE, "build_3dtiles.py")
+GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
+TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
+ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
+
+# 转换器默认位置：便携包布局优先，最后回退旧安装位置
+BAT_CANDIDATES = [
+    os.path.join(BASE, "bin", "convert-shp.bat"),
+    os.path.join(BASE, "convert-shp.bat"),
+    r"C:\Users\WORK\Documents\tools\3dtiles-release\convert-shp.bat",
+]
+
+
+def default_bat():
+    for p in BAT_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return BAT_CANDIDATES[0]
+
+
+def tool_ready(bat=None):
+    """Windows 转换器是否可用：bat 与它旁边的 _3dtile.exe 都得在。
+
+    Linux/容器里没有这套二进制（上游只发 Windows 包），SHP 路线改走 shp_tiles 的
+    纯 Python 写出器。
+    """
+    bat = bat or default_bat()
+    if not bat or os.name != "nt" or not os.path.exists(bat):
+        return False
+    return os.path.exists(os.path.join(os.path.dirname(os.path.abspath(bat)), "_3dtile.exe"))
+
+# 两种界面都从这份默认值起步，字段名保持一致
+FIELDS = {
+    "mode": "shp",
+    "shp": "",
+    "osgb": "",
+    "out": "",
+    "height_field": "Height",
+    "dem": "",
+    "geoid": "",
+    "margin": "5",
+    "bbox": "",
+    "limit": "",
+    "name": "",
+    "work": "",
+    "bat": "",
+    "tool_args": TOOL_ARGS["shp"],
+    "engine": "auto",
+    "tile_size": "256",
+    "no_convert": False,
+    "no_geo_fix": False,
+}
+
+
+def spec(**over):
+    v = dict(FIELDS)
+    v.update(over)
+    return v
+
+
+def text(v, key):
+    return str(v.get(key, "") or "").strip()
+
+
+def sync_height(tool_args, height_field):
+    """附加参数里的 --height 一律剔除，换成与高度字段一致的值，避免两处不同步。"""
+    parts = tool_args.split()
+    rest = []
+    i = 0
+    while i < len(parts):
+        if parts[i] in ("--height", "--height-field"):
+            i += 2 if i + 1 < len(parts) else 1
+            continue
+        rest.append(parts[i])
+        i += 1
+    return f"--height {height_field} " + " ".join(rest)
+
+
+def count_b3dm(root_dir):
+    n = 0
+    if root_dir and os.path.isdir(root_dir):
+        for _, _, files in os.walk(root_dir):
+            n += sum(1 for f in files if f.lower().endswith(".b3dm"))
+    return n
+
+
+def append_common(args, v, errors, height_field=None):
+    """两种输入都有的转换器路径与附加参数。"""
+    bat = text(v, "bat")
+    engine = text(v, "engine") or "auto"
+    if bat:
+        if not os.path.exists(bat):
+            if engine == "tool":
+                errors.append(f"找不到转换器：{bat}")
+            else:
+                print(f"提示：转换器 {bat} 不存在，交给脚本按 --engine 判断")
+        else:
+            args += ["--bat", bat]
+    elif engine == "tool":
+        errors.append("选了 Windows 转换器但没填转换器路径")
+    tool_args = text(v, "tool_args")
+    if engine == "native":
+        tool_args = ""  # 没有外部工具可传参，留着只会让人以为生效了
+    if height_field and tool_args:
+        tool_args = sync_height(tool_args, height_field)
+    if tool_args:
+        # 值可能以 - 开头（如 --enable-simplify），必须用 --tool-args= 形式，
+        # 否则 argparse 会把它当成新的选项而报「expected one argument」。
+        args += [f"--tool-args={tool_args}"]
+
+
+def build_command(v):
+    """界面字段 -> 子进程命令行；返回 (args, 错误信息)，出错时 args 为 None。"""
+    errors = []
+    out = text(v, "out")
+    if not out:
+        errors.append("请填写输出目录")
+    if text(v, "mode") == "osgb":
+        return build_osgb_command(v, out, errors)
+
+    shp = text(v, "shp")
+    if not shp:
+        errors.append("请选择输入 SHP")
+    elif not os.path.exists(shp):
+        errors.append(f"找不到输入 SHP：{shp}")
+    if errors:
+        return None, "\n".join(errors)
+
+    hf = text(v, "height_field") or "Height"
+    args = [sys.executable, "-u", SCRIPT,
+            "--shp", shp, "--out", out, "--height-field", hf]
+
+    dem = text(v, "dem")
+    if dem:
+        if not os.path.exists(dem):
+            errors.append(f"找不到 DEM 文件：{dem}")
+        args += ["--dem", dem]
+    _append_numbers(args, v, errors)
+
+    name = text(v, "name")
+    if name:
+        args += ["--name", name]
+    work = text(v, "work")
+    if work:
+        args += ["--work", work]
+
+    engine = text(v, "engine") or "auto"
+    args += ["--engine", engine]
+    if engine == "native":
+        try:
+            tsz = float(text(v, "tile_size") or "256")
+            if tsz <= 0:
+                raise ValueError
+            args += ["--tile-size", str(tsz)]
+        except ValueError:
+            errors.append("瓦片边长必须是正数（米）")
+    append_common(args, v, errors, height_field=hf)
+    if v.get("no_convert"):
+        args.append("--no-convert")
+
+    if errors:
+        return None, "\n".join(errors)
+    return args, None
+
+
+def _append_numbers(args, v, errors):
+    """SHP 模式里要转成数字的几个字段。"""
+    geoid = text(v, "geoid")
+    if geoid:
+        try:
+            args += ["--geoid-offset", str(float(geoid))]
+        except ValueError:
+            errors.append("高程基准偏移必须是数字，例如 -22")
+    margin = text(v, "margin") or "5"
+    try:
+        args += ["--margin", str(float(margin))]
+    except ValueError:
+        errors.append("高度安全余量必须是数字")
+    bbox = text(v, "bbox")
+    if bbox:
+        parts = [p.strip() for p in bbox.split(",")]
+        try:
+            nums = [float(p) for p in parts]
+            if len(nums) != 4:
+                raise ValueError
+            args += ["--bbox", ",".join(parts)]
+        except ValueError:
+            errors.append("bbox 需要 4 个数字：minx,miny,maxx,maxy")
+    limit = text(v, "limit")
+    if limit:
+        try:
+            n = int(limit)
+            if n <= 0:
+                raise ValueError
+            args += ["--limit", str(n)]
+        except ValueError:
+            errors.append("要素上限必须是正整数")
+
+
+def build_osgb_command(v, out, errors):
+    """OSGB 倾斜摄影模式的命令行：只有 Windows 转换器一条路。"""
+    src = text(v, "osgb")
+    if not src:
+        errors.append("请选择 OSGB 成果目录")
+    elif not os.path.isdir(src):
+        errors.append(f"找不到 OSGB 目录：{src}")
+    elif not os.path.isdir(os.path.join(src, "Data")):
+        errors.append(f"{src} 下没有 Data 目录，不是标准 OSGB 成果")
+    if errors:
+        return None, "\n".join(errors)
+    if text(v, "engine") == "native":
+        errors.append("OSGB 是实景网格，纯 Python 引擎做不了，请用 Windows 转换器")
+
+    args = [sys.executable, "-u", SCRIPT, "--osgb", src, "--out", out]
+    geoid = text(v, "geoid")
+    if geoid:
+        try:
+            args += ["--geoid-offset", str(float(geoid))]
+        except ValueError:
+            errors.append("高程基准偏移必须是数字，例如 -4.58")
+    append_common(args, v, errors)
+    if v.get("no_geo_fix"):
+        args.append("--no-geo-fix")
+    if errors:
+        return None, "\n".join(errors)
+    return args, None

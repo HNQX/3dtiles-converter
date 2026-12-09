@@ -1,0 +1,409 @@
+"""Web 界面：浏览器里操作 build_3dtiles.py，字段与 tkinter GUI 共用 task_spec.py。
+
+Windows：GUI 里点「Web 界面」或双击 启动Web服务.bat。
+容器：镜像的入口就是本脚本（--host 0.0.0.0 --port 8000）。
+只用标准库，没有鉴权，所以默认只监听 127.0.0.1；要对外服务请自己放到反代后面。
+
+用法: python web_gui.py [--host 127.0.0.1] [--port 8765]
+"""
+
+import argparse
+import collections
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import task_spec
+from task_spec import BASE, GEOID_TOOL, SCRIPT, build_command, count_b3dm
+
+MAX_LOG = 800
+STATE = {
+    "running": False,
+    "code": None,
+    "cancelled": False,
+    "phase": "idle",
+    "started": 0.0,
+    "out": "",
+    "tiles": 0,
+}
+LOG = collections.deque(maxlen=MAX_LOG)
+LOG_SEQ = [0]
+LOCK = threading.Lock()
+PROC = [None]
+
+PHASE_TEXT = {"idle": "空闲", "scan": "读 metadata.xml", "prep": "预处理", "convert": "转换",
+              "patch": "写回纠偏矩阵", "wrap": "收尾", "done": "结束", "failed": "失败",
+              "cancelled": "已取消"}
+
+
+def log_line(line):
+    with LOCK:
+        LOG_SEQ[0] += 1
+        LOG.append({"i": LOG_SEQ[0], "text": line})
+    # 阶段标记来自 build_3dtiles.py 的固定输出行；转换器 exe 主阶段几乎没输出
+    if line.startswith("运行:"):
+        STATE["phase"] = "convert"
+    elif line.startswith("OSGB 原点") or line.startswith("OSGB SRS"):
+        STATE["phase"] = "scan"
+    elif line.startswith("纠偏：") or line.startswith("工具实际原点") or line.startswith("根 transform"):
+        STATE["phase"] = "patch"
+    elif line.startswith("完成"):
+        STATE["phase"] = "wrap"
+
+
+def _drain(proc):
+    for raw in proc.stdout:
+        line = raw.rstrip(b"\r\n")
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError:
+            text = line.decode("gbk", errors="replace")
+        log_line(text)
+    code = proc.wait()
+    with LOCK:
+        STATE["running"] = False
+        STATE["code"] = code
+        STATE["phase"] = ("cancelled" if STATE["cancelled"]
+                          else "done" if code == 0 else "failed")
+
+
+def start(fields):
+    args, err = build_command(fields)
+    if err:
+        return None, err
+    with LOCK:
+        if STATE["running"]:
+            return None, "已有任务在运行，请先取消或等它结束"
+        STATE.update(running=True, code=None, cancelled=False, phase="prep",
+                     started=time.time(), out=task_spec.text(fields, "out"), tiles=0)
+        LOG.clear()
+        LOG_SEQ[0] = 0
+    log_line("$ " + " ".join(a if " " not in a else f'"{a}"' for a in args))
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            cwd=BASE, env=env)
+    PROC[0] = proc
+    threading.Thread(target=_drain, args=(proc,), daemon=True).start()
+    return True, None
+
+
+def cancel():
+    with LOCK:
+        if not STATE["running"]:
+            return "没有正在运行的任务"
+        STATE["cancelled"] = True
+    proc = PROC[0]
+    if proc and proc.poll() is None:
+        proc.kill()
+    return None
+
+
+def state(since):
+    with LOCK:
+        lines = [dict(e) for e in LOG if e["i"] > since]
+        if STATE["running"] and STATE["phase"] == "convert":
+            STATE["tiles"] = count_b3dm(STATE["out"])
+        info = {
+            "running": STATE["running"],
+            "code": STATE["code"],
+            "phase": STATE["phase"],
+            "phaseText": PHASE_TEXT.get(STATE["phase"], STATE["phase"]),
+            "elapsed": int(time.time() - STATE["started"]) if STATE["running"] else 0,
+            "out": STATE["out"],
+            "tiles": STATE["tiles"],
+            "seq": LOG_SEQ[0],
+            "log": lines,
+        }
+    return info
+
+
+def info():
+    tool = task_spec.tool_ready()
+    return {
+        "python": sys.version.split()[0],
+        "os": os.name,
+        "base": BASE,
+        "toolReady": tool,
+        "toolPath": task_spec.default_bat() if tool else "",
+        "hasTk": _has_tk(),
+        "fields": task_spec.FIELDS,
+    }
+
+
+def _has_tk():
+    try:
+        import tkinter  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def geoid(fields):
+    """跑 geoid_offset.py，把建议偏移原样返回给页面。"""
+    args = [sys.executable, "-u", GEOID_TOOL]
+    for key, flag in (("shp", "--shp"), ("osgb", "--osgb"), ("lon", "--lon"), ("lat", "--lat")):
+        val = str(fields.get(key, "") or "").strip()
+        if val:
+            args += [flag, val]
+    if len(args) == 3:
+        return None, "至少给出 SHP 路径、OSGB 目录或经纬度"
+    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       cwd=BASE, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    out = (p.stdout or "") + (p.stderr or "")
+    val = None
+    for line in out.splitlines():
+        if line.startswith("OFFSET="):
+            val = line.split("=", 1)[1].strip()
+    if p.returncode != 0 or val is None:
+        return None, out.strip() or "查询失败"
+    return {"offset": val, "log": out.strip()}, None
+
+
+PAGE = """<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SHP / OSGB → 3D Tiles 转换</title>
+<style>
+:root{--fg:#1c1e21;--mut:#6b7280;--bd:#d5d9de;--bg:#f5f6f8;--ac:#1f6feb}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;color:var(--fg);background:var(--bg)}
+.wrap{max-width:1000px;margin:0 auto;padding:18px}
+h1{font-size:18px;margin:0 0 4px}
+.sub{color:var(--mut);font-size:12px;margin-bottom:14px}
+.card{background:#fff;border:1px solid var(--bd);border-radius:8px;padding:14px;margin-bottom:12px}
+.card h2{font-size:13px;margin:0 0 10px;color:var(--mut);font-weight:600;letter-spacing:.04em}
+label{display:block;color:var(--mut);font-size:12px;margin-bottom:3px}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+input[type=text],select{width:100%;padding:6px 8px;border:1px solid var(--bd);border-radius:5px;font:inherit;background:#fff}
+input[disabled],select[disabled]{background:#eef0f2;color:#9aa1a9}
+.field{margin-bottom:10px}
+.hint{font-size:11px;color:var(--mut);margin-top:2px}
+.btns{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button{font:inherit;padding:7px 14px;border-radius:5px;border:1px solid var(--bd);background:#fff;cursor:pointer}
+button.primary{background:var(--ac);border-color:var(--ac);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+.bar{height:4px;background:#e5e7eb;border-radius:2px;overflow:hidden;margin:10px 0 4px}
+.bar i{display:block;height:100%;background:var(--ac);width:0;transition:width .4s}
+#status{font-size:12px;color:var(--mut)}
+pre{background:#12141a;color:#d5d9de;border-radius:6px;padding:10px;height:340px;overflow:auto;
+font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:break-all;margin:10px 0 0}
+.err{color:#ff8f8f}.ok{color:#8fd18a}
+.chk{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--fg)}
+.chk input{margin:0}
+.hidden{display:none}
+</style></head><body><div class="wrap">
+<h1>SHP / OSGB → 3D Tiles 纠偏转换</h1>
+<div class="sub" id="env">读取环境信息…</div>
+
+<div class="card">
+  <h2>基本参数</h2>
+  <div class="field"><label>输入类型</label><div class="btns">
+    <label class="chk"><input type="radio" name="mode" value="shp" checked> 建筑轮廓 SHP</label>
+    <label class="chk"><input type="radio" name="mode" value="osgb"> 倾斜摄影 OSGB</label>
+  </div></div>
+  <div class="row">
+    <div class="field shp-only"><label>输入 SHP（.shp 完整路径）</label><input type="text" id="shp"><div class="hint">容器里填挂载进来的路径，如 /in/buildings.shp</div></div>
+    <div class="field osgb-only hidden"><label>OSGB 成果目录</label><input type="text" id="osgb"><div class="hint">需含 Data\\ 与 metadata.xml</div></div>
+    <div class="field"><label>输出目录</label><input type="text" id="out"><div class="hint">产物 tileset.json 所在目录</div></div>
+  </div>
+  <div class="row">
+    <div class="field shp-only"><label>高度字段</label><input type="text" id="height_field" value="Height"></div>
+    <div class="field shp-only"><label>DEM GeoTIFF（可选）</label><input type="text" id="dem"><div class="hint">留空则楼底贴椭球面</div></div>
+    <div class="field"><label>高程基准偏移(m)</label>
+      <div class="btns"><input type="text" id="geoid" style="flex:1"><button id="geoidBtn" type="button">自动计算</button></div>
+      <div class="hint">EGM2008 高程异常；1985 基准 DEM / OSGB 成果才需要</div></div>
+    <div class="field shp-only"><label>高度安全余量(m)</label><input type="text" id="margin" value="5"></div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>高级参数</h2>
+  <div class="row">
+    <div class="field shp-only"><label>范围 bbox</label><input type="text" id="bbox" placeholder="minx,miny,maxx,maxy"></div>
+    <div class="field shp-only"><label>要素上限</label><input type="text" id="limit" placeholder="试跑用，留空为全部"></div>
+    <div class="field shp-only"><label>转换引擎</label><select id="engine">
+      <option value="auto">自动（有转换器就用）</option>
+      <option value="tool">Windows 转换器 _3dtile.exe</option>
+      <option value="native">纯 Python 写出（跨平台）</option>
+    </select></div>
+    <div class="field shp-only"><label>瓦片边长(m)</label><input type="text" id="tile_size" value="256"><div class="hint">仅「纯 Python」引擎使用</div></div>
+    <div class="field"><label>转换器路径</label><input type="text" id="bat"><div class="hint">留空则用脚本旁 bin\\convert-shp.bat</div></div>
+    <div class="field"><label>工具附加参数</label><input type="text" id="tool_args" value="--enable-lod --enable-simplify"><div class="hint">--height 由高度字段同步；native 引擎忽略此项</div></div>
+    <div class="field shp-only"><label>中间 SHP 名</label><input type="text" id="name"></div>
+    <div class="field shp-only"><label>中间目录</label><input type="text" id="work"></div>
+  </div>
+  <div class="btns">
+    <label class="chk shp-only"><input type="checkbox" id="no_convert"> 只预处理不转换</label>
+    <label class="chk osgb-only hidden"><input type="checkbox" id="no_geo_fix"> 不纠偏，直接用工具结果</label>
+  </div>
+</div>
+
+<div class="card">
+  <div class="btns">
+    <button class="primary" id="start" type="button">开始转换</button>
+    <button id="cancel" type="button" disabled>取消</button>
+    <span id="status">就绪</span>
+  </div>
+  <div class="bar"><i id="bar"></i></div>
+  <pre id="log"></pre>
+</div>
+</div>
+<script>
+let seq=0, polling=null, cfg={};
+const $=id=>document.getElementById(id);
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size"];
+function fields(){
+  const v={mode:document.querySelector('input[name=mode]:checked').value};
+  names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
+  v.no_convert=$("no_convert").checked; v.no_geo_fix=$("no_geo_fix").checked;
+  return v;
+}
+function applyMode(){
+  const m=fields().mode;
+  document.querySelectorAll(".shp-only").forEach(e=>e.classList.toggle("hidden",m!=="shp"));
+  document.querySelectorAll(".osgb-only").forEach(e=>e.classList.toggle("hidden",m!=="osgb"));
+  if(!$("out").value){
+    const src=m==="shp"?$("shp").value:$("osgb").value;
+    if(src)$("out").value=src.replace(/[\\\\/][^\\\\/]*$/,"")+"/out_"+(src.split(/[\\\\/]/).pop()||"tile").replace(/\\.\\w+$/,"");
+  }
+}
+async function jget(u){const r=await fetch(u);return r.json();}
+async function jpost(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});return r.json();}
+function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
+function paint(lines){
+  const box=$("log");const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+  let html="";
+  lines.forEach(l=>{const w=["失败","错误","找不到","Traceback","Error","ERROR"].some(x=>l.text.includes(x));
+    html+=(w?'<span class="err">':l.text.startsWith("[完成")?'<span class="ok">':'')
+      +esc(l.text).replace(/\\n/g,"<br>")+((w||l.text.startsWith("[完成"))?"</span>":"")+"\\n";});
+  box.innerHTML+=html;
+  if(atBottom)box.scrollTop=box.scrollHeight;
+}
+async function poll(){
+  const s=await jget("/api/state?since="+seq);
+  seq=s.seq; paint(s.log);
+  const busy=s.running;
+  $("start").disabled=busy; $("cancel").disabled=!busy;
+  $("bar").style.width=busy?"":(s.code===0?"100%":"0");
+  let t=s.phaseText;
+  if(busy){const mm=String(Math.floor(s.elapsed/60)).padStart(2,"0"),ss=String(s.elapsed%60).padStart(2,"0");
+    t+="… 已用时 "+mm+":"+ss+(s.tiles?" / "+s.tiles+" 个瓦片":"");}
+  else if(s.code!==null)t+=(s.code===0?"":"（退出码 "+s.code+"）");
+  $("status").textContent=t;
+  if(!busy&&polling){clearInterval(polling);polling=null;}
+}
+$("start").onclick=async()=>{
+  $("log").value="";$("log").innerHTML="";seq=0;
+  const r=await jpost("/api/start",fields());
+  if(r.error){alert(r.error);return;}
+  polling=setInterval(poll,800); poll();
+};
+$("cancel").onclick=async()=>{const r=await jpost("/api/cancel",{}); if(r.error)$("status").textContent=r.error;};
+$("geoidBtn").onclick=async()=>{
+  const v=fields(); const body=v.mode==="osgb"?{osgb:v.osgb}:{shp:v.shp};
+  if(v.mode==="shp"&&!v.shp){alert("先填输入 SHP");return;}
+  if(v.mode==="osgb"&&!v.osgb){alert("先填 OSGB 目录");return;}
+  $("status").textContent="查询高程异常…";
+  const r=await jpost("/api/geoid",body);
+  if(r.error){$("status").textContent="自动计算失败";alert(r.error);}
+  else{$("geoid").value=r.offset;$("status").textContent="高程异常 "+r.offset+" m";}
+};
+document.querySelectorAll('input[name=mode]').forEach(e=>e.onchange=applyMode);
+names.forEach(n=>{const el=$(n);if(el)el.oninput=applyMode;});
+(async()=>{
+  cfg=await jget("/api/info");
+  $("bat").value=cfg.toolPath||"";
+  $("env").textContent="Python "+cfg.python+" · "+(cfg.os==="nt"?"Windows":"Linux/macOS")
+    +" · 目录 "+cfg.base+" · Windows 转换器 "+(cfg.toolReady?"可用":"不可用（SHP 走纯 Python 引擎）");
+  if(!cfg.toolReady){
+    const sel=$("engine"); sel.querySelector('option[value=tool]').disabled=true;
+    sel.value="native";
+  }
+  if(!cfg.hasTk)$("env").textContent+=" · GUI 未装 tkinter";
+  applyMode(); polling=setInterval(poll,2000);
+})();
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "3dtiles-converter-web"
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except ValueError:
+            return {}
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+        elif path == "/api/info":
+            self._send(200, info())
+        elif path == "/api/state":
+            q = self.path.split("?", 1)
+            since = 0
+            if len(q) > 1:
+                for kv in q[1].split("&"):
+                    if kv.startswith("since="):
+                        try:
+                            since = int(kv[6:])
+                        except ValueError:
+                            pass
+            self._send(200, state(since))
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        body = self._body()
+        if self.path == "/api/start":
+            ok, err = start(body)
+            self._send(200 if ok else 400, {"ok": bool(ok), "error": err})
+        elif self.path == "/api/cancel":
+            err = cancel()
+            self._send(200, {"ok": err is None, "error": err})
+        elif self.path == "/api/geoid":
+            res, err = geoid(body)
+            self._send(200 if res else 400, res or {"error": err})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def log_message(self, fmt, *a):
+        sys.stdout.write("[web] " + fmt % a + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="3D Tiles 转换器的 Web 界面")
+    ap.add_argument("--host", default=os.environ.get("WEB_HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("WEB_PORT", "8765")))
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"Web 界面: http://{args.host}:{args.port}/  （Ctrl+C 停止）")
+    print(f"转换器: {'可用 ' + task_spec.default_bat() if task_spec.tool_ready() else '不可用，SHP 走纯 Python 引擎'}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

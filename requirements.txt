@@ -1,0 +1,7 @@
+# 非 Alpine 环境用这个装依赖；Alpine/Docker 里 numpy、rasterio 走 apk，
+# 只有 pyshp 在 venv 里补装（见 Dockerfile）。
+# pyproj 只在 OSGB 路线和查 EGM2008 时用，容器里转 SHP 白模用不到。
+numpy
+rasterio
+pyshp
+pyproj

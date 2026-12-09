@@ -1,0 +1,16 @@
+services:
+  converter:
+    build: .
+    image: 3dtiles-converter:alpine
+    container_name: 3dtiles-converter
+    ports:
+      - "8000:8000"
+    volumes:
+      # 唯一必须挂载的目录：输入 SHP 放这，输出瓦片也写这。
+      # 例：./data/taiyuan/buildings.shp -> 页面里填 /data/taiyuan/buildings.shp
+      #      输出填 /data/taiyuan/tiles，宿主机上直接就是 ./data/taiyuan/tiles
+      - ./data:/data
+    environment:
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+    restart: unless-stopped

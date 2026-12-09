@@ -2,6 +2,9 @@ input/*
 !input/.gitkeep
 output/*
 !output/.gitkeep
+# data/ 同时是 docker compose 的唯一挂载卷，别把待转换的 SHP 和产物提交进来
+data/*
+!data/egm2008_25_regional.tif
 __pycache__/
 *.pyc
 *.zip

@@ -46,19 +46,8 @@ K_LON = 1.56785e-7   # 工具常数：rad -> m 的倒数（东西向，再乘 co
 D2R = math.pi / 180.0
 R2D = 180.0 / math.pi
 
-# 转换器默认位置：优先脚本旁边的 bin/ 与脚本目录（便携包布局），最后回退旧安装位置
-_BAT_CANDIDATES = [
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "convert-shp.bat"),
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "convert-shp.bat"),
-    r"C:\Users\WORK\Documents\tools\3dtiles-release\convert-shp.bat",
-]
-
-
-def _default_bat():
-    for p in _BAT_CANDIDATES:
-        if os.path.exists(p):
-            return p
-    return _BAT_CANDIDATES[0]
+# 转换器默认位置与可用性判断放在 task_spec 里，GUI/Web 界面共用同一套判断
+from task_spec import default_bat, tool_ready  # noqa: E402
 
 
 def ecef(lon, lat, h):
@@ -500,7 +489,7 @@ OSGB_TOOL_ARGS = "--enable-simplify"
 def report(out_dir):
     n = sum(1 for _, _, fs in os.walk(out_dir) for f in fs if f.lower().endswith(".b3dm"))
     print(f"完成：{n} 个 b3dm，输出 {out_dir}")
-    print("图层 URL 形如 /localtile/test_tile/<相对D:/SGDownload/tiles>/tileset.json")
+    print("把输出目录放进任意静态服务，图层地址就是该目录下的 tileset.json")
 
 
 def main_osgb(args):
@@ -508,6 +497,10 @@ def main_osgb(args):
         raise SystemExit(f"找不到 OSGB 目录 {args.osgb}")
     if not os.path.isdir(os.path.join(args.osgb, "Data")):
         raise SystemExit(f"{args.osgb} 下没有 Data\\ 目录，不是标准 OSGB 成果结构")
+    if os.name != "nt":
+        # 上游只发 Windows 二进制，容器/Linux 里连累读取数据的 osgb2glb 都没有
+        raise SystemExit("OSGB 只能用 Windows 的 _3dtile.exe，当前系统没有这套二进制；"
+                         "容器镜像只做 SHP 白模，OSGB 请在 Windows 便携包里转")
     meta = read_osgb_metadata(args.osgb, args.srs, _nums(args.origin) if args.origin else None)
     convert(args.bat, "osgb", args.osgb, args.out, (args.tool_args or OSGB_TOOL_ARGS).split())
     if args.no_geo_fix:
@@ -537,8 +530,13 @@ def main():
     ap.add_argument("--origin", default=None, help="OSGB 缺 metadata.xml 时指定原点 x,y,z（该坐标系下）")
     ap.add_argument("--no-geo-fix", action="store_true", help="OSGB 只转换，不写回瓦片锚点纠偏")
     ap.add_argument("--bat",
-                    default=_default_bat(),
+                    default=default_bat(),
                     help="convert-shp.bat 或 _3dtile.exe 路径，默认依次找脚本旁的 bin/、脚本目录、旧安装位置")
+    ap.add_argument("--engine", choices=("auto", "tool", "native"), default="auto",
+                    help="SHP 转换引擎：tool 用 Windows 的 _3dtile.exe，native 用内置纯 Python 写出器"
+                         "（跨平台、容器里用这个），auto 按转换器是否可用自动选")
+    ap.add_argument("--tile-size", type=float, default=256.0,
+                    help="native 引擎按切平面米数网格分瓦片的边长，默认 256")
     ap.add_argument("--tool-args", default=None,
                     help=f"传给转换工具的附加参数，默认 SHP 用 {SHP_TOOL_ARGS}，OSGB 用 {OSGB_TOOL_ARGS}")
     ap.add_argument("--work", default=None, help="中间 SHP 与 info.json 目录，默认输出目录旁的 _prep")
@@ -548,6 +546,8 @@ def main():
 
     if bool(args.shp) == bool(args.osgb):
         raise SystemExit("--shp 与 --osgb 必须且只能指定一个")
+    if args.osgb and args.engine == "native":
+        raise SystemExit("--engine native 只作用于 SHP 白模；OSGB 实景网格要用 Windows 转换器")
     if args.osgb:
         ignored = [n for n, on in (("--dem", args.dem), ("--bbox", args.bbox),
                                    ("--limit", args.limit), ("--name", args.name),
@@ -562,6 +562,19 @@ def main():
     bbox = tuple(float(v) for v in args.bbox.split(",")) if args.bbox else None
     if bbox and len(bbox) != 4:
         raise SystemExit("--bbox 需要 4 个数")
+
+    engine = args.engine
+    if engine == "auto":
+        engine = "tool" if tool_ready(args.bat) else "native"
+    if engine == "native":
+        if args.no_convert:
+            print("--engine native 一步出瓦片，--no-convert 不起作用，已忽略")
+        print("引擎：native（纯 Python 写出，不调用 _3dtile.exe；顶点直接落 ECEF，无预扭曲）")
+        import shp_tiles
+        shp_tiles.build(args.shp, args.out, args.height_field, args.dem,
+                        args.geoid_offset, bbox, args.limit, args.tile_size)
+        report(args.out)
+        return
 
     stem = os.path.splitext(os.path.basename(args.shp))[0]
     work = args.work or os.path.join(os.path.dirname(os.path.abspath(args.out)), stem + "_prep")

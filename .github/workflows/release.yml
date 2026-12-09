@@ -16,7 +16,8 @@ jobs:
       - name: Pack
         run: |
           zip -r "3dtiles-converter-${{ github.ref_name }}-win64.zip" . \
-            -x ".git/*" ".github/*" ".gitattributes" ".gitignore" "*.zip" \
+            -x ".git/*" ".github/*" ".gitattributes" ".gitignore" ".dockerignore" "*.zip" \
+               "Dockerfile" "docker-compose.yml" \
                "input/*" "output/*"
 
       - name: Create release

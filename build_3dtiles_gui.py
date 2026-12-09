@@ -1,7 +1,8 @@
-"""SHP → 3D Tiles 纠偏转换 GUI（包装同目录的 build_3dtiles.py）。
+"""SHP / OSGB → 3D Tiles 纠偏转换 GUI（包装同目录的 build_3dtiles.py）。
 
 只用标准库 tkinter，不新增依赖；转换跑在子进程里，日志实时回显、可随时取消。
-双击 启动界面.bat 或运行 `python build_3dtiles_gui.py` 打开。
+双击 启动界面.bat 或运行 `python build_3dtiles_gui.py` 打开；命令行拼装与 web_gui.py
+共用 task_spec.py，两边字段一致。
 """
 
 import contextlib
@@ -16,157 +17,22 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(BASE, "build_3dtiles.py")
-GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
-TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
+from task_spec import (
+    BASE,
+    GEOID_TOOL,
+    SCRIPT,
+    TOOL_ARGS,
+    build_command,
+    count_b3dm,
+)
+
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
-
-
-def sync_height(tool_args, height_field):
-    """附加参数里的 --height 一律剔除，换成与高度字段一致的值，避免两处不同步。"""
-    parts = tool_args.split()
-    rest = []
-    i = 0
-    while i < len(parts):
-        if parts[i] in ("--height", "--height-field"):
-            i += 2 if i + 1 < len(parts) else 1
-            continue
-        rest.append(parts[i])
-        i += 1
-    return f"--height {height_field} " + " ".join(rest)
-
-
-def count_b3dm(root_dir):
-    n = 0
-    if root_dir and os.path.isdir(root_dir):
-        for _, _, files in os.walk(root_dir):
-            n += sum(1 for f in files if f.lower().endswith(".b3dm"))
-    return n
-
-
-def build_command(v):
-    """界面字段 -> 子进程命令行；返回 (args, 错误信息)，出错时 args 为 None。
-
-    v 的键：mode shp osgb out height_field dem geoid margin bbox limit name work bat
-    tool_args（str），no_convert no_geo_fix（bool）。
-    """
-    errors = []
-    out = v["out"].strip()
-    if not out:
-        errors.append("请填写输出目录")
-    if v["mode"] == "osgb":
-        return build_osgb_command(v, out, errors)
-
-    shp = v["shp"].strip()
-    if not shp:
-        errors.append("请选择输入 SHP")
-    elif not os.path.exists(shp):
-        errors.append(f"找不到输入 SHP：{shp}")
-    if errors:
-        return None, "\n".join(errors)
-
-    hf = v["height_field"].strip() or "Height"
-    args = [sys.executable, "-u", SCRIPT,
-            "--shp", shp, "--out", out, "--height-field", hf]
-
-    dem = v["dem"].strip()
-    if dem:
-        if not os.path.exists(dem):
-            errors.append(f"找不到 DEM 文件：{dem}")
-        args += ["--dem", dem]
-    geoid = v["geoid"].strip()
-    if geoid:
-        try:
-            args += ["--geoid-offset", str(float(geoid))]
-        except ValueError:
-            errors.append("高程基准偏移必须是数字，例如 -22")
-
-    margin = v["margin"].strip() or "5"
-    try:
-        args += ["--margin", str(float(margin))]
-    except ValueError:
-        errors.append("高度安全余量必须是数字")
-
-    bbox = v["bbox"].strip()
-    if bbox:
-        parts = [p.strip() for p in bbox.split(",")]
-        try:
-            nums = [float(p) for p in parts]
-            if len(nums) != 4:
-                raise ValueError
-            args += ["--bbox", ",".join(parts)]
-        except ValueError:
-            errors.append("bbox 需要 4 个数字：minx,miny,maxx,maxy")
-
-    limit = v["limit"].strip()
-    if limit:
-        try:
-            n = int(limit)
-            if n <= 0:
-                raise ValueError
-            args += ["--limit", str(n)]
-        except ValueError:
-            errors.append("要素上限必须是正整数")
-
-    name = v["name"].strip()
-    if name:
-        args += ["--name", name]
-    work = v["work"].strip()
-    if work:
-        args += ["--work", work]
-
-    append_common(args, v, errors, height_field=hf)
-    if v["no_convert"]:
-        args.append("--no-convert")
-
-    if errors:
-        return None, "\n".join(errors)
-    return args, None
-
-
-def append_common(args, v, errors, height_field=None):
-    """两种输入都有的转换器路径与附加参数。"""
-    bat = v["bat"].strip()
-    if bat:
-        if not os.path.exists(bat):
-            errors.append(f"找不到转换器：{bat}")
-        else:
-            args += ["--bat", bat]
-    tool_args = v["tool_args"].strip()
-    if height_field:
-        tool_args = sync_height(tool_args, height_field)
-    if tool_args:
-        # 值可能以 - 开头（如 --enable-simplify），必须用 --tool-args= 形式，
-        # 否则 argparse 会把它当成新的选项而报「expected one argument」。
-        args += [f"--tool-args={tool_args}"]
-
-
-def build_osgb_command(v, out, errors):
-    """OSGB 倾斜摄影模式的命令行。"""
-    src = v["osgb"].strip()
-    if not src:
-        errors.append("请选择 OSGB 成果目录")
-    elif not os.path.isdir(src):
-        errors.append(f"找不到 OSGB 目录：{src}")
-    elif not os.path.isdir(os.path.join(src, "Data")):
-        errors.append(f"{src} 下没有 Data 目录，不是标准 OSGB 成果")
-    if errors:
-        return None, "\n".join(errors)
-
-    args = [sys.executable, "-u", SCRIPT, "--osgb", src, "--out", out]
-    geoid = v["geoid"].strip()
-    if geoid:
-        try:
-            args += ["--geoid-offset", str(float(geoid))]
-        except ValueError:
-            errors.append("高程基准偏移必须是数字，例如 -4.58")
-    append_common(args, v, errors)
-    if v["no_geo_fix"]:
-        args.append("--no-geo-fix")
-    if errors:
-        return None, "\n".join(errors)
-    return args, None
+WEB_SCRIPT = os.path.join(BASE, "web_gui.py")
+ENGINES = [("自动（有转换器就用）", "auto"),
+           ("Windows 转换器 _3dtile.exe", "tool"),
+           ("纯 Python 写出（跨平台）", "native")]
+ENGINE_NAME = {label: value for label, value in ENGINES}
+WEB_PORT = 8765
 
 
 class App:
@@ -179,6 +45,7 @@ class App:
         self._t0 = 0.0
         self.log_q = queue.Queue()
         self._auto_out = ""
+        self.web_proc = None
 
         self.vars = {
             "shp": tk.StringVar(),
@@ -194,6 +61,8 @@ class App:
             "work": tk.StringVar(),
             "bat": tk.StringVar(),
             "tool_args": tk.StringVar(value=TOOL_ARGS["shp"]),
+            "engine": tk.StringVar(value=ENGINES[0][0]),
+            "tile_size": tk.StringVar(value="256"),
         }
         self.var_no_convert = tk.BooleanVar()
         self.var_no_geo_fix = tk.BooleanVar()
@@ -243,16 +112,20 @@ class App:
         self._row(adv, 1, "limit", "要素上限", hint="试跑：只处理前 N 个要素", only="shp")
         self._row(adv, 2, "name", "中间 SHP 名", only="shp")
         self._row(adv, 3, "work", "中间目录", only="shp")
-        self._row(adv, 4, "bat", "转换器路径", browse=self._pick_bat,
+        self._row(adv, 4, "engine", "转换引擎", only="shp",
+                  values=[label for label, _v in ENGINES], hint="纯 Python 不读工具参数，也不需要预扭曲")
+        self._row(adv, 5, "tile_size", "瓦片边长(m)", only="shp",
+                  hint="仅「纯 Python」引擎用，按切平面米数网格分块")
+        self._row(adv, 6, "bat", "转换器路径", browse=self._pick_bat,
                   hint="默认自动找 bin\\convert-shp.bat")
-        self._row(adv, 5, "tool_args", "工具附加参数",
+        self._row(adv, 7, "tool_args", "工具附加参数",
                   hint="--height 由高度字段自动同步，无需在此填写")
         self.chk_convert = ttk.Checkbutton(adv, text="只预处理不转换（--no-convert）",
                                            variable=self.var_no_convert)
-        self.chk_convert.grid(row=6, column=1, sticky="w", padx=4, pady=3)
+        self.chk_convert.grid(row=8, column=1, sticky="w", padx=4, pady=3)
         self.chk_geofix = ttk.Checkbutton(adv, text="不纠偏，直接用工具结果（--no-geo-fix）",
                                           variable=self.var_no_geo_fix)
-        self.chk_geofix.grid(row=7, column=1, sticky="w", padx=4, pady=3)
+        self.chk_geofix.grid(row=9, column=1, sticky="w", padx=4, pady=3)
         adv.columnconfigure(1, weight=1)
         self._mode_widgets = {"shp": [self.chk_convert], "osgb": [self.chk_geofix]}
 
@@ -291,16 +164,23 @@ class App:
         self.cancel_btn.pack(side="left", padx=(8, 0))
         self.open_btn = ttk.Button(btns, text="打开输出目录", command=self._open_output)
         self.open_btn.pack(side="right")
+        self.web_btn = ttk.Button(btns, text="Web 界面", command=self._open_web)
+        self.web_btn.pack(side="right", padx=(0, 8))
         self._apply_mode()
 
-    def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…", only=None):
+    def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…", only=None,
+             values=None):
         pad = dict(padx=4, pady=3)
         items = []
         lab = ttk.Label(parent, text=label, width=12, anchor="e")
         spec = dict(row=r, column=0, sticky="e", **pad)
         lab.grid(**spec)
         items.append((lab, spec))
-        ent = ttk.Entry(parent, textvariable=self.vars[key])
+        if values is not None:
+            ent = ttk.Combobox(parent, textvariable=self.vars[key], values=values,
+                               state="readonly", width=26)
+        else:
+            ent = ttk.Entry(parent, textvariable=self.vars[key])
         spec = dict(row=r, column=1, sticky="ew", **pad)
         ent.grid(**spec)
         items.append((ent, spec))
@@ -475,6 +355,15 @@ class App:
 
     # ---------- 转换 ----------
 
+    def _values(self):
+        """tk 变量 -> task_spec.build_command 认得的字段字典。"""
+        v = {k: var.get() for k, var in self.vars.items()}
+        v["mode"] = self.var_mode.get()
+        v["no_convert"] = self.var_no_convert.get()
+        v["no_geo_fix"] = self.var_no_geo_fix.get()
+        v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
+        return v
+
     def _start(self):
         if self.proc and self.proc.poll() is None:
             messagebox.showwarning("正在转换", "已有转换任务在运行，请先取消或等它结束", parent=self.root)
@@ -482,10 +371,7 @@ class App:
         if not os.path.exists(SCRIPT):
             messagebox.showerror("缺少脚本", f"找不到 {SCRIPT}", parent=self.root)
             return
-        v = {k: var.get() for k, var in self.vars.items()}
-        v["mode"] = self.var_mode.get()
-        v["no_convert"] = self.var_no_convert.get()
-        v["no_geo_fix"] = self.var_no_geo_fix.get()
+        v = self._values()
         args, err = build_command(v)
         if err:
             messagebox.showerror("参数有误", err, parent=self.root)
@@ -620,12 +506,42 @@ class App:
         else:
             messagebox.showinfo("输出目录", f"目录不存在：\n{out}", parent=self.root)
 
+    def _web_up(self):
+        import socket
+        with socket.socket() as sock:
+            sock.settimeout(0.3)
+            return sock.connect_ex(("127.0.0.1", WEB_PORT)) == 0
+
+    def _open_web(self):
+        """拉起 web_gui（只在 127.0.0.1 监听）并用默认浏览器打开，重复点击不会起第二个服务。"""
+        import webbrowser
+        url = f"http://127.0.0.1:{WEB_PORT}/"
+        if not self._web_up():
+            if not os.path.exists(WEB_SCRIPT):
+                messagebox.showerror("缺少脚本", f"找不到 {WEB_SCRIPT}", parent=self.root)
+                return
+            self.web_proc = subprocess.Popen(
+                [sys.executable, "-u", WEB_SCRIPT, "--host", "127.0.0.1",
+                 "--port", str(WEB_PORT)],
+                cwd=BASE, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            for _ in range(20):
+                if self._web_up():
+                    break
+                time.sleep(0.15)
+            else:
+                messagebox.showwarning("Web 界面", f"服务似乎没起来，看看 {BASE}\\web.log",
+                                       parent=self.root)
+        webbrowser.open(url)
+        self.status_var.set("Web 界面：" + url)
+
     def _on_close(self):
         if self.proc and self.proc.poll() is None:
             if not messagebox.askokcancel(
                     "退出", "转换仍在运行，退出会终止它。确定退出？", parent=self.root):
                 return
             self.proc.kill()
+        if self.web_proc and self.web_proc.poll() is None:
+            self.web_proc.kill()
         self.root.destroy()
 
 
