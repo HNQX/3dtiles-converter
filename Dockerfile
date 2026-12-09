@@ -1,11 +1,13 @@
 # SHP 建筑轮廓 -> 3D Tiles 白模的 Web 界面（纯 Python 引擎）。
 # 容器里没有 Windows 的 _3dtile.exe，所以镜像只做 SHP；OSGB / GLB 请用 Windows 便携包。
-# 依赖全走 apk 二进制包：Alpine 上 pip 现编 numpy/rasterio 又慢又容易挂。
+# 依赖全走 apk 二进制包：Alpine 上 pip 现编 rasterio 要拉 gdal-dev/gcc，又慢又容易挂
+# （上游 PyPI 也没发 musllinux wheel）。rasterio 会顺带装进 gdal、proj、matplotlib、
+# boto3 一大串（后两个我们不调用，纯粹是它的依赖声明），约 61 MiB 下载 / 250 MiB 装完。
 FROM alpine:3.22
 
-# python3 自带 ensurepip 的 pip wheel，venv 不用再装 py3-pip；
-# --system-site-packages 让 venv 能复用 apk 装的 numpy / rasterio，只补一个纯 Python 的 pyshp。
-RUN apk add --no-cache python3 py3-numpy py3-rasterio gdal proj \
+# python3 自带 ensurepip 的 pip wheel，建 venv 不用再装 py3-pip；
+# --system-site-packages 让 venv 复用 apk 装的 numpy / rasterio，只补一个纯 Python 的 pyshp。
+RUN apk add --no-cache python3 py3-numpy py3-rasterio \
     && python3 -m venv --system-site-packages /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir pyshp
 
