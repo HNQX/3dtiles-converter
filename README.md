@@ -1,5 +1,8 @@
 # SHP 转纠偏 3D Tiles 便携包
 
+[![Latest Release](https://img.shields.io/github/v/release/HNQX/3dtiles-converter)](https://github.com/HNQX/3dtiles-converter/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/HNQX/3dtiles-converter/total)](https://github.com/HNQX/3dtiles-converter/releases)
+
 建筑轮廓 SHP → Cesium 3D Tiles 白模，自动纠正 fanvanzh/3dtiles 的水平偏移与浮空问题。
 
 ## 快速开始
