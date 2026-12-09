@@ -1,23 +1,29 @@
-# SHP 转纠偏 3D Tiles 便携包
+# SHP / OSGB 转纠偏 3D Tiles 便携包
 
 [![Latest Release](https://img.shields.io/github/v/release/HNQX/3dtiles-converter)](https://github.com/HNQX/3dtiles-converter/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HNQX/3dtiles-converter/total)](https://github.com/HNQX/3dtiles-converter/releases)
 
-建筑轮廓 SHP → Cesium 3D Tiles 白模，自动纠正 fanvanzh/3dtiles 的水平偏移与浮空问题。
+建筑轮廓 SHP、OSGB 倾斜摄影成果 → Cesium 3D Tiles，自动纠正 fanvanzh/3dtiles 的水平偏移、
+浮空与高斯投影畸变。
 
 ## 快速开始
 
-图形界面（推荐）：双击 `启动界面.bat`，选 SHP、填输出目录，有 DEM 就选上，点「开始转换」。
+图形界面（推荐）：双击 `启动界面.bat`，选输入类型（SHP / OSGB）与输入，填输出目录，
+点「开始转换」。
 
 命令行方式：
 
 ```bash
-pip install numpy rasterio pyshp   # 首次使用
+pip install numpy rasterio pyshp pyproj   # 首次使用
 python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名
+python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
 ```
 
-带地形：加 `--dem "D:\path\dem.tif"`，偏移量先用 `python geoid_offset.py --shp 输入.shp` 查
-（1985 高程基准的 DEM 必需；太原 EGM2008 约 -19.6）。
+SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 正常高，用
+`python geoid_offset.py --shp 输入.shp` 或 `--osgb 成果目录` 查 EGM2008 高程异常填给
+`--geoid-offset`（太原约 -19.6，合肥约 -4.6）。OSGB 的原点与坐标系从成果根目录的
+`metadata.xml` 读取，转换后逐瓦片写回锚点 transform，消掉子午线收敛角、投影比例尺与
+切平面曲率带来的米级偏差。
 
 完整参数、自检输出说明、接入 Cesium 步骤与常见问题见 [使用手册.md](./使用手册.md)。
 

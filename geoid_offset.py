@@ -3,8 +3,8 @@
 偏移的含义：Cesium 场景用椭球高，而国内 DEM 多为 1985 国家高程基准（正常高），
 两者差一个高程异常 ζ（≈ EGM2008 大地水准面差距 N）。楼底椭球高 = DEM采样值 + ζ。
 
-用法：python geoid_offset.py --shp <建筑SHP> [--lon x --lat y]
-依赖：pyshp + rasterio（与 build_3dtiles.py 相同，无新增依赖）。
+用法：python geoid_offset.py --shp <建筑SHP> | --osgb <成果目录> | --lon x --lat y
+依赖：pyshp + rasterio（与 build_3dtiles.py 相同）；--osgb 另需 pyproj（纠偏时本来就要用）。
 数据：data/egm2008_25_regional.tif —— 全球 EGM2008 2.5′ 网格裁剪出 60~140E / 15~55N，
       来源 https://cdn.proj.org/us_nga_egm08_25.tif。范围外的位置请重新下载全球文件替换。
 """
@@ -55,17 +55,31 @@ def egm_lookup(lon, lat):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="查询 SHP 中心处 EGM2008 高程异常，建议 --geoid-offset")
-    ap.add_argument("--shp", required=True, help="建筑轮廓 SHP（WGS84）")
-    ap.add_argument("--lon", type=float, default=None, help="手动指定经度（默认取 SHP 顶点 bbox 中心）")
+    ap = argparse.ArgumentParser(description="查询 EGM2008 高程异常，建议 --geoid-offset")
+    ap.add_argument("--shp", help="建筑轮廓 SHP（WGS84），取其顶点 bbox 中心")
+    ap.add_argument("--osgb", help="OSGB 成果目录，读 metadata.xml 原点定位")
+    ap.add_argument("--lon", type=float, default=None, help="手动指定经度（默认取上面两者算出的中心）")
     ap.add_argument("--lat", type=float, default=None, help="手动指定纬度")
     args = ap.parse_args()
 
-    if not os.path.exists(args.shp):
-        raise SystemExit(f"找不到 {args.shp}")
     if args.lon is None or args.lat is None:
-        lon, lat, n = shp_center(args.shp)
-        print(f"SHP 顶点 {n} 个，中心 lon={lon:.5f} lat={lat:.5f}")
+        if args.osgb:
+            if not os.path.isdir(args.osgb):
+                raise SystemExit(f"找不到 {args.osgb}")
+            from build_3dtiles import read_osgb_metadata
+
+            meta = read_osgb_metadata(args.osgb)
+            if meta["lon0"] is None:
+                raise SystemExit("metadata.xml 的 SRSOrigin 不是经纬度，请改用 --lon/--lat")
+            lon, lat = meta["lon0"], meta["lat0"]
+            print(f"OSGB 模型中心 lon={lon:.5f} lat={lat:.5f}")
+        elif args.shp:
+            if not os.path.exists(args.shp):
+                raise SystemExit(f"找不到 {args.shp}")
+            lon, lat, n = shp_center(args.shp)
+            print(f"SHP 顶点 {n} 个，中心 lon={lon:.5f} lat={lat:.5f}")
+        else:
+            raise SystemExit("请用 --shp / --osgb 指定数据，或直接给 --lon 与 --lat")
     else:
         lon, lat = args.lon, args.lat
         print(f"指定位置 lon={lon:.5f} lat={lat:.5f}")

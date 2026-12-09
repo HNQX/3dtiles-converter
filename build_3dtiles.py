@@ -16,15 +16,25 @@
 
 不传 --dem 时地面高取 0，即楼底贴椭球面（无 terrain provider 的场景就是贴地）；
 传 --dem 时按顶点采样 DEM，楼底贴合地形起伏。
+
+OSGB（倾斜摄影）走另一条纠偏路径：--osgb <成果目录>。
+工具会读成果根目录的 metadata.xml，把 SRSOrigin（如 EPSG:4548 的高斯平面坐标）用 PROJ
+正解成 WGS84 原点，但瓦片顶点仍是相对原点的平面偏移量，被直接当作原点的东/北坐标使用，
+因此带三类误差：子午线收敛角（约 1.9 m/km）、投影比例尺（3 mm/km）、切平面与椭面的曲率差
+（r²/2R，7 km 处约 4 m 竖向）。网格顶点改不了，这里在转换后给每个瓦片节点写一个以自身
+中心为锚点的 transform（该点的真实 ECEF，旋转取平面偏移到 ECEF 的局部映射），把三类误差
+一次性消掉。
 """
 
 import argparse
+import itertools
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import shapefile
@@ -252,9 +262,9 @@ def prep(shp_path, out_base, height_field, dem_path, geoid_offset, bbox, limit, 
     return out_shp, info
 
 
-def convert(bat, in_shp, out_dir, extra_args):
+def convert(bat, fmt, in_path, out_dir, extra_args):
     os.makedirs(out_dir, exist_ok=True)
-    cmd = [bat, "-f", "shape", "-i", in_shp, "-o", out_dir] + extra_args
+    cmd = [bat, "-f", fmt, "-i", in_path, "-o", out_dir] + extra_args
     print("运行:", " ".join(cmd))
     r = subprocess.run(cmd, shell=False)
     if r.returncode != 0:
@@ -279,32 +289,273 @@ def patch(tileset_json, info):
     with open(tileset_json, "w", encoding="utf-8") as fh:
         json.dump(ts, fh)
     chk_lon, chk_lat, chk_h = ecef_to_geodetic(t[12], t[13], t[14])
-    print(f"根 transform 平移: {old} -> {[round(v, 3) for v in (t[12], t[13], t[14])]}")
+    print(f"根 transform 平移: {[round(float(v), 3) for v in old]} -> "
+          f"{[round(float(v), 3) for v in (t[12], t[13], t[14])]}")
     print(f"改写后原点 h={chk_h:.3f} m（目标 {-c_shift:.3f}）")
     if abs(chk_h + c_shift) > 0.01:
         raise SystemExit("改写后原点高度不自洽")
 
 
+# ------------------------------------------------------------------ OSGB 路线
+
+
+def _nums(text):
+    return [float(v) for v in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", text or "")]
+
+
+def read_osgb_metadata(dir_path, srs=None, origin=None):
+    """解析 OSGB 成果根目录的 metadata.xml，给出 SRS、平面原点与对应的 WGS84 原点。
+
+    kind = projected：SRS 是投影坐标系（CGCS2000 高斯、UTM 等），瓦片顶点是相对原点的平面
+                     偏移，需要逐瓦片纠偏；
+    kind = enu      ：SRS 写成 ENU:xx,yy，顶点本来就在切平面上，没有投影畸变；
+    kind = geographic：SRS 是经纬度系，工具按度数直接处理，纠偏逻辑不适用；
+    kind = None     ：没有 metadata.xml 也读不出坐标系，只能沿用工具结果。
+    """
+    meta = {"kind": None, "crs": None, "origin": [0.0, 0.0, 0.0],
+            "lon0": None, "lat0": None, "h0": None, "source": "", "srs": ""}
+    path = os.path.join(dir_path, "metadata.xml")
+    if os.path.exists(path):
+        try:
+            node = ET.parse(path).getroot()
+        except ET.ParseError as exc:
+            raise SystemExit(f"{path} 解析失败：{exc}")
+        srs_text = (node.findtext("SRS") or "").strip()
+        origin = _nums(node.findtext("SRSOrigin")) or origin
+        meta["source"] = os.path.basename(path)
+    else:
+        srs_text = (srs or "").strip()
+        meta["source"] = "--srs/--origin" if srs_text else ""
+    if not srs_text:
+        if os.path.exists(path):
+            raise SystemExit(f"{path} 里没有 SRS 标签")
+        raise SystemExit(f"{dir_path} 下没有 metadata.xml；如确需转换，用 --srs EPSG:4548 "
+                         f"--origin x,y,z 指定坐标系与原点（产物位置不做纠偏）")
+    if origin is None or len(origin) < 2:
+        raise SystemExit("SRSOrigin 缺失或格式不对，应为 x,y,z")
+    origin = (origin + [0.0])[:3]
+    meta["origin"] = origin
+    meta["srs"] = srs_text
+
+    head, _, tail = srs_text.partition(":")
+    if head.strip().upper() == "ENU":
+        meta.update(kind="enu", lon0=origin[0], lat0=origin[1], h0=origin[2])
+        print(f"OSGB SRS=ENU（{tail.strip()}），顶点已是切平面坐标，不做纠偏；"
+              f"原点 lon={origin[0]:.6f} lat={origin[1]:.6f} h={origin[2]:.3f}")
+        return meta
+    crs = ("EPSG:" + tail.strip()) if head.strip().upper() == "EPSG" else srs_text
+    try:
+        from pyproj import CRS
+
+        crs_obj = CRS.from_user_input(crs)
+    except Exception as exc:
+        raise SystemExit(f"无法识别 SRS={srs_text}（pyproj: {exc}）")
+    if crs_obj.is_geographic:
+        meta.update(kind="geographic", lon0=origin[0], lat0=origin[1], h0=origin[2], crs=crs)
+        print(f"OSGB SRS={srs_text} 是经纬度坐标系，不做纠偏；"
+              f"原点 lon={origin[0]:.6f} lat={origin[1]:.6f} h={origin[2]:.3f}")
+        return meta
+    from pyproj import Transformer
+
+    lon, lat = Transformer.from_crs(crs_obj, "EPSG:4326", always_xy=True).transform(origin[0], origin[1])
+    meta.update(kind="projected", crs=crs, lon0=lon, lat0=lat, h0=origin[2])
+    print(f"OSGB 原点：{srs_text} ({origin[0]:.3f}, {origin[1]:.3f}, {origin[2]:.3f}) "
+          f"-> lon={lon:.8f} lat={lat:.8f} h={origin[2]:.3f}")
+    return meta
+
+
+def _mat4(rot, trans):
+    m = np.eye(4)
+    m[:3, :3] = rot
+    m[:3, 3] = trans
+    return m
+
+
+def _mat_json(m):
+    return [float(v) for v in m.T.reshape(16)]
+
+
+def _mat_load(v):
+    return np.array(v, dtype=float).reshape(4, 4).T
+
+
+def _bv_center(bv):
+    for key in ("box", "sphere"):
+        if key in bv:
+            return np.array(bv[key][:3], dtype=float)
+    return None
+
+
+def _bv_corners(bv):
+    box = bv.get("box")
+    if not box:
+        return []
+    c = np.array(box[:3], dtype=float)
+    axis = np.array(box[3:12], dtype=float).reshape(3, 3)
+    return [c + s[0] * axis[0] + s[1] * axis[1] + s[2] * axis[2]
+            for s in itertools.product((1.0, -1.0), repeat=3)]
+
+
+def patch_osgb(out_dir, meta, geoid_offset=0.0, sample=400):
+    """给每个瓦片节点写入以其自身中心为锚点的 transform，消掉平面偏移带来的三类误差。"""
+    from pyproj import Transformer
+
+    tr = Transformer.from_crs(meta["crs"], "EPSG:4326", always_xy=True)
+    e0, n0, z0 = meta["origin"]
+
+    def geo(p):
+        lon, lat = tr.transform(e0 + p[0], n0 + p[1])
+        return lon, lat, z0 + p[2] + geoid_offset
+
+    def anchor(p):
+        # 旋转取「平面偏移 -> ECEF」雅可比的正交因子，把子午线收敛角一并带进瓦片内部，
+        # 只用中心点的 ENU 姿态会在百米级瓦片上留下十分之一米量级的误差。
+        lon, lat, h = geo(p)
+        q = ecef(lon, lat, h)
+        step = np.eye(3)
+        jac = np.column_stack([(ecef(*geo(p + step[:, k])) - q) for k in range(3)])
+        u, _, vt = np.linalg.svd(jac)
+        rot = u @ vt
+        if np.linalg.det(rot) < 0:
+            rot = u @ np.diag([1.0, 1.0, -1.0]) @ vt
+        return _mat4(rot, q - rot @ p)
+
+    root_json = os.path.join(out_dir, "tileset.json")
+    if not os.path.exists(root_json):
+        raise SystemExit(f"没找到 {root_json}")
+    tool_mat = None
+    stack = [(root_json, np.eye(4))]
+    seen, files, nodes, corners, region_only = set(), 0, 0, [], 0
+    while stack:
+        path, abs_in = stack.pop()
+        real = os.path.normcase(os.path.realpath(path))
+        if real in seen:
+            continue
+        seen.add(real)
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        root = doc.get("root")
+        if not isinstance(root, dict):
+            continue
+        files += 1
+        if tool_mat is None:
+            tool_mat = _mat_load(root.get("transform") or _mat_json(np.eye(4)))
+        touched = [False]
+
+        def visit(node, abs_parent):
+            nonlocal nodes, region_only
+            bv = node.get("boundingVolume") or {}
+            center = _bv_center(bv)
+            if center is None:
+                region_only += 1
+                mat = abs_parent
+            else:
+                nodes += 1
+                mat = anchor(center)
+                rel = np.linalg.inv(abs_parent) @ mat
+                if not np.allclose(rel, np.eye(4), atol=1e-10):
+                    node["transform"] = _mat_json(rel)
+                    touched[0] = True
+                if len(corners) < sample:
+                    corners.extend((p, mat) for p in _bv_corners(bv))
+            for child in node.get("children") or []:
+                visit(child, mat)
+            uri = str((node.get("content") or {}).get("uri") or "")
+            if uri.lower().endswith(".json"):
+                stack.append((os.path.normpath(os.path.join(os.path.dirname(path), uri.replace("\\", "/"))), mat))
+
+        visit(root, abs_in)
+        if touched[0]:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+    if tool_mat is None:
+        raise SystemExit(f"{root_json} 里没有 root 节点")
+    before_h, before_v, after_h, after_v = [], [], [], []
+    for p, mat in corners:
+        lon, lat, h = geo(p)
+        truth = ecef(lon, lat, h)
+        east, north, up = enu_basis(lon, lat)
+        for m, hs, vs in ((tool_mat, before_h, before_v), (mat, after_h, after_v)):
+            d = (m @ np.append(p, 1.0))[:3] - truth
+            hs.append(math.hypot(d @ east, d @ north))
+            vs.append(abs(d @ up))
+    if not before_h:
+        raise SystemExit("瓦片包围盒里没取到任何角点，检查产物结构")
+    print(f"纠偏 {files} 个 tileset.json / {nodes} 个节点"
+          + (f"，{region_only} 个 region 包围盒节点沿用父级" if region_only else ""))
+    print(f"采样 {len(corners) // 8} 个瓦片角点：纠偏前水平最大 {max(before_h):.2f} m、"
+          f"垂直最大 {max(before_v):.2f} m")
+    print(f"纠偏后残差：水平最大 {max(after_h):.4f} m、垂直最大 {max(after_v):.4f} m")
+    if max(after_h) > 0.5 or max(after_v) > 0.5:
+        raise SystemExit("纠偏后残差超过 0.5 m，检查 SRS 与高程基准是否正确")
+    return {"files": files, "nodes": nodes,
+            "before_max_m": max(before_h + before_v), "after_max_m": max(after_h + after_v)}
+
+
+SHP_TOOL_ARGS = "--height Height --enable-lod --enable-simplify"
+OSGB_TOOL_ARGS = "--enable-simplify"
+
+
+def report(out_dir):
+    n = sum(1 for _, _, fs in os.walk(out_dir) for f in fs if f.lower().endswith(".b3dm"))
+    print(f"完成：{n} 个 b3dm，输出 {out_dir}")
+    print("图层 URL 形如 /localtile/test_tile/<相对D:/SGDownload/tiles>/tileset.json")
+
+
+def main_osgb(args):
+    if not os.path.isdir(args.osgb):
+        raise SystemExit(f"找不到 OSGB 目录 {args.osgb}")
+    if not os.path.isdir(os.path.join(args.osgb, "Data")):
+        raise SystemExit(f"{args.osgb} 下没有 Data\\ 目录，不是标准 OSGB 成果结构")
+    meta = read_osgb_metadata(args.osgb, args.srs, _nums(args.origin) if args.origin else None)
+    convert(args.bat, "osgb", args.osgb, args.out, (args.tool_args or OSGB_TOOL_ARGS).split())
+    if args.no_geo_fix:
+        print("--no-geo-fix：跳过瓦片锚点纠偏")
+    elif meta["kind"] != "projected":
+        print(f"SRS 类型 {meta['kind'] or '未知'}，无需纠偏")
+    else:
+        print("纠偏：逐瓦片写回锚点 transform…")
+        patch_osgb(args.out, meta, args.geoid_offset)
+    report(args.out)
+
+
 def main():
-    ap = argparse.ArgumentParser(description="SHP -> 3D Tiles，带切平面畸变自动纠偏")
-    ap.add_argument("--shp", required=True, help="输入建筑轮廓 SHP（WGS84，高度字段为米）")
+    ap = argparse.ArgumentParser(description="SHP / OSGB -> 3D Tiles，带坐标自动纠偏")
+    ap.add_argument("--shp", help="输入建筑轮廓 SHP（WGS84，高度字段为米）")
+    ap.add_argument("--osgb", help="输入 OSGB 成果目录（含 Data\\ 与 metadata.xml）")
     ap.add_argument("--out", required=True, help="3D Tiles 输出目录")
-    ap.add_argument("--height-field", default="Height", help="楼高字段名，默认 Height")
-    ap.add_argument("--dem", default=None, help="DEM GeoTIFF；不传则楼底贴椭球面")
+    ap.add_argument("--height-field", default="Height", help="楼高字段名，默认 Height（SHP）")
+    ap.add_argument("--dem", default=None, help="DEM GeoTIFF；不传则楼底贴椭球面（SHP）")
     ap.add_argument("--geoid-offset", type=float, default=0.0,
-                    help="DEM 为正常高（如1985国家高程基准）时，加它转椭球高；太原 EGM2008 约 -19.6 m（可用 geoid_offset.py 查）")
-    ap.add_argument("--bbox", default=None, help="只处理该范围 minx,miny,maxx,maxy（试跑用）")
-    ap.add_argument("--limit", type=int, default=0, help="最多处理多少个要素（试跑用）")
-    ap.add_argument("--margin", type=float, default=5.0, help="z 非负的安全余量米数")
+                    help="正常高（1985 国家高程基准/黄海高程）转椭球高要加的偏移，"
+                         "SHP 用于 DEM，OSGB 用于整个模型的高程基准；可用 geoid_offset.py 查，太原约 -19.6 m")
+    ap.add_argument("--bbox", default=None, help="只处理该范围 minx,miny,maxx,maxy（SHP 试跑用）")
+    ap.add_argument("--limit", type=int, default=0, help="最多处理多少个要素（SHP 试跑用）")
+    ap.add_argument("--margin", type=float, default=5.0, help="z 非负的安全余量米数（SHP）")
+    ap.add_argument("--srs", default=None, help="OSGB 缺 metadata.xml 时指定坐标系，如 EPSG:4548")
+    ap.add_argument("--origin", default=None, help="OSGB 缺 metadata.xml 时指定原点 x,y,z（该坐标系下）")
+    ap.add_argument("--no-geo-fix", action="store_true", help="OSGB 只转换，不写回瓦片锚点纠偏")
     ap.add_argument("--bat",
                     default=_default_bat(),
                     help="convert-shp.bat 或 _3dtile.exe 路径，默认依次找脚本旁的 bin/、脚本目录、旧安装位置")
-    ap.add_argument("--tool-args", default="--height Height --enable-lod --enable-simplify",
-                    help="传给转换工具的附加参数")
+    ap.add_argument("--tool-args", default=None,
+                    help=f"传给转换工具的附加参数，默认 SHP 用 {SHP_TOOL_ARGS}，OSGB 用 {OSGB_TOOL_ARGS}")
     ap.add_argument("--work", default=None, help="中间 SHP 与 info.json 目录，默认输出目录旁的 _prep")
     ap.add_argument("--name", default=None, help="中间 SHP 的主文件名，默认取输入文件名")
-    ap.add_argument("--no-convert", action="store_true", help="只做预处理，不调用转换工具")
+    ap.add_argument("--no-convert", action="store_true", help="只做预处理，不调用转换工具（SHP）")
     args = ap.parse_args()
+
+    if bool(args.shp) == bool(args.osgb):
+        raise SystemExit("--shp 与 --osgb 必须且只能指定一个")
+    if args.osgb:
+        ignored = [n for n, on in (("--dem", args.dem), ("--bbox", args.bbox),
+                                   ("--limit", args.limit), ("--name", args.name),
+                                   ("--work", args.work), ("--no-convert", args.no_convert),
+                                   ("--height-field", args.height_field != "Height")) if on]
+        if ignored:
+            print("OSGB 是实景网格，参数只作用于 SHP 路线，已忽略：" + " ".join(ignored))
+        return main_osgb(args)
 
     if not os.path.exists(args.shp):
         raise SystemExit(f"找不到 {args.shp}")
@@ -326,21 +577,18 @@ def main():
         print("--no-convert：跳过转换")
         return
 
-    extra = args.tool_args.split()
+    extra = (args.tool_args or SHP_TOOL_ARGS).split()
     if "--height" in extra:
         extra[extra.index("--height") + 1] = args.height_field
     elif args.height_field != "Height":
         extra += ["--height", args.height_field]
-    convert(args.bat, in_shp, args.out, extra)
+    convert(args.bat, "shape", in_shp, args.out, extra)
 
     ts_json = os.path.join(args.out, "tileset.json")
     if not os.path.exists(ts_json):
         raise SystemExit(f"没找到 {ts_json}")
     patch(ts_json, info)
-
-    b3dm = sum(1 for _, _, fs in os.walk(args.out) for f in fs if f.endswith(".b3dm"))
-    print(f"完成：{b3dm} 个 b3dm，输出 {args.out}")
-    print("图层 URL 形如 /localtile/test_tile/<相对D:/SGDownload/tiles>/tileset.json")
+    report(args.out)
 
 
 if __name__ == "__main__":
