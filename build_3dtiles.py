@@ -474,6 +474,10 @@ def apply_ge_scale(out_dir, factor, quiet=False):
 # 垂直 fov 60°、最大屏幕误差 16 像素，于是某级瓦片只在 ge*58.46 米 以内才被请求。
 M_PER_GE = 1080.0 / (16.0 * 2.0 * math.tan(math.radians(30.0)))
 
+# 自动标定的目标距离 = 数据对角线 × 这个系数。
+# 1.0 表示「模型差不多充满视野时开始出图」；调大更早可见但也更卡，调小反之。
+VISIBLE_RATIO = 1.0
+
 
 def _min_empty_ge(out_dir):
     """所有「没有 content 的节点」里最小的 geometricError。
@@ -513,7 +517,10 @@ def auto_ge_scale(out_dir, cap=64.0):
     请求。关键约束落在「没有 content 的中间节点」上：它们不细化就什么都不画，
     因此这些节点的 ge 必须跟数据范围相称，否则远处整片空白（典型现象：必须
     放大到几公里内才看到楼）。
-    目标：相机距离≈1.5 倍数据对角线时就应该开始出图。
+
+    目标：相机距离≈VISIBLE_RATIO 倍数据对角线时开始出图。1.0 表示「模型
+    差不多充满视野时就该出来」；再远只是屏幕上一个点，继续请求瓦片只会
+    白花带宽和帧数（表现就是卡）。
     """
     entry = os.path.join(out_dir, "tileset.json")
     try:
@@ -524,7 +531,7 @@ def auto_ge_scale(out_dir, cap=64.0):
     diag = _bv_diag((ts.get("root") or {}).get("boundingVolume"))
     if diag <= 0:
         return 1.0
-    target = diag / 40.0
+    target = diag * VISIBLE_RATIO / M_PER_GE
     min_ge = _min_empty_ge(out_dir)
     if not min_ge:
         return 1.0
