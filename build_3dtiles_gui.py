@@ -31,9 +31,12 @@ from task_spec import (
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
 WEB_SCRIPT = os.path.join(BASE, "web_gui.py")
 ENGINES = [("自动（有转换器就用）", "auto"),
-           ("Windows 转换器 _3dtile.exe", "tool")]
+           ("Windows 转换器 _3dtile.exe（带 LOD）", "tool"),
+           ("纯 Python 写出（无 LOD，可出 glb）", "native")]
 ENGINE_NAME = {label: value for label, value in ENGINES}
 WEB_PORT = 8765
+FORMATS = [("b3dm（3D Tiles 1.0）", "b3dm"), ("glb（3D Tiles 1.1）", "glb")]
+FORMAT_NAME = {label: value for label, value in FORMATS}
 
 
 class App:
@@ -64,6 +67,7 @@ class App:
             "tool_args": tk.StringVar(value=TOOL_ARGS["shp"]),
             "engine": tk.StringVar(value=ENGINES[0][0]),
             "tile_size": tk.StringVar(value="256"),
+            "out_format": tk.StringVar(value=FORMATS[0][0]),
             "visible_km": tk.StringVar(),
         }
         self.var_no_convert = tk.BooleanVar()
@@ -117,19 +121,25 @@ class App:
         self._row(adv, 2, "name", "中间 SHP 名", only="shp")
         self._row(adv, 3, "work", "中间目录", only="shp")
         self._row(adv, 4, "engine", "转换引擎", only="shp",
-                  values=[label for label, _v in ENGINES], hint="只走 Windows 转换器（带 LOD）")
-        self._row(adv, 5, "visible_km", "可见距离(km)",
+                  values=[label for label, _v in ENGINES],
+                  hint="纯 Python 无 LOD，适合小数据/容器/要 glb")
+        self._row(adv, 5, "out_format", "输出格式", only="shp",
+                  values=[label for label, _v in FORMATS],
+                  hint="glb 只在「纯 Python」引擎下可用；转换器只能写 b3dm")
+        self._row(adv, 6, "tile_size", "瓦片边长(m)", only="shp",
+                  hint="仅「纯 Python」引擎用，按切平面米数网格分块")
+        self._row(adv, 7, "visible_km", "可见距离(km)",
                   hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
-        self._row(adv, 6, "bat", "转换器路径", browse=self._pick_bat,
+        self._row(adv, 8, "bat", "转换器路径", browse=self._pick_bat,
                   hint="默认自动找 bin\\convert-shp.bat")
         self._row(adv, 7, "tool_args", "工具附加参数",
                   hint="--height 由高度字段自动同步，无需在此填写")
         self.chk_convert = ttk.Checkbutton(adv, text="只预处理不转换（--no-convert）",
                                            variable=self.var_no_convert)
-        self.chk_convert.grid(row=8, column=1, sticky="w", padx=4, pady=3)
+        self.chk_convert.grid(row=10, column=1, sticky="w", padx=4, pady=3)
         self.chk_geofix = ttk.Checkbutton(adv, text="不纠偏，直接用工具结果（--no-geo-fix）",
                                           variable=self.var_no_geo_fix)
-        self.chk_geofix.grid(row=9, column=1, sticky="w", padx=4, pady=3)
+        self.chk_geofix.grid(row=11, column=1, sticky="w", padx=4, pady=3)
         adv.columnconfigure(1, weight=1)
         self._mode_widgets = {"shp": [self.chk_convert], "osgb": [self.chk_geofix]}
 
@@ -171,7 +181,23 @@ class App:
         self.web_btn = ttk.Button(btns, text="Web 界面", command=self._open_web)
         self.web_btn.pack(side="right", padx=(0, 8))
         self._apply_mode()
+        self.widgets["engine"].bind("<<ComboboxSelected>>", lambda _e: self._sync_format())
+        self.widgets["out_format"].bind("<<ComboboxSelected>>", lambda _e: self._on_format())
 
+    def _sync_format(self):
+        """切到非 native 引擎时，glb 退回 b3dm（转换器写不了 glb）。"""
+        engine = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
+        if engine != "native" and FORMAT_NAME.get(self.vars["out_format"].get()) == "glb":
+            self.vars["out_format"].set(FORMATS[0][0])
+            self.status_var.set("glb（3D Tiles 1.1）需要「纯 Python」引擎，已改回 b3dm")
+
+    def _on_format(self):
+        """选 glb 时自动把引擎切到纯 Python。"""
+        if FORMAT_NAME.get(self.vars["out_format"].get()) != "glb":
+            return
+        if ENGINE_NAME.get(self.vars["engine"].get(), "auto") != "native":
+            self.vars["engine"].set(ENGINES[2][0])
+            self.status_var.set("已切到「纯 Python」引擎：glb（3D Tiles 1.1）只有它能写")
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…", only=None,
              values=None, editable=False):
         pad = dict(padx=4, pady=3)
@@ -394,7 +420,7 @@ class App:
         v["no_convert"] = self.var_no_convert.get()
         v["no_geo_fix"] = self.var_no_geo_fix.get()
         v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
-        v["out_format"] = "b3dm"
+        v["out_format"] = FORMAT_NAME.get(self.vars["out_format"].get(), "b3dm")
         return v
 
     def _start(self):

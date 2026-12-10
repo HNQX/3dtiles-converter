@@ -240,8 +240,14 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <div class="field shp-only"><label>要素上限</label><input type="text" id="limit" placeholder="试跑用，留空为全部"></div>
     <div class="field shp-only"><label>转换引擎</label><select id="engine">
       <option value="auto">自动（有转换器就用）</option>
-      <option value="tool">Windows 转换器 _3dtile.exe</option>
+      <option value="tool">Windows 转换器 _3dtile.exe（带 LOD）</option>
+      <option value="native">纯 Python 写出（无 LOD，可出 glb）</option>
     </select></div>
+  <div class="field shp-only"><label>输出格式</label><select id="out_format">
+    <option value="b3dm">b3dm（3D Tiles 1.0）</option>
+    <option value="glb">glb（3D Tiles 1.1）</option>
+  </select><div class="hint">glb 只在「纯 Python」引擎下可用</div></div>
+  <div class="field shp-only"><label>瓦片边长(m)</label><input type="text" id="tile_size" value="256"><div class="hint">仅「纯 Python」引擎使用</div></div>
   <div class="field shp-only"><label>可见距离(km)</label><input type="text" id="visible_km" placeholder="留空=按数据范围自动"><div class="hint">填 10 = 相机进入 10 km 内就开始出瓦片</div></div>
     <div class="field"><label>转换器路径</label><input type="text" id="bat"><div class="hint">留空则用脚本旁 bin\\convert-shp.bat</div></div>
     <div class="field"><label>工具附加参数</label><input type="text" id="tool_args" value="--enable-lod --enable-simplify"><div class="hint">--height 由高度字段同步</div></div>
@@ -267,7 +273,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 <script>
 let seq=0, polling=null, cfg={};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","visible_km"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
@@ -300,6 +306,14 @@ async function loadFields(){
 }
 $("shp").addEventListener("change",loadFields);
 $("shp").addEventListener("blur",loadFields);
+function syncFormat(){
+  const isNative=$("engine").value==="native";
+  if($("out_format").value==="glb"&&!isNative)$("engine").value="native";
+}
+$("out_format").addEventListener("change",syncFormat);
+$("engine").addEventListener("change",()=>{
+  if($("engine").value!=="native"&&$("out_format").value==="glb")$("out_format").value="b3dm";
+});
 async function jpost(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});return r.json();}
 function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
 function paint(lines){
@@ -348,11 +362,12 @@ names.forEach(n=>{const el=$(n);if(el)el.oninput=applyMode;});
   $("env").textContent="Python "+cfg.python+" · "+(cfg.os==="nt"?"Windows":"Linux/macOS")
     +" · 目录 "+cfg.base+" · Windows 转换器 "+(cfg.toolReady?"可用":"不可用（没有 bin\\_3dtile.exe）");
   if(!cfg.toolReady){
-    $("env").textContent+=" · 把便携包的 bin\\ 目录放回脚本旁才能转换";
-    $("start").disabled=true;
+    const sel=$("engine"); sel.querySelector('option[value=tool]').disabled=true;
+    sel.value="native";
+    $("env").textContent+=" · 改走纯 Python（无 LOD）";
   }
   if(!cfg.hasTk)$("env").textContent+=" · GUI 未装 tkinter";
-  applyMode(); polling=setInterval(poll,2000);
+  syncFormat(); applyMode(); polling=setInterval(poll,2000);
 })();
 </script></body></html>
 """
