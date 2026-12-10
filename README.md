@@ -65,11 +65,17 @@ SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 �
 
 ## 更新发布
 
-推送代码只更新仓库；需要发新版时打 tag 并推送，GitHub Actions 会自动打包并发布 Release：
+双击 [`发布新版本.bat`](./发布新版本.bat)，按提示输版本号（如 `v1.0.4`）和 GitHub classic token，
+脚本会：检查分支与工作区 → 推 main → 建附注 tag → 推 tag → 触发 Actions 打包。
+
+- token 需要 `repo` 权限（<https://github.com/settings/tokens>），输入时不回显，
+  只在本次命令里当一次性地址用，**不写进 `.git\config` 或任何文件**
+- 连不上 GitHub 时会问代理地址（如 `http://127.0.0.1:10808`），留空则直连
+- 也可以手动：
 
 ```bash
-git tag v1.0.2
-git push origin v1.0.2
+git tag v1.0.4
+git push origin v1.0.4
 ```
 
 打包逻辑见 [.github/workflows/release.yml](.github/workflows/release.yml)（排除 .git、
