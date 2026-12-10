@@ -68,6 +68,7 @@ class App:
             "engine": tk.StringVar(value=ENGINES[0][0]),
             "tile_size": tk.StringVar(value="256"),
             "out_format": tk.StringVar(value=FORMATS[0][0]),
+            "visible_km": tk.StringVar(),
         }
         self.var_no_convert = tk.BooleanVar()
         self.var_no_geo_fix = tk.BooleanVar()
@@ -126,16 +127,18 @@ class App:
         self._row(adv, 6, "out_format", "输出格式", only="shp",
                   values=[label for label, _v in FORMATS],
                   hint="glb 需配合「纯 Python」引擎；转换器只能写 b3dm")
-        self._row(adv, 7, "bat", "转换器路径", browse=self._pick_bat,
+        self._row(adv, 7, "visible_km", "可见距离(km)",
+                  hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
+        self._row(adv, 8, "bat", "转换器路径", browse=self._pick_bat,
                   hint="默认自动找 bin\\convert-shp.bat")
-        self._row(adv, 8, "tool_args", "工具附加参数",
+        self._row(adv, 9, "tool_args", "工具附加参数",
                   hint="--height 由高度字段自动同步，无需在此填写")
         self.chk_convert = ttk.Checkbutton(adv, text="只预处理不转换（--no-convert）",
                                            variable=self.var_no_convert)
-        self.chk_convert.grid(row=9, column=1, sticky="w", padx=4, pady=3)
+        self.chk_convert.grid(row=10, column=1, sticky="w", padx=4, pady=3)
         self.chk_geofix = ttk.Checkbutton(adv, text="不纠偏，直接用工具结果（--no-geo-fix）",
                                           variable=self.var_no_geo_fix)
-        self.chk_geofix.grid(row=10, column=1, sticky="w", padx=4, pady=3)
+        self.chk_geofix.grid(row=11, column=1, sticky="w", padx=4, pady=3)
         adv.columnconfigure(1, weight=1)
         self._mode_widgets = {"shp": [self.chk_convert], "osgb": [self.chk_geofix]}
 

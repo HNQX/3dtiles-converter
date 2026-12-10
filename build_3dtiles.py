@@ -470,6 +470,41 @@ def apply_ge_scale(out_dir, factor, quiet=False):
     return n
 
 
+# Cesium 屏幕误差模型：sse = ge*屏高/(距离*2tan(fov/2))，默认屏高 1080、
+# 垂直 fov 60°、最大屏幕误差 16 像素，于是某级瓦片只在 ge*58.46 米 以内才被请求。
+M_PER_GE = 1080.0 / (16.0 * 2.0 * math.tan(math.radians(30.0)))
+
+
+def _min_empty_ge(out_dir):
+    """所有「没有 content 的节点」里最小的 geometricError。
+
+    这些节点不细化就什么都不画，它们才是「飞多远开始出图」的约束；有 content
+    的叶子节点不被请求也只是少画一块，不会整片空白。
+    """
+    min_ge = None
+    for path in _iter_tilesets(out_dir):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                other = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        for node in _nodes(other):
+            if node.get("content"):
+                continue
+            ge = node.get("geometricError")
+            if isinstance(ge, (int, float)) and ge > 0:
+                min_ge = ge if min_ge is None else min(min_ge, ge)
+    return min_ge
+
+
+def ge_scale_for_distance(out_dir, meters):
+    """让「无 content 节点」在 meters 米外就触发细化，返回需要的放大倍数。"""
+    min_ge = _min_empty_ge(out_dir)
+    if not min_ge or meters <= 0:
+        return 1.0
+    return max(0.1, min(1000.0, float(meters) / (float(min_ge) * M_PER_GE)))
+
+
 def auto_ge_scale(out_dir, cap=64.0):
     """算出该把 geometricError 放大多少倍。
 
@@ -490,19 +525,7 @@ def auto_ge_scale(out_dir, cap=64.0):
     if diag <= 0:
         return 1.0
     target = diag / 40.0
-    min_ge = None
-    for path in _iter_tilesets(out_dir):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                other = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        for node in _nodes(other):
-            if node.get("content"):
-                continue          # 有内容就能直接画，不影响「是否空白」
-            ge = node.get("geometricError")
-            if isinstance(ge, (int, float)) and ge > 0:
-                min_ge = ge if min_ge is None else min(min_ge, ge)
+    min_ge = _min_empty_ge(out_dir)
     if not min_ge:
         return 1.0
     return max(1.0, min(cap, target / float(min_ge)))
@@ -798,8 +821,15 @@ def main_osgb(args):
 
 
 def _finish_ge(args, out_dir):
-    """收尾把 geometricError 标定到与数据范围相称，否则要拉到很近才开始出瓦片。"""
-    factor = args.ge_scale if args.ge_scale > 0 else auto_ge_scale(out_dir)
+    """收尾把 geometricError 标定到与数据范围相称，否则要拉到很近才开始出瓦片。
+
+    优先级：--visible-km（直接给「多远开始出图」）> --ge-scale > 自动（按数据范围）。
+    """
+    if getattr(args, "visible_km", 0) > 0:
+        factor = ge_scale_for_distance(out_dir, args.visible_km * 1000.0)
+        print(f"目标：{args.visible_km:g} km 内开始出瓦片（geometricError ×{factor:.2f}）")
+    else:
+        factor = args.ge_scale if args.ge_scale > 0 else auto_ge_scale(out_dir)
     if factor > 1.05:
         apply_ge_scale(out_dir, factor)
     elif abs(factor - 1.0) <= 1e-6:
@@ -848,6 +878,9 @@ def main():
     ap.add_argument("--ge-scale", type=float, default=0.0,
                     help="把产物里所有 geometricError 乘这个系数；0（默认）按数据范围自动标定，"
                          "1 保持转换工具原值。数值太小会让 Cesium 必须凑得很近才开始加载瓦片")
+    ap.add_argument("--visible-km", type=float, default=0.0,
+                    help="直接指定「相机在多少公里内开始出瓦片」（如 10），比 --ge-scale 直观；"
+                         "优先于 --ge-scale，0 表示不指定")
     args = ap.parse_args()
 
     if args.list_fields is not None:

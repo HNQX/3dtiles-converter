@@ -58,6 +58,7 @@ FIELDS = {
     "engine": "auto",
     "tile_size": "256",
     "out_format": "b3dm",
+    "visible_km": "",
     "no_convert": False,
     "no_geo_fix": False,
 }
@@ -199,6 +200,15 @@ def build_command(v):
             args += ["--tile-size", str(tsz)]
         except ValueError:
             errors.append("瓦片边长必须是正数（米）")
+    vis = text(v, "visible_km")
+    if vis:
+        try:
+            km = float(vis)
+            if km <= 0:
+                raise ValueError
+            args += ["--visible-km", str(km)]
+        except ValueError:
+            errors.append("可见距离必须是正数（公里），例如 10")
     fmt = text(v, "out_format") or "b3dm"
     if fmt not in ("b3dm", "glb"):
         errors.append("输出格式只能是 b3dm 或 glb")

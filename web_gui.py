@@ -248,6 +248,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <option value="b3dm">b3dm（3D Tiles 1.0）</option>
     <option value="glb">glb（3D Tiles 1.1）</option>
   </select><div class="hint">选 glb 会自动把引擎切到「纯 Python」；转换器只能写 b3dm</div></div>
+  <div class="field shp-only"><label>可见距离(km)</label><input type="text" id="visible_km" placeholder="留空=按数据范围自动"><div class="hint">填 10 = 相机进入 10 km 内就开始出瓦片</div></div>
     <div class="field"><label>转换器路径</label><input type="text" id="bat"><div class="hint">留空则用脚本旁 bin\\convert-shp.bat</div></div>
     <div class="field"><label>工具附加参数</label><input type="text" id="tool_args" value="--enable-lod --enable-simplify"><div class="hint">--height 由高度字段同步；native 引擎忽略此项</div></div>
     <div class="field shp-only"><label>中间 SHP 名</label><input type="text" id="name"></div>
@@ -272,7 +273,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 <script>
 let seq=0, polling=null, cfg={};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
