@@ -389,6 +389,125 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _bv_diag(bv):
+    """包围盒/region/sphere 的对角线长度（米），用来标定 geometricError。"""
+    if not isinstance(bv, dict):
+        return 0.0
+    if "box" in bv:
+        box = bv["box"]
+        if not isinstance(box, list) or len(box) != 12:
+            return 0.0
+        half = [math.sqrt(sum(box[3 + 3 * i + j] ** 2 for j in range(3))) for i in range(3)]
+        return 2.0 * math.sqrt(sum(h * h for h in half))
+    if "sphere" in bv:
+        sph = bv["sphere"]
+        return 2.0 * float(sph[3]) if isinstance(sph, list) and len(sph) == 4 else 0.0
+    if "region" in bv:
+        reg = bv["region"]
+        if not isinstance(reg, list) or len(reg) != 6:
+            return 0.0
+        w, s, e, n = (math.degrees(reg[0]), math.degrees(reg[1]),
+                      math.degrees(reg[2]), math.degrees(reg[3]))
+        lat_c = 0.5 * (s + n)
+        dx = (e - w) * 111320.0 * math.cos(math.radians(lat_c))
+        dy = (n - s) * 110540.0
+        dz = abs(reg[5] - reg[4])
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+    return 0.0
+
+
+def _iter_tilesets(out_dir):
+    for root, _, files in os.walk(out_dir):
+        for name in files:
+            if name.lower().endswith(".json"):
+                yield os.path.join(root, name)
+
+
+def _nodes(ts):
+    """深度优先遍历 tileset 里所有节点（含 root）。"""
+    stack = [ts.get("root")]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        yield node
+        stack.extend(node.get("children") or [])
+
+
+def apply_ge_scale(out_dir, factor, quiet=False):
+    """把整个产物里所有 geometricError 乘同一个系数。
+
+    为什么可以统一乘：工具的 GE 是按层递减的（354 → 177 → 85），乘一个常数不改
+    层间比例、不改 LOD 跳转的相对顺序，只把「切到下一级」的距离一起推远。
+    不改层间比例就不用动包围盒，也不会让远处白白多请求瓦片。
+    """
+    if abs(factor - 1.0) < 1e-6:
+        return 0
+    n = 0
+    for path in _iter_tilesets(out_dir):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                ts = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        changed = False
+        top = ts.get("geometricError")
+        if isinstance(top, (int, float)) and top > 0:
+            ts["geometricError"] = round(top * factor, 3)
+            changed = True
+        for node in _nodes(ts):
+            ge = node.get("geometricError")
+            if isinstance(ge, (int, float)) and ge > 0:
+                node["geometricError"] = round(ge * factor, 3)
+                changed = True
+        if changed:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(ts, fh)
+            n += 1
+    if not quiet:
+        print(f"已把 {n} 个 tileset.json 的 geometricError 放大 {factor:.1f} 倍："
+              f"远处也能开始加载（可用 --ge-scale 1 关掉）")
+    return n
+
+
+def auto_ge_scale(out_dir, cap=64.0):
+    """算出该把 geometricError 放大多少倍。
+
+    Cesium 的规则是 sse = ge * 屏高 / (距离 * 2tan(fov/2))，默认屏高 1080、
+    垂直 fov 60°（2tan30°≈1.155）、阈值 16，即某级只在 ge*58.4 米 以内才会被
+    请求。关键约束落在「没有 content 的中间节点」上：它们不细化就什么都不画，
+    因此这些节点的 ge 必须跟数据范围相称，否则远处整片空白（典型现象：必须
+    放大到几公里内才看到楼）。
+    目标：相机距离≈1.5 倍数据对角线时就应该开始出图。
+    """
+    entry = os.path.join(out_dir, "tileset.json")
+    try:
+        with open(entry, "r", encoding="utf-8") as fh:
+            ts = json.load(fh)
+    except (OSError, ValueError):
+        return 1.0
+    diag = _bv_diag((ts.get("root") or {}).get("boundingVolume"))
+    if diag <= 0:
+        return 1.0
+    target = diag / 40.0
+    min_ge = None
+    for path in _iter_tilesets(out_dir):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                other = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        for node in _nodes(other):
+            if node.get("content"):
+                continue          # 有内容就能直接画，不影响「是否空白」
+            ge = node.get("geometricError")
+            if isinstance(ge, (int, float)) and ge > 0:
+                min_ge = ge if min_ge is None else min(min_ge, ge)
+    if not min_ge:
+        return 1.0
+    return max(1.0, min(cap, target / float(min_ge)))
+
+
 def patch(tileset_json, info):
     with open(tileset_json, "r", encoding="utf-8") as fh:
         ts = json.load(fh)
@@ -674,7 +793,19 @@ def main_osgb(args):
     else:
         print("纠偏：逐瓦片写回锚点 transform…")
         patch_osgb(args.out, meta, args.geoid_offset)
+    _finish_ge(args, args.out)
     report(args.out)
+
+
+def _finish_ge(args, out_dir):
+    """收尾把 geometricError 标定到与数据范围相称，否则要拉到很近才开始出瓦片。"""
+    factor = args.ge_scale if args.ge_scale > 0 else auto_ge_scale(out_dir)
+    if factor > 1.05:
+        apply_ge_scale(out_dir, factor)
+    elif abs(factor - 1.0) <= 1e-6:
+        pass
+    else:
+        apply_ge_scale(out_dir, 1.0 / factor, quiet=True)
 
 
 def main():
@@ -714,6 +845,9 @@ def main():
     ap.add_argument("--work", default=None, help="中间 SHP 与 info.json 目录，默认输出目录旁的 _prep")
     ap.add_argument("--name", default=None, help="中间 SHP 的主文件名，默认取输入文件名")
     ap.add_argument("--no-convert", action="store_true", help="只做预处理，不调用转换工具（SHP）")
+    ap.add_argument("--ge-scale", type=float, default=0.0,
+                    help="把产物里所有 geometricError 乘这个系数；0（默认）按数据范围自动标定，"
+                         "1 保持转换工具原值。数值太小会让 Cesium 必须凑得很近才开始加载瓦片")
     args = ap.parse_args()
 
     if args.list_fields is not None:
@@ -804,6 +938,7 @@ def main():
                          "Failed to open attribute database / Unable to open 之类，"
                          "把路径改成纯英文再试")
     patch(ts_json, info)
+    _finish_ge(args, args.out)
     report(args.out)
 
 

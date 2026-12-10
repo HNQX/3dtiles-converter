@@ -421,6 +421,10 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
 
     lon_c = 0.5 * (float(flat_lon.min()) + float(flat_lon.max()))
     lat_c = 0.5 * (float(flat_lat.min()) + float(flat_lat.max()))
+    span_x = ((float(flat_lon.max()) - float(flat_lon.min()))
+              * 111320.0 * math.cos(math.radians(lat_c)))
+    span_y = (float(flat_lat.max()) - float(flat_lat.min())) * 110540.0
+    root_ge = max(1.0, math.hypot(span_x, span_y))
     east, north, _ = enu_basis(lon_c, lat_c)
     delta = ecef(flat_lon, flat_lat, ground) - ecef(lon_c, lat_c, 0.0)
     plane_e = delta @ east
@@ -528,12 +532,13 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
         json.dump({
             "asset": {"version": "1.1" if out_format == "glb" else "1.0", "generator": GEN},
             # 顶层 geometricError 是规范必填项：缺了它 Cesium 算不出屏幕误差，
-            # 会停在顶层 tileset.json 不再请求任何瓦片
-            "geometricError": float(4.0 * tile_size),
+            # 会停在顶层 tileset.json 不再请求任何瓦片。值按数据范围标定：写死
+            # 4*tile_size 会让几十公里的城市要拉到几公里内才出图。
+            "geometricError": root_ge,
             "root": {
                 "boundingVolume": {"region": [lon_min * D2R, lat_min * D2R, lon_max * D2R,
                                               lat_max * D2R, z_min, z_max]},
-                "geometricError": float(4.0 * tile_size),
+                "geometricError": root_ge,
                 "refine": "REPLACE",
                 "children": children,
             },

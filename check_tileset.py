@@ -137,6 +137,10 @@ def walk(root_file, problems, stats, depth=0, seen=None):
             problems.append(f"{root_file}: 第 {lvl} 层节点缺 geometricError")
         elif not math.isfinite(ge) or ge < 0:
             problems.append(f"{root_file}: 第 {lvl} 层 geometricError={ge} 非法")
+        elif ge > 0 and not node.get("content"):
+            # 无 content 的节点不细化就什么都不画，它的 ge 决定「多远开始出图」
+            cur = stats.get("min_empty_ge")
+            stats["min_empty_ge"] = ge if cur is None else min(cur, ge)
 
         for c in node.get("children") or []:
             stack.append((c, lvl + 1))
@@ -167,7 +171,7 @@ def walk(root_file, problems, stats, depth=0, seen=None):
 
 
 def describe_origin(tileset_file):
-    """把根 transform 的平移换算成经纬度，顺带报告根包围盒的规模。"""
+    """把根 transform 的平移换算成经纬度，顺带报告根包围盒的规模与可见距离。"""
     try:
         from build_3dtiles import ecef_to_geodetic
     except Exception:
@@ -191,6 +195,12 @@ def describe_origin(tileset_file):
         info["region_deg"] = (math.degrees(r[0]), math.degrees(r[1]),
                               math.degrees(r[2]), math.degrees(r[3]))
         info["region_h"] = (r[4], r[5])
+    info["root_ge"] = root.get("geometricError")
+    try:
+        from build_3dtiles import _bv_diag
+        info["diag"] = _bv_diag(root.get("boundingVolume"))
+    except Exception:
+        info["diag"] = 0.0
     return info
 
 
@@ -214,6 +224,11 @@ def main():
           f"内容文件引用 {stats['contents']} 个（缺失 {stats['missing']}）")
     print(f"asset.version: {', '.join(sorted(v or '(空)' for v in stats['versions']))}"
           f"  内容类型: {', '.join(sorted(stats['ext'])) or '(无)'}")
+    blocked = stats.get("min_empty_ge")
+    if blocked:
+        far = blocked * 1080.0 / (16.0 * 2.0 * math.tan(math.radians(30.0)))
+        print(f"可见距离：约 {far / 1000:.1f} km 内才会真正出瓦片"
+              f"（受「无 content 节点」的最小 geometricError {blocked:.1f} m 限制）")
 
     info = describe_origin(ts_file) or {}
     if "origin" in info:
@@ -226,6 +241,17 @@ def main():
         w, s, e, n = info["region_deg"]
         print(f"根 region: 经度 {w:.6f}~{e:.6f} 纬度 {s:.6f}~{n:.6f} "
               f"高 {info['region_h'][0]:.1f}~{info['region_h'][1]:.1f} m")
+
+    ge = info.get("root_ge")
+    diag = info.get("diag")
+    if ge and diag:
+        # sse = ge*屏高/(距离*2tan(fov/2))，默认屏高 1080、垂直 fov 60°、阈值 16
+        far = ge * 1080.0 / (16.0 * 2.0 * math.tan(math.radians(30.0)))
+        print(f"根 geometricError: {ge:.1f} m  数据范围对角线: {diag:.0f} m")
+        print(f"→ Cesium 默认设置下，相机约在 {far / 1000:.1f} km 内才开始请求瓦片")
+        if far * 2 < diag:
+            print("  警告：这个距离远小于数据范围，远处会看不到东西；"
+                  "用 --ge-scale 0（自动）或更大的值重新生成")
 
     if problems:
         uniq = list(dict.fromkeys(problems))
