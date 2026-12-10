@@ -966,9 +966,12 @@ def main():
         return
 
     extra = (args.tool_args or SHP_TOOL_ARGS).split()
+    # --height 必须始终存在：工具没有它直接报
+    # "you must set the height field by --height xxx" 并退出。
+    # 所以只要 --tool-args 里没写，哪怕字段名就是默认的 Height 也要补上。
     if "--height" in extra:
         extra[extra.index("--height") + 1] = args.height_field
-    elif args.height_field != "Height":
+    else:
         extra += ["--height", args.height_field]
     convert(args.bat, "shape", in_shp, args.out, extra)
 

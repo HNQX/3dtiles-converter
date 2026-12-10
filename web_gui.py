@@ -254,6 +254,10 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <div class="field shp-only"><label>中间 SHP 名</label><input type="text" id="name"></div>
     <div class="field shp-only"><label>中间目录</label><input type="text" id="work"></div>
   </div>
+  <div class="field shp-only" style="margin-top:4px">
+    <label class="chk"><input type="checkbox" id="draco"> <b>Draco 网格压缩</b> —— 几何体积降 3~6 倍，带宽省、首屏更快</label>
+    <div class="hint">代价：转换更慢；客户端需 Draco 解码器。LOD 模式下 LOD0 不压缩、LOD1/LOD2 压缩，近处画质不变。CesiumJS 1.50+ 内置解码器；老版本或自打包缺 draco 会白屏，建议先小范围（要素上限）试。</div>
+  </div>
   <div class="btns">
     <label class="chk shp-only"><input type="checkbox" id="no_convert"> 只预处理不转换</label>
     <label class="chk osgb-only hidden"><input type="checkbox" id="no_geo_fix"> 不纠偏，直接用工具结果</label>
@@ -277,6 +281,7 @@ const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","li
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
+  v.draco=$("draco").checked;
   v.no_convert=$("no_convert").checked; v.no_geo_fix=$("no_geo_fix").checked;
   return v;
 }
@@ -304,6 +309,11 @@ async function loadFields(){
     else{$("hfHint").textContent="共 "+r.fields.length+" 个字段，请自己选";}
   }catch(e){$("hfHint").textContent="读字段失败";}
 }
+$("draco") && $("draco").addEventListener("change",()=>{
+  const parts=$("tool_args").value.split(" ").filter(Boolean).filter(t=>t!=="--enable-draco");
+  if($("draco").checked)parts.push("--enable-draco");
+  $("tool_args").value=parts.join(" ");
+});
 $("shp").addEventListener("change",loadFields);
 $("shp").addEventListener("blur",loadFields);
 function syncFormat(){

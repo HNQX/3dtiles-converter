@@ -59,6 +59,7 @@ FIELDS = {
     "tile_size": "256",
     "out_format": "b3dm",
     "visible_km": "",
+    "draco": False,
     "no_convert": False,
     "no_geo_fix": False,
 }
@@ -72,6 +73,21 @@ def spec(**over):
 
 def text(v, key):
     return str(v.get(key, "") or "").strip()
+
+
+def toggle_arg(tool_args, flag, on):
+    """在附加参数串里加/去某个布尔开关，其余参数原样保留。"""
+    parts = tool_args.split()
+    if on:
+        if flag not in parts:
+            parts.append(flag)
+    else:
+        parts = [p for p in parts if p != flag]
+    return " ".join(parts)
+
+
+def has_arg(tool_args, flag):
+    return flag in tool_args.split()
 
 
 def sync_height(tool_args, height_field):
@@ -152,6 +168,10 @@ def append_common(args, v, errors, height_field=None):
     tool_args = text(v, "tool_args")
     if engine == "native":
         tool_args = ""  # 没有外部工具可传参，留着只会让人以为生效了
+    else:
+        # 界面上「Draco 压缩」勾选框是权威来源：勾了补 --enable-draco，取消就删掉，
+        # 不靠用户自己往附加参数里手打
+        tool_args = toggle_arg(tool_args, "--enable-draco", bool(v.get("draco")))
     if height_field and tool_args:
         tool_args = sync_height(tool_args, height_field)
     if tool_args:

@@ -70,6 +70,7 @@ class App:
             "out_format": tk.StringVar(value=FORMATS[0][0]),
             "visible_km": tk.StringVar(),
         }
+        self.var_draco = tk.BooleanVar(value=False)
         self.var_no_convert = tk.BooleanVar()
         self.var_no_geo_fix = tk.BooleanVar()
         self.var_mode = tk.StringVar(value="shp")
@@ -134,12 +135,22 @@ class App:
                   hint="默认自动找 bin\\convert-shp.bat")
         self._row(adv, 7, "tool_args", "工具附加参数",
                   hint="--height 由高度字段自动同步，无需在此填写")
+        self.chk_draco = ttk.Checkbutton(
+            adv, variable=self.var_draco,
+            text="Draco 网格压缩：几何体积降 3~6 倍，带宽省、首屏快；"
+                 "代价是转换更慢，且客户端需 Draco 解码器")
+        self.chk_draco.grid(row=12, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(adv, foreground="#888", wraplength=760, justify="left",
+                  text="LOD 模式下 LOD0 不压缩、LOD1/LOD2 压缩，近处画质不变。"
+                       "CesiumJS 1.50+ 内置解码器；老版本或自打包缺 draco 会白屏，"
+                       "建议先 --limit 小范围试。").grid(
+            row=13, column=0, columnspan=3, sticky="w", padx=(28, 4))
         self.chk_convert = ttk.Checkbutton(adv, text="只预处理不转换（--no-convert）",
                                            variable=self.var_no_convert)
-        self.chk_convert.grid(row=10, column=1, sticky="w", padx=4, pady=3)
+        self.chk_convert.grid(row=14, column=1, sticky="w", padx=4, pady=3)
         self.chk_geofix = ttk.Checkbutton(adv, text="不纠偏，直接用工具结果（--no-geo-fix）",
                                           variable=self.var_no_geo_fix)
-        self.chk_geofix.grid(row=11, column=1, sticky="w", padx=4, pady=3)
+        self.chk_geofix.grid(row=15, column=1, sticky="w", padx=4, pady=3)
         adv.columnconfigure(1, weight=1)
         self._mode_widgets = {"shp": [self.chk_convert], "osgb": [self.chk_geofix]}
 
@@ -417,6 +428,7 @@ class App:
         """tk 变量 -> task_spec.build_command 认得的字段字典。"""
         v = {k: var.get() for k, var in self.vars.items()}
         v["mode"] = self.var_mode.get()
+        v["draco"] = self.var_draco.get()
         v["no_convert"] = self.var_no_convert.get()
         v["no_geo_fix"] = self.var_no_geo_fix.get()
         v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
