@@ -527,6 +527,9 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
     with open(os.path.join(out_dir, "tileset.json"), "w", encoding="utf-8") as fh:
         json.dump({
             "asset": {"version": "1.1" if out_format == "glb" else "1.0", "generator": GEN},
+            # 顶层 geometricError 是规范必填项：缺了它 Cesium 算不出屏幕误差，
+            # 会停在顶层 tileset.json 不再请求任何瓦片
+            "geometricError": float(4.0 * tile_size),
             "root": {
                 "boundingVolume": {"region": [lon_min * D2R, lat_min * D2R, lon_max * D2R,
                                               lat_max * D2R, z_min, z_max]},

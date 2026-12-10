@@ -631,6 +631,28 @@ def report(out_dir):
     fmt = "glb / 3D Tiles 1.1" if any(f.lower().endswith(".glb") for f in tiles) \
         else "b3dm / 3D Tiles 1.0"
     print(f"完成：{len(tiles)} 个瓦片内容（{fmt}），输出 {out_dir}")
+    if not _self_check(out_dir):
+        print("自检未通过：上面的问题会让 Cesium 只请求 tileset.json 而不加载瓦片；"
+              "可单独运行 python check_tileset.py \"输出目录\" 看完整报告")
+
+def _self_check(out_dir):
+    """收尾自检：JSON 可解析、包围盒非退化、所有 content.uri 都指向存在的文件。"""
+    ts = os.path.join(out_dir, "tileset.json")
+    if not os.path.isfile(ts):
+        return True
+    try:
+        import check_tileset
+    except Exception:
+        return True
+    problems, stats = [], {"tilesets": 0, "nodes": 0, "contents": 0, "missing": 0,
+                           "versions": set(), "ext": set()}
+    check_tileset.walk(ts, problems, stats)
+    uniq = list(dict.fromkeys(problems))
+    print(f"自检：{stats['tilesets']} 个 tileset.json / {stats['contents']} 个内容文件"
+          + (f"，{len(uniq)} 处异常" if uniq else "，缺失 0，结构正常"))
+    for p in uniq[:5]:
+        print("  - " + p)
+    return not uniq
     print("把输出目录放进任意静态服务，图层地址就是该目录下的 tileset.json")
 
 
