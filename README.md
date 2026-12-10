@@ -31,11 +31,13 @@ Windows 便携包。
 
 ```bash
 pip install -r requirements.txt   # 或 pip install numpy rasterio pyshp pyproj
-python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名
+python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名 --visible-km 10
 python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
-python build_3dtiles.py --shp "建筑.shp" --out "输出目录" --engine native   # 不调 _3dtile.exe
-python build_3dtiles.py --shp "建筑.shp" --out "输出目录" --engine native --out-format glb  # 3D Tiles 1.1
 ```
+
+SHP 白模走 `bin\_3dtile.exe`（`--enable-lod --enable-simplify`）。`--visible-km` 控制
+「相机进入多少公里内开始出瓦片」，留空自动按数据范围标定。`--engine native`（纯 Python、
+无 LOD）仍保留给 Docker/Linux，界面上已不提供；`--out-format glb` 只能配合它用。
 
 不知道高度字段叫什么时：`python build_3dtiles.py --list-fields 建筑.shp` 会列出全部 DBF 字段
 并标出猜的高度字段；也可以直接加 `--auto-height-field` 让它自己选。图形界面与 Web

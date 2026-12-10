@@ -134,6 +134,11 @@ def append_common(args, v, errors, height_field=None):
     """两种输入都有的转换器路径与附加参数。"""
     bat = text(v, "bat")
     engine = text(v, "engine") or "auto"
+    if not bat and engine == "tool":
+        # 没填就自动用脚本旁的 bin\\convert-shp.bat，不让用户先填路径才能跑
+        auto_bat = default_bat()
+        if os.path.exists(auto_bat):
+            bat = auto_bat
     if bat:
         if not os.path.exists(bat):
             if engine == "tool":
@@ -143,7 +148,7 @@ def append_common(args, v, errors, height_field=None):
         else:
             args += ["--bat", bat]
     elif engine == "tool":
-        errors.append("选了 Windows 转换器但没填转换器路径")
+        errors.append(f"找不到 Windows 转换器，请把便携包的 bin\\ 目录放回：{default_bat()}")
     tool_args = text(v, "tool_args")
     if engine == "native":
         tool_args = ""  # 没有外部工具可传参，留着只会让人以为生效了
