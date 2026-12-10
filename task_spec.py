@@ -57,6 +57,7 @@ FIELDS = {
     "tool_args": TOOL_ARGS["shp"],
     "engine": "auto",
     "tile_size": "256",
+    "out_format": "b3dm",
     "no_convert": False,
     "no_geo_fix": False,
 }
@@ -90,8 +91,42 @@ def count_b3dm(root_dir):
     n = 0
     if root_dir and os.path.isdir(root_dir):
         for _, _, files in os.walk(root_dir):
-            n += sum(1 for f in files if f.lower().endswith(".b3dm"))
+            n += sum(1 for f in files if f.lower().endswith((".b3dm", ".glb")))
     return n
+
+
+# 高度字段的常见命名，按优先级从高到低匹（dlbf 字段名限 10 字符，所以缩写很多）
+HEIGHT_HINTS = ("bldg_heigh", "bldgheight", "buildheight", "buildingheight", "height",
+                "hight", "bldg_h", "bldgh", "height_m", "h_m", "floors", "floor",
+                "层数", "楼高", "高度", "层高")
+
+
+def read_fields(shp_path):
+    """读 DBF 字段名列表（按文件里的顺序，不含 DeletionFlag）。
+
+    只用 pyshp，不引入 GIS 依赖；GUI/Web 拿它填高度字段下拉框。
+    """
+    import shapefile
+
+    reader = shapefile.Reader(shp_path)
+    try:
+        return [f[0] for f in reader.fields[1:]]
+    finally:
+        reader.close()
+
+
+def guess_height_field(fields):
+    """按名字猜个高度字段；猜不到就返回空串，让用户自己选。"""
+    low = [f.lower() for f in fields]
+    for hint in HEIGHT_HINTS:
+        for i, name in enumerate(low):
+            if name == hint:
+                return fields[i]
+    for hint in HEIGHT_HINTS:
+        for i, name in enumerate(low):
+            if hint in name:
+                return fields[i]
+    return ""
 
 
 def append_common(args, v, errors, height_field=None):
@@ -164,6 +199,13 @@ def build_command(v):
             args += ["--tile-size", str(tsz)]
         except ValueError:
             errors.append("瓦片边长必须是正数（米）")
+    fmt = text(v, "out_format") or "b3dm"
+    if fmt not in ("b3dm", "glb"):
+        errors.append("输出格式只能是 b3dm 或 glb")
+    elif fmt == "glb" and engine == "tool":
+        errors.append("Windows 转换器只能写 b3dm；要用 glb（3D Tiles 1.1）请把引擎切到「纯 Python」")
+    else:
+        args += ["--out-format", fmt]
     append_common(args, v, errors, height_field=hf)
     if v.get("no_convert"):
         args.append("--no-convert")

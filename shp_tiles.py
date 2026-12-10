@@ -289,6 +289,78 @@ def write_b3dm(path, positions, normals, batch, indices, center, heights):
     return total
 
 
+def write_glb(path, positions, normals, batch, indices, center, heights):
+    """3D Tiles 1.1 内容文件：直接写 glb（不再是 b3dm）。
+
+    与 b3dm 的差异：
+      * RTC_CENTER 换成节点 translation（glTF 里本来就该这么表达）；
+      * BATCH_LENGTH / batchTable 换成 EXT_mesh_features（逐顶点 _FEATURE_ID_0）
+        + EXT_structural_metadata（自包含 schema，属性表里存 height）。
+        Cesium 据此仍能按要素样式化，但接口是 1.1 的标准扩展。
+    """
+    flat_idx = indices.reshape(-1)
+    parts = [flat_idx.astype(np.uint32).tobytes(),
+             positions.astype(np.float32).tobytes(),
+             normals.astype(np.float32).tobytes(),
+             batch.astype(np.uint32).tobytes()]
+    views, off = [], 0
+    for k, data in enumerate(parts):
+        views.append({"buffer": 0, "byteOffset": off, "byteLength": len(data),
+                      "target": 34963 if k == 0 else 34962})
+        off += len(data)
+        off += (-off) % 4
+    # 属性表的值数组不能带 target（不是顶点属性），单独一段
+    hvals = np.asarray([float(h) for h in heights], dtype=np.float32)
+    if hvals.size == 0:
+        hvals = np.zeros(1, dtype=np.float32)
+    hv = hvals.tobytes()
+    views.append({"buffer": 0, "byteOffset": off, "byteLength": len(hv)})
+    off += len(hv)
+
+    blob = b"".join(parts) + hv
+    blob += b"\x00" * ((-len(blob)) % 8)
+    nf = max(1, len(heights))
+    acc = [
+        {"bufferView": 0, "componentType": 5125, "count": int(flat_idx.size), "type": "SCALAR",
+         "min": [int(flat_idx.min())], "max": [int(flat_idx.max())]},
+        {"bufferView": 1, "componentType": 5126, "count": len(positions), "type": "VEC3",
+         "min": [float(v) for v in positions.min(axis=0)],
+         "max": [float(v) for v in positions.max(axis=0)]},
+        {"bufferView": 2, "componentType": 5126, "count": len(normals), "type": "VEC3",
+         "min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
+        {"bufferView": 3, "componentType": 5125, "count": len(batch), "type": "SCALAR",
+         "min": [int(batch.min())], "max": [int(batch.max())]},
+    ]
+    gltf = {
+        "asset": {"version": "2.0", "generator": GEN},
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "translation": [float(v) for v in center]}],
+        "meshes": [{"name": "merged_mesh", "primitives": [{
+            "attributes": {"POSITION": 1, "NORMAL": 2, "_FEATURE_ID_0": 3},
+            "indices": 0, "material": 0, "mode": 4,
+            "extensions": {"EXT_mesh_features": {"featureIds": [{
+                "featureCount": nf, "attribute": 0, "propertyTable": 0}]}}}]}],
+        "materials": [{"name": "default_1.0_1.0_1.0",
+                       "pbrMetallicRoughness": {"metallicFactor": 0.3, "roughnessFactor": 0.7}}],
+        "accessors": acc, "bufferViews": views, "buffers": [{"byteLength": len(blob)}],
+        "extensionsUsed": ["EXT_mesh_features", "EXT_structural_metadata"],
+        "extensions": {"EXT_structural_metadata": {
+            "schema": {"id": "building", "classes": {"building": {"properties": {
+                "height": {"type": "FLOAT32", "description": "楼高（米）"}}}}},
+            "propertyTables": [{"name": "buildings", "class": "building", "count": nf,
+                                 "properties": {"height": {"values": 4}}}]}},
+    }
+    gj = _pad(json.dumps(gltf, separators=(",", ":")).encode("utf-8"), 4)
+    total = 12 + 8 + len(gj) + 8 + len(blob)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<3I", 0x46546C67, 2, total))
+        fh.write(struct.pack("<2I", len(gj), 0x4E4F534A))
+        fh.write(gj)
+        fh.write(struct.pack("<2I", len(blob), 0x004E4942))
+        fh.write(blob)
+    return total
+
+
 def _vertex_normals(pos, tri):
     fn = np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]])
     n = np.zeros((len(pos), 3))
@@ -324,7 +396,7 @@ def _feature_rings(segs, start, local_off, plane_e, plane_n):
 
 
 def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=0.0,
-          bbox=None, limit=0, tile_size=256.0):
+          bbox=None, limit=0, tile_size=256.0, out_format="b3dm"):
     reader = shapefile.Reader(shp_path)
     fields = [f[0] for f in reader.fields[1:]]
     if height_field not in fields:
@@ -425,9 +497,14 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
 
         tri = np.asarray(idx, dtype=np.uint32).reshape(-1, 3)
         positions = xyz.astype(np.float32)
-        uri = f"tile/{cx}/{cy}.b3dm"
-        write_b3dm(os.path.join(out_dir, uri), positions, _vertex_normals(xyz, tri), batch, tri,
-                   center, [float(flat_h[int(starts[i])]) for i in keys])
+        uri = f"tile/{cx}/{cy}.{out_format}"
+        hs = [float(flat_h[int(starts[i])]) for i in keys]
+        if out_format == "glb":
+            write_glb(os.path.join(out_dir, uri), positions, _vertex_normals(xyz, tri),
+                      batch, tri, center, hs)
+        else:
+            write_b3dm(os.path.join(out_dir, uri), positions, _vertex_normals(xyz, tri), batch, tri,
+                       center, hs)
 
         mid = (positions.max(axis=0) + positions.min(axis=0)) / 2.0
         half = (positions.max(axis=0) - positions.min(axis=0)) / 2.0
@@ -449,7 +526,7 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
 
     with open(os.path.join(out_dir, "tileset.json"), "w", encoding="utf-8") as fh:
         json.dump({
-            "asset": {"version": "1.0", "generator": GEN},
+            "asset": {"version": "1.1" if out_format == "glb" else "1.0", "generator": GEN},
             "root": {
                 "boundingVolume": {"region": [lon_min * D2R, lat_min * D2R, lon_max * D2R,
                                               lat_max * D2R, z_min, z_max]},
@@ -458,7 +535,7 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
                 "children": children,
             },
         }, fh)
-    print(f"三角化退化（忽略空洞）的要素 {degraded} 个，共 {len(children)} 个瓦片")
+    print(f"三角化退化（忽略空洞）的要素 {degraded} 个，共 {len(children)} 个瓦片（{out_format}）")
     print(f"顶点级残差 max={worst:.6f} m")
     return {"tiles": len(children), "features": len(counts), "vertices": int(flat_lon.size),
-            "residual_max_m": worst, "degraded": degraded}
+            "residual_max_m": worst, "degraded": degraded, "format": out_format}

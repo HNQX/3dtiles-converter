@@ -34,7 +34,12 @@ pip install -r requirements.txt   # 或 pip install numpy rasterio pyshp pyproj
 python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名
 python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
 python build_3dtiles.py --shp "建筑.shp" --out "输出目录" --engine native   # 不调 _3dtile.exe
+python build_3dtiles.py --shp "建筑.shp" --out "输出目录" --engine native --out-format glb  # 3D Tiles 1.1
 ```
+
+不知道高度字段叫什么时：`python build_3dtiles.py --list-fields 建筑.shp` 会列出全部 DBF 字段
+并标出猜的高度字段；也可以直接加 `--auto-height-field` 让它自己选。图形界面与 Web
+界面就是把这个列表做成下拉框。
 
 > [!IMPORTANT]
 > 转换器（`bin\_3dtile.exe`）内部只认 ANSI 路径：输入或输出目录带中文时，它建不出

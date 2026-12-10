@@ -19,7 +19,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import task_spec
-from task_spec import BASE, GEOID_TOOL, SCRIPT, build_command, count_b3dm
+from task_spec import (BASE, GEOID_TOOL, SCRIPT, build_command, count_b3dm,
+                       guess_height_field, read_fields)
 
 MAX_LOG = 800
 STATE = {
@@ -143,6 +144,17 @@ def _has_tk():
     return True
 
 
+def fields_of(shp):
+    """返回 SHP 的 DBF 字段名与猜测的高度字段，给页面填下拉框。"""
+    if not shp or not os.path.isfile(shp):
+        return None, "找不到 SHP 文件"
+    try:
+        names = read_fields(shp)
+    except Exception as exc:
+        return None, f"读字段失败：{type(exc).__name__}: {exc}"
+    return {"fields": names, "guess": guess_height_field(names)}, None
+
+
 def geoid(fields):
     """跑 geoid_offset.py，把建议偏移原样返回给页面。"""
     args = [sys.executable, "-u", GEOID_TOOL]
@@ -212,7 +224,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <div class="field"><label>输出目录</label><input type="text" id="out"><div class="hint">产物 tileset.json 所在目录</div></div>
   </div>
   <div class="row">
-    <div class="field shp-only"><label>高度字段</label><input type="text" id="height_field" value="Height"></div>
+    <div class="field shp-only"><label>高度字段</label><select id="height_field"></select><div class="hint" id="hfHint">选好 SHP 后自动读出字段并猜一个</div></div>
     <div class="field shp-only"><label>DEM GeoTIFF（可选）</label><input type="text" id="dem"><div class="hint">留空则楼底贴椭球面</div></div>
     <div class="field"><label>高程基准偏移(m)</label>
       <div class="btns"><input type="text" id="geoid" style="flex:1"><button id="geoidBtn" type="button">自动计算</button></div>
@@ -232,6 +244,10 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
       <option value="native">纯 Python 写出（跨平台）</option>
     </select></div>
     <div class="field shp-only"><label>瓦片边长(m)</label><input type="text" id="tile_size" value="256"><div class="hint">仅「纯 Python」引擎使用</div></div>
+  <div class="field shp-only"><label>输出格式</label><select id="out_format">
+    <option value="b3dm">b3dm（3D Tiles 1.0）</option>
+    <option value="glb">glb（3D Tiles 1.1）</option>
+  </select><div class="hint">选 glb 会自动把引擎切到「纯 Python」；转换器只能写 b3dm</div></div>
     <div class="field"><label>转换器路径</label><input type="text" id="bat"><div class="hint">留空则用脚本旁 bin\\convert-shp.bat</div></div>
     <div class="field"><label>工具附加参数</label><input type="text" id="tool_args" value="--enable-lod --enable-simplify"><div class="hint">--height 由高度字段同步；native 引擎忽略此项</div></div>
     <div class="field shp-only"><label>中间 SHP 名</label><input type="text" id="name"></div>
@@ -256,7 +272,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 <script>
 let seq=0, polling=null, cfg={};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
@@ -273,6 +289,30 @@ function applyMode(){
   }
 }
 async function jget(u){const r=await fetch(u);return r.json();}
+let lastShp="";
+async function loadFields(){
+  const p=$("shp").value.trim();
+  if(!p||p===lastShp)return;
+  lastShp=p;
+  try{
+    const r=await jget("/api/fields?shp="+encodeURIComponent(p));
+    if(r.error){$("hfHint").textContent=r.error;return;}
+    const sel=$("height_field"); sel.innerHTML="";
+    r.fields.forEach(f=>{const o=document.createElement("option");o.value=f;o.textContent=f;sel.appendChild(o);});
+    if(r.guess){sel.value=r.guess;$("hfHint").textContent="自动识别："+r.guess+"（共 "+r.fields.length+" 个字段）";}
+    else{$("hfHint").textContent="共 "+r.fields.length+" 个字段，请自己选";}
+  }catch(e){$("hfHint").textContent="读字段失败";}
+}
+$("shp").addEventListener("change",loadFields);
+$("shp").addEventListener("blur",loadFields);
+function syncFormat(){
+  const sel=$("out_format");
+  if(sel.value==="glb"&&$("engine").value!=="native")$("engine").value="native";
+}
+$("out_format").addEventListener("change",syncFormat);
+$("engine").addEventListener("change",()=>{
+  if($("engine").value!=="native"&&$("out_format").value==="glb")$("out_format").value="b3dm";
+});
 async function jpost(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});return r.json();}
 function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
 function paint(lines){
@@ -325,7 +365,7 @@ names.forEach(n=>{const el=$(n);if(el)el.oninput=applyMode;});
     sel.value="native";
   }
   if(!cfg.hasTk)$("env").textContent+=" · GUI 未装 tkinter";
-  applyMode(); polling=setInterval(poll,2000);
+  syncFormat(); applyMode(); polling=setInterval(poll,2000);
 })();
 </script></body></html>
 """
@@ -369,6 +409,16 @@ class Handler(BaseHTTPRequestHandler):
                         except ValueError:
                             pass
             self._send(200, state(since))
+        elif path == "/api/fields":
+            shp = ""
+            q = self.path.split("?", 1)
+            if len(q) > 1:
+                for kv in q[1].split("&"):
+                    if kv.startswith("shp="):
+                        from urllib.parse import unquote
+                        shp = unquote(kv[4:])
+            res, err = fields_of(shp)
+            self._send(200 if res else 400, res or {"error": err})
         else:
             self._send(404, {"error": "not found"})
 

@@ -54,7 +54,7 @@ D2R = math.pi / 180.0
 R2D = 180.0 / math.pi
 
 # 转换器默认位置与可用性判断放在 task_spec 里，GUI/Web 界面共用同一套判断
-from task_spec import default_bat, tool_ready  # noqa: E402
+from task_spec import default_bat, guess_height_field, read_fields, tool_ready  # noqa: E402
 
 
 def ecef(lon, lat, h):
@@ -626,8 +626,11 @@ OSGB_TOOL_ARGS = "--enable-simplify"
 
 
 def report(out_dir):
-    n = sum(1 for _, _, fs in os.walk(out_dir) for f in fs if f.lower().endswith(".b3dm"))
-    print(f"完成：{n} 个 b3dm，输出 {out_dir}")
+    tiles = [f for _, _, fs in os.walk(out_dir) for f in fs
+             if f.lower().endswith((".b3dm", ".glb"))]
+    fmt = "glb / 3D Tiles 1.1" if any(f.lower().endswith(".glb") for f in tiles) \
+        else "b3dm / 3D Tiles 1.0"
+    print(f"完成：{len(tiles)} 个瓦片内容（{fmt}），输出 {out_dir}")
     print("把输出目录放进任意静态服务，图层地址就是该目录下的 tileset.json")
 
 
@@ -656,7 +659,7 @@ def main():
     ap = argparse.ArgumentParser(description="SHP / OSGB -> 3D Tiles，带坐标自动纠偏")
     ap.add_argument("--shp", help="输入建筑轮廓 SHP（WGS84，高度字段为米）")
     ap.add_argument("--osgb", help="输入 OSGB 成果目录（含 Data\\ 与 metadata.xml）")
-    ap.add_argument("--out", required=True, help="3D Tiles 输出目录")
+    ap.add_argument("--out", default=None, help="3D Tiles 输出目录")
     ap.add_argument("--height-field", default="Height", help="楼高字段名，默认 Height（SHP）")
     ap.add_argument("--dem", default=None, help="DEM GeoTIFF；不传则楼底贴椭球面（SHP）")
     ap.add_argument("--geoid-offset", type=float, default=0.0,
@@ -676,6 +679,14 @@ def main():
                          "（跨平台、容器里用这个），auto 按转换器是否可用自动选")
     ap.add_argument("--tile-size", type=float, default=256.0,
                     help="native 引擎按切平面米数网格分瓦片的边长，默认 256")
+    ap.add_argument("--out-format", choices=("b3dm", "glb"), default="b3dm",
+                    help="native 引擎的瓦片格式：b3dm（3D Tiles 1.0，默认）或 glb"
+                         "（3D Tiles 1.1，逐要素属性走 EXT_mesh_features/EXT_structural_metadata）。"
+                         "Windows 转换器只能写 b3dm")
+    ap.add_argument("--list-fields", nargs="?", const="", default=None, metavar="SHP",
+                    help="只列出 SHP 的 DBF 字段名后退出，用来挑高度字段")
+    ap.add_argument("--auto-height-field", action="store_true",
+                    help="height-field 未指定时按字段名自动猜一个高度字段")
     ap.add_argument("--tool-args", default=None,
                     help=f"传给转换工具的附加参数，默认 SHP 用 {SHP_TOOL_ARGS}，OSGB 用 {OSGB_TOOL_ARGS}")
     ap.add_argument("--work", default=None, help="中间 SHP 与 info.json 目录，默认输出目录旁的 _prep")
@@ -683,10 +694,29 @@ def main():
     ap.add_argument("--no-convert", action="store_true", help="只做预处理，不调用转换工具（SHP）")
     args = ap.parse_args()
 
+    if args.list_fields is not None:
+        target = args.list_fields or args.shp
+        if not target:
+            raise SystemExit("--list-fields 需要 SHP 路径")
+        if not os.path.exists(target):
+            raise SystemExit(f"找不到 {target}")
+        fields = read_fields(target)
+        guess = guess_height_field(fields)
+        print("FIELDS=" + json.dumps(fields, ensure_ascii=False))
+        print("GUESS=" + guess)
+        for name in fields:
+            print(("* " if name == guess else "  ") + name)
+        return
+
     if bool(args.shp) == bool(args.osgb):
         raise SystemExit("--shp 与 --osgb 必须且只能指定一个")
+    if not args.out:
+        raise SystemExit("缺少 --out 输出目录")
     if args.osgb and args.engine == "native":
         raise SystemExit("--engine native 只作用于 SHP 白模；OSGB 实景网格要用 Windows 转换器")
+    if args.out_format == "glb" and (args.osgb or args.engine == "tool"):
+        raise SystemExit("glb（3D Tiles 1.1）只有纯 Python 引擎能写；"
+                         "Windows 转换器与 OSGB 路线都只出 b3dm（3D Tiles 1.0）")
     if args.osgb:
         ignored = [n for n, on in (("--dem", args.dem), ("--bbox", args.bbox),
                                    ("--limit", args.limit), ("--name", args.name),
@@ -698,6 +728,14 @@ def main():
 
     if not os.path.exists(args.shp):
         raise SystemExit(f"找不到 {args.shp}")
+    fields = read_fields(args.shp)
+    if args.auto_height_field and args.height_field not in fields:
+        guess = guess_height_field(fields)
+        if guess:
+            print(f"高度字段自动识别为 {guess}（可用字段：{', '.join(fields)}）")
+            args.height_field = guess
+        else:
+            raise SystemExit(f"猜不出高度字段，请用 --height-field 指定；可用字段：{', '.join(fields)}")
     bbox = tuple(float(v) for v in args.bbox.split(",")) if args.bbox else None
     if bbox and len(bbox) != 4:
         raise SystemExit("--bbox 需要 4 个数")
@@ -708,10 +746,12 @@ def main():
     if engine == "native":
         if args.no_convert:
             print("--engine native 一步出瓦片，--no-convert 不起作用，已忽略")
-        print("引擎：native（纯 Python 写出，不调用 _3dtile.exe；顶点直接落 ECEF，无预扭曲）")
+        print("引擎：native（纯 Python 写出，不调用 _3dtile.exe；顶点直接落 ECEF，无预扭曲）"
+              f"，内容格式 {args.out_format}")
         import shp_tiles
         shp_tiles.build(args.shp, args.out, args.height_field, args.dem,
-                        args.geoid_offset, bbox, args.limit, args.tile_size)
+                        args.geoid_offset, bbox, args.limit, args.tile_size,
+                        out_format=args.out_format)
         report(args.out)
         return
 
