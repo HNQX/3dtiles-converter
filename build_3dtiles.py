@@ -32,8 +32,10 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -43,6 +45,11 @@ A = 6378137.0
 E2 = 6.6943799901413165e-3
 K_LAT = 1.57891e-7   # 工具常数：rad -> m 的倒数（子午向）
 K_LON = 1.56785e-7   # 工具常数：rad -> m 的倒数（东西向，再乘 cos(中心纬度)）
+
+# 中间 SHP 的顶点是预畸变后的 WGS84 经纬度，prj 必须照此声明
+WGS84_PRJ = ('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
+             'SPHEROID["WGS_1984",6378137.0,298.257223563]],'
+             'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]')
 D2R = math.pi / 180.0
 R2D = 180.0 / math.pi
 
@@ -131,12 +138,17 @@ def read_shapes(reader, bbox, limit, hi):
     return rings, heights
 
 
-def dem_sampler(path, nodata_fallback=0.0):
-    """返回按 (lon,lat) 数组批量采样高程的函数（栅格最近邻）"""
+def dem_sampler(path, nodata_fallback=None):
+    """返回按 (lon,lat) 数组批量采样高程的函数（栅格最近邻）
+
+    nodata_fallback 为 None 时用有效像元的中位数补洞。不能直接拿掩膜数组当普通数组：
+    np.asarray(masked) 取到的是底层填充值（DEM 里常见 32767），楼底会被抬到三万米，
+    z 范围一旦离谱，后面 z 非负抬升、根节点平移全都跟着错。
+    """
     import rasterio
 
     src = rasterio.open(path)
-    data = src.read(1, masked=True)
+    data = np.ma.asarray(src.read(1, masked=True), dtype=np.float64)
     t = src.transform
     nodata = src.nodata
     print(f"DEM: {os.path.basename(path)} size={src.width}x{src.height} "
@@ -146,13 +158,20 @@ def dem_sampler(path, nodata_fallback=0.0):
         cols = np.floor((lons - t.c) / t.a).astype(np.int64)
         rows = np.floor((lats - t.f) / t.e).astype(np.int64)
         ok = (cols >= 0) & (cols < src.width) & (rows >= 0) & (rows < src.height)
-        out = np.full(lons.shape, np.nan)
-        vals = np.asarray(data[rows[ok], cols[ok]], dtype=float)
+        vals = np.ma.filled(data[rows[ok], cols[ok]].astype(np.float64), np.nan)
         if nodata is not None:
-            vals[np.isnan(vals)] = nodata_fallback
+            vals[vals == float(nodata)] = np.nan
+        out = np.full(lons.shape, np.nan)
         out[ok] = vals
-        out[~ok] = nodata_fallback
-        return np.nan_to_num(out, nan=nodata_fallback)
+        good = np.isfinite(out)
+        if nodata_fallback is None:
+            fallback = float(np.median(out[good])) if good.any() else 0.0
+        else:
+            fallback = float(nodata_fallback)
+        holes = int((~good).sum())
+        if holes:
+            print(f"DEM 采样：{holes} 个点落在 nodata/范围外，按 {fallback:.2f} m 补齐")
+        return np.where(good, out, fallback)
 
     return sample
 
@@ -235,10 +254,10 @@ def prep(shp_path, out_base, height_field, dem_path, geoid_offset, bbox, limit, 
         w.record(first_z + float(h))
     w.close()
 
-    src_prj = os.path.splitext(shp_path)[0] + ".prj"
-    if os.path.exists(src_prj):
-        with open(src_prj, "rb") as fh, open(out_base + ".prj", "wb") as gh:
-            gh.write(fh.read())
+    # 中间 SHP 的顶点坐标已经是 WGS84 经纬度（预畸变后的 lon'/lat'），prj 必须照此声明。
+    # 照抄原 SHP 的 prj 会把「度」当成高斯平面米再转一次投影，产物直接飞掉。
+    with open(out_base + ".prj", "w", encoding="ascii") as gh:
+        gh.write(WGS84_PRJ)
 
     info = {
         "lon0": lon0, "lat0": lat0, "C": c_shift, "transform_height": -c_shift,
@@ -251,8 +270,62 @@ def prep(shp_path, out_base, height_field, dem_path, geoid_offset, bbox, limit, 
     return out_shp, info
 
 
-def convert(bat, fmt, in_path, out_dir, extra_args):
-    os.makedirs(out_dir, exist_ok=True)
+def _is_ascii(path):
+    return str(path).isascii()
+
+
+def _link_dir(src, link):
+    """给目录建 junction：输工具一个纯 ASCII 的别名，数据不拷、位置不变。
+
+    Windows 上 mklink /J 不需要管理员权限；非 NTFS 或已存在则返回 None。
+    """
+    if os.name != "nt" or os.path.exists(link):
+        return None
+    try:
+        subprocess.run(["cmd", "/c", "mklink", "/J", link, src],
+                       capture_output=True, check=False)
+    except OSError:
+        return None
+    return link if os.path.isdir(link) else None
+
+
+def _ascii_scratch(out_dir):
+    """找一个可写且全 ASCII 的临时目录，优先同盘（后续产物搬运就不跨盘拷）"""
+    out_abs = os.path.abspath(out_dir)
+    drive = os.path.splitdrive(out_abs)[0]
+    cands = [os.path.join(os.path.dirname(out_abs), "_3dtiles_tmp")]
+    if drive:
+        cands.append(os.path.join(drive + os.sep, "_3dtiles_tmp"))
+    cands.append(os.path.join(tempfile.gettempdir(), "_3dtiles_tmp"))
+    for base in cands:
+        if not _is_ascii(base):
+            continue
+        try:
+            os.makedirs(base, exist_ok=True)
+            probe = os.path.join(base, "probe.tmp")
+            with open(probe, "wb") as fh:
+                fh.write(b"1")
+            os.remove(probe)
+            return tempfile.mkdtemp(prefix="run_", dir=base)
+        except OSError:
+            continue
+    return None
+
+
+def _merge_tree(src, dst):
+    """把 src 下的内容搬进已存在的 dst（同名覆盖）"""
+    for name in os.listdir(src):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.isdir(s):
+            os.makedirs(d, exist_ok=True)
+            _merge_tree(s, d)
+        else:
+            if os.path.exists(d):
+                os.remove(d)
+            shutil.move(s, d)
+
+
+def _run_tool(bat, fmt, in_path, out_dir, extra_args):
     cmd = [bat, "-f", fmt, "-i", in_path, "-o", out_dir] + extra_args
     print("运行:", " ".join(cmd))
     r = subprocess.run(cmd, shell=False)
@@ -260,10 +333,76 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
         raise SystemExit(f"转换失败，退出码 {r.returncode}")
 
 
+def convert(bat, fmt, in_path, out_dir, extra_args):
+    """调用转换工具。
+
+    工具内部用 SQLite 写 attributes.db、用 GDAL 读 SHP，走的是 ANSI 路径：
+    输入/输出目录里有中文时，它会建不出属性库，日志里骂一句**退出码仍是 0**，
+    产物没有根节点 transform（引用纠偏最后一步就 KeyError: 'transform'）。
+    所以路径带非 ASCII 字符时，先换成 ASCII 别名（junction）再让它干活。
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    in_abs, out_abs = os.path.abspath(in_path), os.path.abspath(out_dir)
+    if _is_ascii(in_abs) and _is_ascii(out_abs) and _is_ascii(bat):
+        _run_tool(bat, fmt, in_path, out_dir, extra_args)
+        return
+
+    print("路径里有非 ASCII 字符：转换工具内部只认 ANSI 路径，改到 ASCII 临时目录里跑…")
+    stage = _ascii_scratch(out_dir)
+    if stage is None:
+        raise SystemExit("找不到可写的 ASCII 临时目录；请把输入和输出都放到纯英文路径下重跑")
+    links = []
+    try:
+        src = in_abs
+        if not _is_ascii(in_abs):
+            if fmt == "shape":
+                src_dir = os.path.join(stage, "in")
+                os.makedirs(src_dir, exist_ok=True)
+                # 中间 SHP 也改成纯 ASCII 文件名，别把中文带进临时目录
+                for ext in ("shp", "shx", "dbf", "prj", "cpg"):
+                    p = os.path.splitext(in_abs)[0] + "." + ext
+                    if os.path.exists(p):
+                        shutil.copy2(p, os.path.join(src_dir, "input." + ext))
+                src = os.path.join(src_dir, "input.shp")
+            else:
+                src = _link_dir(in_abs, os.path.join(stage, "in"))
+                if src is None:
+                    raise SystemExit(f"{in_abs} 含中文且建不了 ASCII 目录链接；"
+                                     "请把 OSGB 成果目录改成纯英文路径")
+                links.append(src)
+
+        stage_out = _link_dir(out_abs, os.path.join(stage, "out"))
+        if stage_out is not None:
+            links.append(stage_out)
+            _run_tool(bat, fmt, src, stage_out, extra_args)
+        else:
+            stage_out = os.path.join(stage, "out")
+            os.makedirs(stage_out, exist_ok=True)
+            _run_tool(bat, fmt, src, stage_out, extra_args)
+            _merge_tree(stage_out, out_dir)
+    finally:
+        for link in links:
+            try:
+                os.rmdir(link)      # junction 只删链接，不碰真实目录
+            except OSError:
+                pass
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def patch(tileset_json, info):
     with open(tileset_json, "r", encoding="utf-8") as fh:
         ts = json.load(fh)
-    t = ts["root"]["transform"]
+    root = ts.get("root")
+    if not isinstance(root, dict):
+        raise SystemExit(f"{tileset_json} 结构异常：没有 root 节点")
+    t = root.get("transform")
+    if not isinstance(t, list) or len(t) != 16:
+        raise SystemExit(
+            f"{tileset_json} 的 root 没有 16 元 transform：转换工具这次没写根节点锚点。"
+            "最常见的原因就是路径含中文/特殊字符（工具内部 SQLite 建不出 attributes.db，"
+            "日志报 Failed to open attribute database，但退出码仍是 0）。\n"
+            "处理：把输入 SHP 和输出目录都放到纯英文路径下重跑（如 D:\\tiles\\shenzhen），"
+            "或用 --engine native 绕过这个工具。")
     got_lon, got_lat, got_h = ecef_to_geodetic(t[12], t[13], t[14])
     d = math.hypot((got_lon - info["lon0"]) * math.cos(math.radians(info["lat0"])), got_lat - info["lat0"]) * 111320.0
     print(f"工具实际原点 lon={got_lon:.8f} lat={got_lat:.8f} h={got_h:.3f}  与假设差 {d:.3f} m")
@@ -599,7 +738,9 @@ def main():
 
     ts_json = os.path.join(args.out, "tileset.json")
     if not os.path.exists(ts_json):
-        raise SystemExit(f"没找到 {ts_json}")
+        raise SystemExit(f"没找到 {ts_json}：转换工具没真正跑成功。若日志里有 "
+                         "Failed to open attribute database / Unable to open 之类，"
+                         "把路径改成纯英文再试")
     patch(ts_json, info)
     report(args.out)
 

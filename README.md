@@ -36,6 +36,12 @@ python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目�
 python build_3dtiles.py --shp "建筑.shp" --out "输出目录" --engine native   # 不调 _3dtile.exe
 ```
 
+> [!IMPORTANT]
+> 转换器（`bin\_3dtile.exe`）内部只认 ANSI 路径：输入或输出目录带中文时，它建不出
+> `attributes.db`，日志报 `Failed to open attribute database` 但**退出码仍是 0**，
+> 产物缺根节点 `transform`（脚本最后报 `KeyError: 'transform'`）。当前脚本会自动换到
+> 同盘 ASCII 临时目录（目录 junction，不拷数据）里转换再搬回，不必改路径。
+
 SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 正常高，用
 `python geoid_offset.py --shp 输入.shp` 或 `--osgb 成果目录` 查 EGM2008 高程异常填给
 `--geoid-offset`（太原约 -19.6，合肥约 -4.6）。OSGB 的原点与坐标系从成果根目录的
@@ -55,8 +61,8 @@ SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 �
 推送代码只更新仓库；需要发新版时打 tag 并推送，GitHub Actions 会自动打包并发布 Release：
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.0.2
+git push origin v1.0.2
 ```
 
 打包逻辑见 [.github/workflows/release.yml](.github/workflows/release.yml)（排除 .git、
