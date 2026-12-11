@@ -9,7 +9,8 @@
 ## 快速开始
 
 图形界面（推荐）：双击 `启动界面.bat`，选输入类型（SHP / OSGB）与输入，填输出目录，
-点「开始转换」。
+点「开始转换」。从 Release 下载的 win64 包已内置便携 Python 与全部依赖，
+解压即用，无需安装任何东西；克隆源码运行才需要自备 Python 3。
 
 Docker 一键部署（Alpine，转 SHP 白模）：
 
@@ -79,6 +80,10 @@ git tag v1.0.4
 git push origin v1.0.4
 ```
 
-打包逻辑见 [.github/workflows/release.yml](.github/workflows/release.yml)（排除 .git、
-Docker 相关文件、input/output 内容等，产出 `3dtiles-converter-<tag>-win64.zip` 附加到
-Release）。镜像不进 zip，克隆仓库后 `docker compose up -d --build` 本地构建。
+打包逻辑见 [.github/workflows/release.yml](.github/workflows/release.yml)：Windows runner
+用官方安装器铺出便携 Python 3.12（含 tkinter）并装齐 requirements，连同源码一起压成
+`3dtiles-converter-<tag>-win64.zip` 附加到 Release（排除 .git、Docker 相关文件、
+input/output 内容等）。启动器优先用包内 `python\`，找不到再找系统 Python。
+镜像不进 zip，克隆仓库后 `docker compose up -d --build` 本地构建。
+
+> AI生成

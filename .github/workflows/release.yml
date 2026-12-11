@@ -9,23 +9,44 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Windows 包内置便携 Python（含 tkinter 与全部依赖），解压双击即用，
+    # 用户机器无需安装任何东西。用 Windows runner 跑官方安装器铺出完整运行时。
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Pack
+      - name: Bundle portable Python
+        shell: pwsh
         run: |
-          zip -r "3dtiles-converter-${{ github.ref_name }}-win64.zip" . \
-            -x ".git/*" ".github/*" ".gitattributes" ".gitignore" ".dockerignore" "*.zip" \
-               "Dockerfile" "docker-compose.yml" \
-               "input/*" "output/*"
+          $ver = '3.12.10'
+          $exe = "$env:RUNNER_TEMP\python-installer.exe"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$ver/python-$ver-amd64.exe" -OutFile $exe
+          $target = "$env:GITHUB_WORKSPACE\python"
+          $p = Start-Process -FilePath $exe -ArgumentList '/quiet','InstallAllUsers=0',"TargetDir=$target",'Include_launcher=0','Include_test=0','Include_doc=0','SimpleInstall=1' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Python installer exit $($p.ExitCode)" }
+          & "$target\python.exe" -m pip install --no-cache-dir -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'pip install failed' }
+          # 瘦身：去掉运行时用不到的测试套件与 IDLE
+          Remove-Item -Recurse -Force "$target\Lib\test" -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "$target\Lib\idlelib" -ErrorAction SilentlyContinue
+          & "$target\python.exe" -c "import tkinter, numpy, rasterio, shapefile, pyproj; print('bundle OK')"
+          if ($LASTEXITCODE -ne 0) { throw 'bundle self-check failed' }
+
+      - name: Pack
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\3dtiles-converter-${{ github.ref_name }}-win64.zip"
+          7z a -tzip $zip . "-xr!.git" "-xr!.github" "-xr!.gitattributes" "-xr!.gitignore" "-xr!.dockerignore" "-xr!*.zip" "-xr!Dockerfile" "-xr!docker-compose.yml" "-xr!input" "-xr!output" "-xr!.temp" "-xr!__pycache__"
+          if ($LASTEXITCODE -ne 0) { throw '7z failed' }
+          Move-Item $zip "$env:GITHUB_WORKSPACE\"
 
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: pwsh
         run: |
-          gh release create "${{ github.ref_name }}" \
-            --title "3dtiles-converter ${{ github.ref_name }}" \
-            --generate-notes \
-            3dtiles-converter-*.zip
+          gh release create "${{ github.ref_name }}" `
+            --title "3dtiles-converter ${{ github.ref_name }}" `
+            --generate-notes `
+            "3dtiles-converter-${{ github.ref_name }}-win64.zip"
