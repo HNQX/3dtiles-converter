@@ -244,7 +244,7 @@ def prep(shp_path, out_base, height_field, dem_path, geoid_offset, bbox, limit, 
     naive_e = np.radians(flat_lon[idx] - lon0) / K_LON * math.cos(lat0 * D2R)
     naive_n = np.radians(flat_lat[idx] - lat0) / K_LAT
     naive_err = np.hypot(naive_e - E[idx], naive_n - N[idx])
-    print(f"纠偏后残差 max={err.max():.6f} m（不纠偏的话水平最大 {naive_err.max():.1f} m）")
+    print(f"偏移最大 {naive_err.max():.1f} 米，已纠偏，残差 max={err.max():.6f} 米")
 
     out_shp = out_base + ".shp"
     for ext in ("shp", "shx", "dbf"):
@@ -289,6 +289,36 @@ def prep(shp_path, out_base, height_field, dem_path, geoid_offset, bbox, limit, 
 
 def _is_ascii(path):
     return str(path).isascii()
+
+
+def _non_ascii_desc(paths):
+    """汇总路径里非 ASCII 字符的类别与示例，供日志措辞使用。
+
+    区分中文、全角符号与其他非 ASCII（emoji、重音字母等），
+    日志按实际检测到的类别描述，不一律说成中文。
+    """
+    chars = []
+    for p in paths:
+        for c in str(p):
+            if not c.isascii() and c not in chars:
+                chars.append(c)
+    if not chars:
+        return None
+
+    def is_cjk(c):
+        return "\u4e00" <= c <= "\u9fff" or "\u3400" <= c <= "\u4dbf"
+
+    def is_fullwidth(c):
+        return "\u3000" <= c <= "\u303f" or "\uff00" <= c <= "\uffef"
+
+    kinds = []
+    if any(is_cjk(c) for c in chars):
+        kinds.append("中文字符")
+    if any(is_fullwidth(c) for c in chars):
+        kinds.append("全角符号")
+    if any(not is_cjk(c) and not is_fullwidth(c) for c in chars):
+        kinds.append("其他非 ASCII 字符")
+    return "、".join(kinds), "".join(chars[:8])
 
 
 def _link_dir(src, link):
@@ -364,7 +394,8 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
         _run_tool(bat, fmt, in_path, out_dir, extra_args)
         return
 
-    print("路径里有非 ASCII 字符：转换工具内部只认 ANSI 路径，改到 ASCII 临时目录里跑…")
+    kind, sample = _non_ascii_desc([in_abs, out_abs, bat]) or ("非 ASCII 字符", "")
+    print(f"检测到路径含{kind}（如「{sample}」），已自动转换为工具内部可用的 ASCII 临时路径运行（工具只认 ANSI 路径）…")
     stage = _ascii_scratch(out_dir)
     if stage is None:
         raise SystemExit("找不到可写的 ASCII 临时目录；请把输入和输出都放到纯英文路径下重跑")
@@ -375,7 +406,7 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
             if fmt == "shape":
                 src_dir = os.path.join(stage, "in")
                 os.makedirs(src_dir, exist_ok=True)
-                # 中间 SHP 也改成纯 ASCII 文件名，别把中文带进临时目录
+                # 中间 SHP 也改成纯 ASCII 文件名，别把非 ASCII 字符带进临时目录
                 for ext in ("shp", "shx", "dbf", "prj", "cpg"):
                     p = os.path.splitext(in_abs)[0] + "." + ext
                     if os.path.exists(p):
@@ -384,7 +415,7 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
             else:
                 src = _link_dir(in_abs, os.path.join(stage, "in"))
                 if src is None:
-                    raise SystemExit(f"{in_abs} 含中文且建不了 ASCII 目录链接；"
+                    raise SystemExit(f"{in_abs} 含非 ASCII 字符且建不了 ASCII 目录链接；"
                                      "请把 OSGB 成果目录改成纯英文路径")
                 links.append(src)
 
