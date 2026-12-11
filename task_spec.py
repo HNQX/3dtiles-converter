@@ -39,6 +39,16 @@ def tool_ready(bat=None):
         return False
     return os.path.exists(os.path.join(os.path.dirname(os.path.abspath(bat)), "_3dtile.exe"))
 
+
+def resolve_engine(engine, out_format="b3dm", bat=None):
+    """把 auto 解析成实际引擎；glb 只能由 native 写出。"""
+    engine = engine or "auto"
+    if engine != "auto":
+        return engine
+    if out_format == "glb":
+        return "native"
+    return "tool" if tool_ready(bat) else "native"
+
 # 两种界面都从这份默认值起步，字段名保持一致
 FIELDS = {
     "mode": "shp",
@@ -215,7 +225,11 @@ def build_command(v):
     if work:
         args += ["--work", work]
 
-    engine = text(v, "engine") or "auto"
+    fmt = text(v, "out_format") or "b3dm"
+    # 先把 auto 解析成实际引擎再校验/拼参数：glb 只能由 native 写，
+    # 回写 v["engine"] 让 append_common 与界面运行态快照拿到一致的结果
+    engine = resolve_engine(text(v, "engine") or "auto", fmt, text(v, "bat") or None)
+    v["engine"] = engine
     args += ["--engine", engine]
     if engine == "native":
         try:
@@ -234,7 +248,6 @@ def build_command(v):
             args += ["--visible-km", str(km)]
         except ValueError:
             errors.append("可见距离必须是正数（公里），例如 10")
-    fmt = text(v, "out_format") or "b3dm"
     if fmt not in ("b3dm", "glb"):
         errors.append("输出格式只能是 b3dm 或 glb")
     elif fmt == "glb" and engine == "tool":
@@ -243,7 +256,11 @@ def build_command(v):
         args += ["--out-format", fmt]
     append_common(args, v, errors, height_field=hf)
     if v.get("no_convert"):
-        args.append("--no-convert")
+        if engine == "native":
+            errors.append("纯 Python 引擎一步写出瓦片，没有「只预处理」阶段；"
+                          "要只生成中间 SHP 请把引擎切到「Windows 转换器」")
+        else:
+            args.append("--no-convert")
 
     if errors:
         return None, "\n".join(errors)
@@ -297,6 +314,7 @@ def build_osgb_command(v, out, errors):
         return None, "\n".join(errors)
     if text(v, "engine") == "native":
         errors.append("OSGB 是实景网格，纯 Python 引擎做不了，请用 Windows 转换器")
+    v["engine"] = resolve_engine(text(v, "engine") or "auto", "b3dm", text(v, "bat") or None)
 
     args = [sys.executable, "-u", SCRIPT, "--osgb", src, "--out", out]
     geoid = text(v, "geoid")
@@ -305,6 +323,15 @@ def build_osgb_command(v, out, errors):
             args += ["--geoid-offset", str(float(geoid))]
         except ValueError:
             errors.append("高程基准偏移必须是数字，例如 -4.58")
+    vis = text(v, "visible_km")
+    if vis:
+        try:
+            km = float(vis)
+            if km <= 0:
+                raise ValueError
+            args += ["--visible-km", str(km)]
+        except ValueError:
+            errors.append("可见距离必须是正数（公里），例如 10")
     append_common(args, v, errors)
     if v.get("no_geo_fix"):
         args.append("--no-geo-fix")

@@ -10,3 +10,4 @@ __pycache__/
 *.zip
 rel.json
 asset_url.txt
+.temp/

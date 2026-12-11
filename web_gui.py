@@ -19,6 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import task_spec
+import process_tree
 from task_spec import (BASE, GEOID_TOOL, SCRIPT, build_command, count_b3dm,
                        guess_height_field, read_fields)
 
@@ -66,6 +67,7 @@ def _drain(proc):
             text = line.decode("gbk", errors="replace")
         log_line(text)
     code = proc.wait()
+    proc.release()
     with LOCK:
         STATE["running"] = False
         STATE["code"] = code
@@ -77,18 +79,25 @@ def start(fields):
     args, err = build_command(fields)
     if err:
         return None, err
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    # 启动与状态置位都在锁内完成：否则取消请求可能落在 Popen 与 PROC 赋值之间，
+    # 杀不到进程；启动失败也必须回滚，不然 running 永远卡在 True
     with LOCK:
         if STATE["running"]:
             return None, "已有任务在运行，请先取消或等它结束"
-        STATE.update(running=True, code=None, cancelled=False, phase="prep",
+        try:
+            proc = process_tree.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      cwd=BASE, env=env)
+        except OSError as exc:
+            STATE.update(running=False, code=None, phase="failed")
+            return None, f"启动子进程失败：{exc}"
+        PROC[0] = proc
+        STATE.update(running=True, code=None, cancelled=False,
+                     phase="scan" if task_spec.text(fields, "mode") == "osgb" else "prep",
                      started=time.time(), out=task_spec.text(fields, "out"), tiles=0)
         LOG.clear()
         LOG_SEQ[0] = 0
     log_line("$ " + " ".join(a if " " not in a else f'"{a}"' for a in args))
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
-    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            cwd=BASE, env=env)
-    PROC[0] = proc
     threading.Thread(target=_drain, args=(proc,), daemon=True).start()
     return True, None
 
@@ -98,9 +107,9 @@ def cancel():
         if not STATE["running"]:
             return "没有正在运行的任务"
         STATE["cancelled"] = True
-    proc = PROC[0]
-    if proc and proc.poll() is None:
-        proc.kill()
+        proc = PROC[0]
+        if proc and proc.poll() is None:
+            proc.kill()  # 终止整棵进程树，含脚本再拉起的 _3dtile.exe
     return None
 
 
@@ -219,7 +228,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <label class="chk"><input type="radio" name="mode" value="osgb"> 倾斜摄影 OSGB</label>
   </div></div>
   <div class="row">
-    <div class="field shp-only"><label>输入 SHP（.shp 完整路径）</label><input type="text" id="shp"><div class="hint">容器里填挂载进来的路径，如 /in/buildings.shp</div></div>
+    <div class="field shp-only"><label>输入 SHP（.shp 完整路径）</label><input type="text" id="shp"><div class="hint">容器里填挂载进来的路径，如 /data/buildings.shp</div></div>
     <div class="field osgb-only hidden"><label>OSGB 成果目录</label><input type="text" id="osgb"><div class="hint">需含 Data\\ 与 metadata.xml</div></div>
     <div class="field"><label>输出目录</label><input type="text" id="out"><div class="hint">产物 tileset.json 所在目录</div></div>
   </div>
@@ -275,7 +284,8 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 </div>
 </div>
 <script>
-let seq=0, polling=null, cfg={};
+let seq=0, polling=null, cfg={}, locked=false, autoOut="";
+const TOOL_ARGS={shp:"--enable-lod --enable-simplify",osgb:"--enable-simplify"};
 const $=id=>document.getElementById(id);
 const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km"];
 function fields(){
@@ -289,10 +299,34 @@ function applyMode(){
   const m=fields().mode;
   document.querySelectorAll(".shp-only").forEach(e=>e.classList.toggle("hidden",m!=="shp"));
   document.querySelectorAll(".osgb-only").forEach(e=>e.classList.toggle("hidden",m!=="osgb"));
-  if(!$("out").value){
-    const src=m==="shp"?$("shp").value:$("osgb").value;
-    if(src)$("out").value=src.replace(/[\\\\/][^\\\\/]*$/,"")+"/out_"+(src.split(/[\\\\/]/).pop()||"tile").replace(/\\.\\w+$/,"");
+  const ta=$("tool_args").value.trim();
+  if(!ta||ta===TOOL_ARGS[m==="shp"?"osgb":"shp"])$("tool_args").value=TOOL_ARGS[m];
+  if(m==="osgb"&&$("engine").value==="native"){
+    $("engine").value="auto";
+    $("status").textContent="OSGB 不能用纯 Python 引擎，已切回「自动」";
   }
+  const src=(m==="shp"?$("shp").value:$("osgb").value).trim();
+  const out=$("out").value.trim();
+  if(src&&(!out||out===autoOut)){
+    autoOut=src.replace(/[\\\\/][^\\\\/]*$/,"")+"/out_"+(src.split(/[\\\\/]/).pop()||"tile").replace(/\\.\\w+$/,"");
+    $("out").value=autoOut;
+  }
+  syncEngine();
+}
+function syncEngine(){
+  const e=$("engine").value,native=e==="native";
+  ["tool_args","margin"].forEach(n=>$(n).disabled=native||locked);
+  $("draco").disabled=native||locked;
+  $("no_convert").disabled=native||locked;
+  if(native&&$("no_convert").checked)$("no_convert").checked=false;
+  $("tile_size").disabled=e==="tool"||locked;
+}
+function setLocked(busy){
+  locked=busy;
+  names.forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
+  document.querySelectorAll('input[name=mode]').forEach(e=>e.disabled=busy);
+  ["draco","no_convert","no_geo_fix","geoidBtn"].forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
+  if(!busy)syncEngine();
 }
 async function jget(u){const r=await fetch(u);return r.json();}
 let lastShp="";
@@ -317,12 +351,13 @@ $("draco") && $("draco").addEventListener("change",()=>{
 $("shp").addEventListener("change",loadFields);
 $("shp").addEventListener("blur",loadFields);
 function syncFormat(){
-  const isNative=$("engine").value==="native";
-  if($("out_format").value==="glb"&&!isNative)$("engine").value="native";
+  if($("out_format").value==="glb"&&$("engine").value==="tool")$("engine").value="native";
+  syncEngine();
 }
 $("out_format").addEventListener("change",syncFormat);
 $("engine").addEventListener("change",()=>{
-  if($("engine").value!=="native"&&$("out_format").value==="glb")$("out_format").value="b3dm";
+  if($("engine").value==="tool"&&$("out_format").value==="glb")$("out_format").value="b3dm";
+  syncEngine();
 });
 async function jpost(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});return r.json();}
 function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
@@ -339,6 +374,7 @@ async function poll(){
   const s=await jget("/api/state?since="+seq);
   seq=s.seq; paint(s.log);
   const busy=s.running;
+  setLocked(busy);
   $("start").disabled=busy; $("cancel").disabled=!busy;
   $("bar").style.width=busy?"":(s.code===0?"100%":"0");
   let t=s.phaseText;
@@ -359,10 +395,13 @@ $("geoidBtn").onclick=async()=>{
   const v=fields(); const body=v.mode==="osgb"?{osgb:v.osgb}:{shp:v.shp};
   if(v.mode==="shp"&&!v.shp){alert("先填输入 SHP");return;}
   if(v.mode==="osgb"&&!v.osgb){alert("先填 OSGB 目录");return;}
+  $("geoidBtn").disabled=true;
   $("status").textContent="查询高程异常…";
-  const r=await jpost("/api/geoid",body);
-  if(r.error){$("status").textContent="自动计算失败";alert(r.error);}
-  else{$("geoid").value=r.offset;$("status").textContent="高程异常 "+r.offset+" m";}
+  try{
+    const r=await jpost("/api/geoid",body);
+    if(r.error){$("status").textContent="自动计算失败";alert(r.error);}
+    else{$("geoid").value=r.offset;$("status").textContent="高程异常 "+r.offset+" m";}
+  }finally{$("geoidBtn").disabled=locked;}
 };
 document.querySelectorAll('input[name=mode]').forEach(e=>e.onchange=applyMode);
 names.forEach(n=>{const el=$(n);if(el)el.oninput=applyMode;});

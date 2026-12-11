@@ -4,9 +4,10 @@
 每个瓦片以自身中心为 featureTable.RTC_CENTER，float32 只存相对量，所以既不需要
 预扭曲、也没有切平面曲率误差，残差只剩浮点舍入。
 
-朝向约定：|面积| 最大的环当外环，其余当空洞；外环归一为逆时针、空洞顺时针，这样沿
+朝向约定：按包含关系把环分成若干组（多部件面每组一个外环），被奇数个环包住的
+是空洞、归入包含它的最小外环；外环归一为逆时针、空洞顺时针，这样沿
 环行进时左手边始终是楼体，墙面索引统一按 (b-a)×up 朝外。屋顶用耳切三角化，带空洞时
-先桥接成单环；每个要素用「三角面积和 == 多边形面积」加「三角形重心落在多边形内」自
+先桥接成单环；每组用「三角面积和 == 多边形面积」加「三角形重心落在多边形内」自
 检，不通过就退化成只拉外环（汇总里计数）。
 """
 
@@ -373,26 +374,47 @@ def _vertex_normals(pos, tri):
     return n.astype(np.float32)
 
 
-def _feature_rings(segs, start, local_off, plane_e, plane_n):
-    """要素的环 -> [[(x, y, 瓦片内顶点号), ...], ...]，外环逆时针、空洞顺时针。"""
-    rings, cur = [], start
+def _feature_groups(segs, start, local_off, plane_e, plane_n):
+    """要素的环 -> 分组列表，每组 [外环(逆时针)] + 空洞(顺时针)。
+
+    顶点编号在要素内跨环连续推进（含被跳过的闭合重复点），与瓦片顶点表一致；
+    多部件面按包含深度拆分：被偶数个环包住的是外环，奇数个的是空洞，
+    空洞归入包含它的最小外环，不再把「最大环之外的全部」都当洞。
+    """
+    rings, cur, local = [], start, local_off
     for seg in segs:
         n = len(seg)
-        if n > 3 and seg[0] == seg[-1]:
-            seg = seg[:-1]  # SHP 常用首点收尾，留著会多出一对零面积墙面
-        ring = [(float(plane_e[cur + i]), float(plane_n[cur + i]), local_off + i)
-                for i in range(len(seg))]
+        pts = seg[:-1] if n > 3 and seg[0] == seg[-1] else seg
+        ring = [(float(plane_e[cur + i]), float(plane_n[cur + i]), local + i)
+                for i in range(len(pts))]
         cur += n
+        local += n  # 闭合重复点不建顶点，但编号游标必须跟着原始点数走
         if len(ring) >= 3:
             rings.append(ring)
     if not rings:
         return []
-    big = max(range(len(rings)), key=lambda i: abs(_area(rings[i])))
-    outer = rings[big]
-    if _area(outer) < 0:
-        outer = outer[::-1]
-    holes = [r[::-1] if _area(r) > 0 else r for i, r in enumerate(rings) if i != big]
-    return [outer] + holes
+    depth = [sum(1 for j, o in enumerate(rings)
+                 if j != i and _inside(r[0][0], r[0][1], [o]))
+             for i, r in enumerate(rings)]
+    outers = [i for i in range(len(rings)) if depth[i] % 2 == 0]
+    if not outers:  # 理论上不会发生；兑底取面积最大的环当外环
+        outers = [max(range(len(rings)), key=lambda i: abs(_area(rings[i])))]
+    groups = []
+    for i in outers:
+        outer = rings[i]
+        if _area(outer) < 0:
+            outer = outer[::-1]
+        holes = []
+        for j, r in enumerate(rings):
+            if depth[j] % 2 != 1 or not _inside(r[0][0], r[0][1], [rings[i]]):
+                continue
+            # 嵌套时只归入最小的包含外环，避免岛中洞被重复算进外层
+            if any(k != i and abs(_area(rings[k])) < abs(_area(rings[i]))
+                   and _inside(r[0][0], r[0][1], [rings[k]]) for k in outers):
+                continue
+            holes.append(r[::-1] if _area(r) > 0 else r)
+        groups.append([outer] + holes)
+    return groups
 
 
 def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=0.0,
@@ -468,36 +490,34 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
             s, n = int(starts[i]), counts[i]
             batch[local:local + n] = bi
             batch[m + local:m + local + n] = bi
-            rings = _feature_rings(rings_list[i], s, local, plane_e, plane_n)
-            if not rings:
-                local += n
-                continue
-            # 墙面：环已归一为「沿行进方向左手边是实体」（外环逆时针、空洞顺时针），
-            # 于是外法线一律是 (b-a) × up，两种环用同一套索引顺序，翻转会让空洞内壁
-            # 法线扎进楼体里。
-            for ring in rings:
-                ln = len(ring)
-                for j in range(ln):
-                    a, b = ring[j][2], ring[(j + 1) % ln][2]
-                    ta, tb = a + m, b + m
-                    idx += [(a, b, tb), (a, tb, ta)]
-            contour = _contour(rings)
-            tris = _ear_clip(contour) if contour else []
-            if tris:
-                got = sum(abs(_area([contour[t[0]], contour[t[1]], contour[t[2]]])) for t in tris)
-                want = abs(_area(rings[0])) - sum(abs(_area(r)) for r in rings[1:])
-                good = all(_inside(sum(contour[t][0] for t in tri) / 3.0,
-                                   sum(contour[t][1] for t in tri) / 3.0, rings) for tri in tris)
-                if not (abs(got - want) <= max(1e-6, 1e-6 * want) and good):
-                    tris = []
-            if not tris:
-                outer = rings[0]
-                tris = [(0, j, j + 1) for j in range(1, len(outer) - 1)]
-                contour = outer
-                degraded += 1
-            for t in tris:
-                idx.append((m + contour[t[0]][2], m + contour[t[1]][2], m + contour[t[2]][2]))
+            groups = _feature_groups(rings_list[i], s, local, plane_e, plane_n)
             local += n
+            for rings in groups:
+                # 墙面：环已归一为「沿行进方向左手边是实体」（外环逆时针、空洞顺时针），
+                # 于是外法线一律是 (b-a) × up，两种环用同一套索引顺序，翻转会让空洞内壁
+                # 法线扎进楼体里。
+                for ring in rings:
+                    ln = len(ring)
+                    for j in range(ln):
+                        a, b = ring[j][2], ring[(j + 1) % ln][2]
+                        ta, tb = a + m, b + m
+                        idx += [(a, b, tb), (a, tb, ta)]
+                contour = _contour(rings)
+                tris = _ear_clip(contour) if contour else []
+                if tris:
+                    got = sum(abs(_area([contour[t[0]], contour[t[1]], contour[t[2]]])) for t in tris)
+                    want = abs(_area(rings[0])) - sum(abs(_area(r)) for r in rings[1:])
+                    good = all(_inside(sum(contour[t][0] for t in tri) / 3.0,
+                                       sum(contour[t][1] for t in tri) / 3.0, rings) for tri in tris)
+                    if not (abs(got - want) <= max(1e-6, 1e-6 * want) and good):
+                        tris = []
+                if not tris:
+                    outer = rings[0]
+                    tris = [(0, j, j + 1) for j in range(1, len(outer) - 1)]
+                    contour = outer
+                    degraded += 1
+                for t in tris:
+                    idx.append((m + contour[t[0]][2], m + contour[t[1]][2], m + contour[t[2]][2]))
 
         tri = np.asarray(idx, dtype=np.uint32).reshape(-1, 3)
         positions = xyz.astype(np.float32)
@@ -543,7 +563,7 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
                 "children": children,
             },
         }, fh)
-    print(f"三角化退化（忽略空洞）的要素 {degraded} 个，共 {len(children)} 个瓦片（{out_format}）")
+    print(f"三角化退化（忽略空洞）的环组 {degraded} 个，共 {len(children)} 个瓦片（{out_format}）")
     print(f"顶点级残差 max={worst:.6f} m")
     return {"tiles": len(children), "features": len(counts), "vertices": int(flat_lon.size),
             "residual_max_m": worst, "degraded": degraded, "format": out_format}

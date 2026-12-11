@@ -54,7 +54,7 @@ D2R = math.pi / 180.0
 R2D = 180.0 / math.pi
 
 # 转换器默认位置与可用性判断放在 task_spec 里，GUI/Web 界面共用同一套判断
-from task_spec import default_bat, guess_height_field, read_fields, tool_ready  # noqa: E402
+from task_spec import default_bat, guess_height_field, read_fields, resolve_engine  # noqa: E402
 
 
 def ecef(lon, lat, h):
@@ -141,27 +141,44 @@ def read_shapes(reader, bbox, limit, hi):
 def dem_sampler(path, nodata_fallback=None):
     """返回按 (lon,lat) 数组批量采样高程的函数（栅格最近邻）
 
+    输入 lon/lat 是 WGS84 经纬度：DEM 是投影坐标系时先变换到 DEM 的 CRS 再查像元；
+    像元定位用完整仿射逆变换（含旋转/剪切项），不能只拿 a/e 两个对角项。
+    数据读完立即关闭数据源，不把文件句柄留到进程结束。
+
     nodata_fallback 为 None 时用有效像元的中位数补洞。不能直接拿掩膜数组当普通数组：
     np.asarray(masked) 取到的是底层填充值（DEM 里常见 32767），楼底会被抬到三万米，
     z 范围一旦离谱，后面 z 非负抬升、根节点平移全都跟着错。
     """
     import rasterio
+    from rasterio.warp import transform as warp_transform
 
-    src = rasterio.open(path)
-    data = np.ma.asarray(src.read(1, masked=True), dtype=np.float64)
-    t = src.transform
-    nodata = src.nodata
-    print(f"DEM: {os.path.basename(path)} size={src.width}x{src.height} "
-          f"res={abs(t.a):.6g}x{abs(t.e):.6g} nodata={nodata} crs={src.crs}")
+    with rasterio.open(path) as src:
+        data = np.ma.asarray(src.read(1, masked=True), dtype=np.float64)
+        t = src.transform
+        nodata = src.nodata
+        crs = src.crs
+        width, height = src.width, src.height
+    inv = ~t
+    print(f"DEM: {os.path.basename(path)} size={width}x{height} "
+          f"res={abs(t.a):.6g}x{abs(t.e):.6g} nodata={nodata} crs={crs}")
+    # 无 CRS 时沿用旧行为（当作 WGS84 经纬度）；非 4326 的地理系也要变换
+    need_warp = crs is not None and not (crs.is_geographic and crs.to_epsg() == 4326)
 
     def sample(lons, lats):
-        cols = np.floor((lons - t.c) / t.a).astype(np.int64)
-        rows = np.floor((lats - t.f) / t.e).astype(np.int64)
-        ok = (cols >= 0) & (cols < src.width) & (rows >= 0) & (rows < src.height)
+        xs = np.asarray(lons, dtype=np.float64)
+        ys = np.asarray(lats, dtype=np.float64)
+        if need_warp:
+            wx, wy = warp_transform("EPSG:4326", crs,
+                                    xs.ravel().tolist(), ys.ravel().tolist())
+            xs = np.asarray(wx, dtype=np.float64).reshape(xs.shape)
+            ys = np.asarray(wy, dtype=np.float64).reshape(ys.shape)
+        cols = np.floor(inv.a * xs + inv.b * ys + inv.c).astype(np.int64)
+        rows = np.floor(inv.d * xs + inv.e * ys + inv.f).astype(np.int64)
+        ok = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
         vals = np.ma.filled(data[rows[ok], cols[ok]].astype(np.float64), np.nan)
         if nodata is not None:
             vals[vals == float(nodata)] = np.nan
-        out = np.full(lons.shape, np.nan)
+        out = np.full(xs.shape, np.nan)
         out[ok] = vals
         good = np.isfinite(out)
         if nodata_fallback is None:
@@ -465,7 +482,7 @@ def apply_ge_scale(out_dir, factor, quiet=False):
                 json.dump(ts, fh)
             n += 1
     if not quiet:
-        print(f"已把 {n} 个 tileset.json 的 geometricError 放大 {factor:.1f} 倍："
+        print(f"已把 {n} 个 tileset.json 的 geometricError 调整为原来的 {factor:.3g} 倍："
               f"远处也能开始加载（可用 --ge-scale 1 关掉）")
     return n
 
@@ -779,19 +796,26 @@ def report(out_dir):
              if f.lower().endswith((".b3dm", ".glb"))]
     fmt = "glb / 3D Tiles 1.1" if any(f.lower().endswith(".glb") for f in tiles) \
         else "b3dm / 3D Tiles 1.0"
-    print(f"完成：{len(tiles)} 个瓦片内容（{fmt}），输出 {out_dir}")
     if not _self_check(out_dir):
-        print("自检未通过：上面的问题会让 Cesium 只请求 tileset.json 而不加载瓦片；"
-              "可单独运行 python check_tileset.py \"输出目录\" 看完整报告")
+        # 自检失败必须以非零退出码结束，否则 GUI/Web 会把坏产物当成「完成」
+        raise SystemExit(
+            f"自检未通过：产物缺失或异常（{len(tiles)} 个瓦片内容，输出 {out_dir}）。"
+            "这些问题会让 Cesium 只请求 tileset.json 而不加载瓦片；"
+            "可单独运行 python check_tileset.py \"输出目录\" 看完整报告")
+    print(f"完成：{len(tiles)} 个瓦片内容（{fmt}），输出 {out_dir}")
+    print("把输出目录放进任意静态服务，图层地址就是该目录下的 tileset.json")
+
 
 def _self_check(out_dir):
     """收尾自检：JSON 可解析、包围盒非退化、所有 content.uri 都指向存在的文件。"""
     ts = os.path.join(out_dir, "tileset.json")
     if not os.path.isfile(ts):
-        return True
+        print(f"自检：缺少 {ts}，转换没有真正产出瓦片集")
+        return False
     try:
         import check_tileset
     except Exception:
+        print("自检：check_tileset 模块不可用，跳过结构检查")
         return True
     problems, stats = [], {"tilesets": 0, "nodes": 0, "contents": 0, "missing": 0,
                            "versions": set(), "ext": set()}
@@ -802,7 +826,6 @@ def _self_check(out_dir):
     for p in uniq[:5]:
         print("  - " + p)
     return not uniq
-    print("把输出目录放进任意静态服务，图层地址就是该目录下的 tileset.json")
 
 
 def main_osgb(args):
@@ -837,12 +860,10 @@ def _finish_ge(args, out_dir):
         print(f"目标：{args.visible_km:g} km 内开始出瓦片（geometricError ×{factor:.2f}）")
     else:
         factor = args.ge_scale if args.ge_scale > 0 else auto_ge_scale(out_dir)
-    if factor > 1.05:
+    # factor 就是「乘到 geometricError 上的系数」，直接应用；
+    # 取倒数会把「看得更远」错做成「看得更近」
+    if abs(factor - 1.0) > 1e-6:
         apply_ge_scale(out_dir, factor)
-    elif abs(factor - 1.0) <= 1e-6:
-        pass
-    else:
-        apply_ge_scale(out_dir, 1.0 / factor, quiet=True)
 
 
 def main():
@@ -910,7 +931,12 @@ def main():
         raise SystemExit("缺少 --out 输出目录")
     if args.osgb and args.engine == "native":
         raise SystemExit("--engine native 只作用于 SHP 白模；OSGB 实景网格要用 Windows 转换器")
-    if args.out_format == "glb" and (args.osgb or args.engine == "tool"):
+    # 先把 auto 解析成实际引擎，再校验输出格式：否则 Windows 上 auto+glb
+    # 会静默走 tool 路线写出 b3dm，与用户选择不符
+    engine = args.engine
+    if engine == "auto":
+        engine = resolve_engine("auto", args.out_format, args.bat)
+    if args.out_format == "glb" and (args.osgb or engine == "tool"):
         raise SystemExit("glb（3D Tiles 1.1）只有纯 Python 引擎能写；"
                          "Windows 转换器与 OSGB 路线都只出 b3dm（3D Tiles 1.0）")
     if args.osgb:
@@ -936,18 +962,21 @@ def main():
     if bbox and len(bbox) != 4:
         raise SystemExit("--bbox 需要 4 个数")
 
-    engine = args.engine
-    if engine == "auto":
-        engine = "tool" if tool_ready(args.bat) else "native"
     if engine == "native":
         if args.no_convert:
-            print("--engine native 一步出瓦片，--no-convert 不起作用，已忽略")
+            raise SystemExit("--engine native 一步写出瓦片，没有「只预处理」阶段；"
+                             "要只生成中间 SHP 请用 --engine tool --no-convert")
+        ignored = [n for n, on in (("--margin", args.margin != 5.0),
+                                   ("--tool-args", bool(args.tool_args))) if on]
+        if ignored:
+            print("native 引擎不使用这些参数，已忽略：" + " ".join(ignored))
         print("引擎：native（纯 Python 写出，不调用 _3dtile.exe；顶点直接落 ECEF，无预扭曲）"
               f"，内容格式 {args.out_format}")
         import shp_tiles
         shp_tiles.build(args.shp, args.out, args.height_field, args.dem,
                         args.geoid_offset, bbox, args.limit, args.tile_size,
                         out_format=args.out_format)
+        _finish_ge(args, args.out)
         report(args.out)
         return
 

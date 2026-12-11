@@ -17,6 +17,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
+import process_tree
 from task_spec import (
     BASE,
     GEOID_TOOL,
@@ -50,6 +51,7 @@ class App:
         self.log_q = queue.Queue()
         self._auto_out = ""
         self.web_proc = None
+        self._task = {}  # 启动时的字段快照：运行中显示/收尾一律以它为准
 
         self.vars = {
             "shp": tk.StringVar(),
@@ -77,6 +79,9 @@ class App:
         self._rows = {}
         self._hints = {}
         self.widgets = {}
+        self._btns = {}
+        self._readonly = set()
+        self._mode_radios = []
 
         root.title("SHP / OSGB → 3D Tiles 纠偏转换器")
         root.geometry("880x860")
@@ -99,8 +104,10 @@ class App:
         mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
         ttk.Label(mode_row, text="输入类型", width=12, anchor="e").pack(side="left")
         for text, val in (("建筑轮廓 SHP", "shp"), ("倾斜摄影 OSGB", "osgb")):
-            ttk.Radiobutton(mode_row, text=text, value=val, variable=self.var_mode,
-                            command=self._apply_mode).pack(side="left", padx=(8, 0))
+            rb = ttk.Radiobutton(mode_row, text=text, value=val, variable=self.var_mode,
+                                 command=self._apply_mode)
+            rb.pack(side="left", padx=(8, 0))
+            self._mode_radios.append(rb)
         self._row(basic, 1, "shp", "输入 SHP", browse=self._pick_shp, only="shp")
         self._row(basic, 2, "osgb", "OSGB 目录", browse=self._pick_osgb, only="osgb")
         self._row(basic, 3, "out", "输出目录", browse=self._pick_out)
@@ -133,7 +140,7 @@ class App:
                   hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
         self._row(adv, 8, "bat", "转换器路径", browse=self._pick_bat,
                   hint="默认自动找 bin\\convert-shp.bat")
-        self._row(adv, 7, "tool_args", "工具附加参数",
+        self._row(adv, 9, "tool_args", "工具附加参数",
                   hint="--height 由高度字段自动同步，无需在此填写")
         self.chk_draco = ttk.Checkbutton(
             adv, variable=self.var_draco,
@@ -196,19 +203,62 @@ class App:
         self.widgets["out_format"].bind("<<ComboboxSelected>>", lambda _e: self._on_format())
 
     def _sync_format(self):
-        """切到非 native 引擎时，glb 退回 b3dm（转换器写不了 glb）。"""
+        """切到 tool 引擎时，glb 退回 b3dm（转换器写不了 glb；auto+glb 会解析成 native）。"""
         engine = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
-        if engine != "native" and FORMAT_NAME.get(self.vars["out_format"].get()) == "glb":
+        if engine == "tool" and FORMAT_NAME.get(self.vars["out_format"].get()) == "glb":
             self.vars["out_format"].set(FORMATS[0][0])
-            self.status_var.set("glb（3D Tiles 1.1）需要「纯 Python」引擎，已改回 b3dm")
+            self.status_var.set("Windows 转换器只能写 b3dm，已从 glb 改回")
+        self._sync_engine_state()
 
     def _on_format(self):
-        """选 glb 时自动把引擎切到纯 Python。"""
+        """选 glb 且当前是 tool 引擎时，自动切到纯 Python；auto 可保持不变。"""
         if FORMAT_NAME.get(self.vars["out_format"].get()) != "glb":
             return
-        if ENGINE_NAME.get(self.vars["engine"].get(), "auto") != "native":
+        if ENGINE_NAME.get(self.vars["engine"].get(), "auto") == "tool":
             self.vars["engine"].set(ENGINES[2][0])
             self.status_var.set("已切到「纯 Python」引擎：glb（3D Tiles 1.1）只有它能写")
+        self._sync_engine_state()
+
+    def _sync_engine_state(self):
+        """native 引擎下与外部工具有关的参数不生效：锁住，避免误以为生效。"""
+        if not self.done:
+            return  # 运行中全表单已锁定，解锁时再恢复
+        engine = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
+        native = engine == "native"
+        for key in ("tool_args", "margin"):
+            w = self.widgets.get(key)
+            if w is not None:
+                w.configure(state="disabled" if native else "normal")
+        self.chk_draco.configure(state="disabled" if native else "normal")
+        self.chk_convert.configure(state="disabled" if native else "normal")
+        if native and self.var_no_convert.get():
+            self.var_no_convert.set(False)
+            self.status_var.set("纯 Python 引擎一步出瓦片，已取消「只预处理」")
+        ts = self.widgets.get("tile_size")
+        if ts is not None:
+            # auto 在无转换器时也会落到 native，所以只有明确 tool 才锁瓦片边长
+            ts.configure(state="disabled" if engine == "tool" else "normal")
+
+    def _set_form_locked(self, locked):
+        """运行中锁定整个表单，防止改出与运行任务不一致的显示。"""
+        for key, w in self.widgets.items():
+            if locked:
+                state = "disabled"
+            else:
+                state = "readonly" if key in self._readonly else "normal"
+            try:
+                w.configure(state=state)
+            except tk.TclError:
+                pass
+        for b in self._btns.values():
+            b.configure(state="disabled" if locked else "normal")
+        for w in self._mode_radios:
+            w.configure(state="disabled" if locked else "normal")
+        for w in (self.chk_draco, self.chk_convert, self.chk_geofix):
+            w.configure(state="disabled" if locked else "normal")
+        if not locked:
+            self._sync_engine_state()
+
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…", only=None,
              values=None, editable=False):
         pad = dict(padx=4, pady=3)
@@ -220,6 +270,8 @@ class App:
         if values is not None:
             ent = ttk.Combobox(parent, textvariable=self.vars[key], values=values, width=26,
                                state="normal" if editable else "readonly")
+            if not editable:
+                self._readonly.add(key)
         else:
             ent = ttk.Entry(parent, textvariable=self.vars[key])
         spec = dict(row=r, column=1, sticky="ew", **pad)
@@ -231,6 +283,7 @@ class App:
             btn = ttk.Button(parent, text=btn_text, width=8, command=browse)
             btn.grid(**spec)
             items.append((btn, spec))
+            self._btns[key] = btn
         elif hint:
             spec = dict(row=r, column=2, sticky="w", **pad)
             hl = ttk.Label(parent, text=hint, foreground="#888")
@@ -277,9 +330,14 @@ class App:
             self._hints["tool_args"].configure(text=self.TOOL_ARGS_HINT[mode])
         self.hint_var.set(self.HINTS[mode])
         if mode == "osgb":
+            # OSGB 只有转换器一条路：残留的 native 选择会让启动直接报错
+            if ENGINE_NAME.get(self.vars["engine"].get(), "auto") == "native":
+                self.vars["engine"].set(ENGINES[0][0])
+                self.status_var.set("OSGB 不能用纯 Python 引擎，已切回「自动」")
             p = self.vars["osgb"].get().strip()
             if p and os.path.isdir(p) and not self.meta_var.get():
                 self._show_meta(p)
+        self._sync_engine_state()
 
     def _show_meta(self, path):
         """读 metadata.xml，把解出的原点显示出来（不弹框，失败只写一行提示）。"""
@@ -400,20 +458,33 @@ class App:
             messagebox.showerror("自动计算", f"找不到 {GEOID_TOOL}", parent=self.root)
             return
         self.status_var.set("正在查 EGM2008 高程异常…")
+        btn = self._btns.get("geoid")
+        if btn is not None:
+            btn.configure(state="disabled")
+        # 查询可能要几十秒，放进工作线程，结果经日志队列回 Tk 主线程，不阻塞窗口
+        threading.Thread(target=self._geoid_worker, args=(osgb, src), daemon=True).start()
+
+    def _geoid_worker(self, osgb, src):
         try:
             r = subprocess.run([sys.executable, "-u", GEOID_TOOL,
                                 "--osgb" if osgb else "--shp", src],
                                capture_output=True, timeout=120, cwd=BASE,
                                env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", errors="replace")
+            value = None
+            for line in out.splitlines():
+                if line.startswith("OFFSET="):
+                    value = line.split("=", 1)[1].strip()
+            self.log_q.put(("geoid", value, out, osgb))
         except subprocess.TimeoutExpired:
-            self.status_var.set("就绪")
-            messagebox.showerror("自动计算", "查询超时", parent=self.root)
-            return
-        out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", errors="replace")
-        value = None
-        for line in out.splitlines():
-            if line.startswith("OFFSET="):
-                value = line.split("=", 1)[1].strip()
+            self.log_q.put(("geoid", None, "查询超时（120 秒）", osgb))
+        except Exception as exc:
+            self.log_q.put(("geoid", None, f"{type(exc).__name__}: {exc}", osgb))
+
+    def _geoid_done(self, value, out, osgb):
+        btn = self._btns.get("geoid")
+        if btn is not None and self.done:
+            btn.configure(state="normal")
         if value is not None:
             self.vars["geoid"].set(value)
             self.status_var.set(f"已按{'模型原点' if osgb else 'SHP 中心'}查 EGM2008："
@@ -462,8 +533,23 @@ class App:
         self.cancel_btn.configure(state="normal")
 
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     cwd=BASE, env=env)
+        try:
+            self.proc = process_tree.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                           cwd=BASE, env=env)
+        except OSError as exc:
+            # 启动失败必须回滚运行态，否则开始按钮永远 disabled、界面卡死
+            self.done = True
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+            self.start_btn.configure(state="normal")
+            self.cancel_btn.configure(state="disabled")
+            self.status_var.set("启动失败")
+            self.phase_var.set("")
+            self._append_log(f"\n[启动子进程失败] {exc}\n", "err")
+            messagebox.showerror("启动失败", f"没能启动转换子进程：\n{exc}", parent=self.root)
+            return
+        self._task = dict(v)  # build_command 已把 auto 解析成实际引擎，快照与命令行一致
+        self._set_form_locked(True)
         threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
 
     def _drain(self, proc):
@@ -482,12 +568,13 @@ class App:
             except Exception:
                 pass
             code = proc.wait()
+            proc.release()
             self.log_q.put(("done", code))
 
     def _cancel(self):
         if self.proc and self.proc.poll() is None:
             self.cancelled = True
-            self.proc.kill()
+            self.proc.kill()  # 终止整棵进程树，含脚本再拉起的 _3dtile.exe
             self.status_var.set("正在终止…")
 
     def _poll_log(self):
@@ -496,6 +583,8 @@ class App:
                 item = self.log_q.get_nowait()
                 if isinstance(item, tuple) and item[0] == "done":
                     self._finished(item[1])
+                elif isinstance(item, tuple) and item[0] == "geoid":
+                    self._geoid_done(item[1], item[2], item[3])
                 else:
                     self._on_log_line(item)
         except queue.Empty:
@@ -523,7 +612,7 @@ class App:
                     "patch": "写回纠偏矩阵…", "wrap": "收尾…"}.get(self.phase, "转换中…")
             suffix = ""
             if self.phase == "convert":
-                n = count_b3dm(self.vars["out"].get().strip())
+                n = count_b3dm((self._task.get("out") or "").strip())
                 if n:
                     suffix = f" 已生成 {n} 个瓦片"
             self.phase_var.set(f"{base}{suffix}  已用时 {mm:02d}:{ss:02d}")
@@ -537,13 +626,15 @@ class App:
         self.progress.configure(mode="determinate", value=0)
         self.start_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
+        self._set_form_locked(False)
         if self.cancelled:
             self.status_var.set("已取消")
             self._append_log("\n[已取消]\n", "err")
         elif code == 0:
-            out = self.vars["out"].get().strip()
+            # 一律用启动时的任务快照，不读运行中可能被改过的当前变量
+            out = (self._task.get("out") or "").strip()
             self.status_var.set("完成")
-            if self.var_no_convert.get():
+            if self._task.get("no_convert"):
                 self._append_log("\n[完成] 只做了预处理，未调用转换器\n", "ok")
             else:
                 self._append_log(f"\n[完成] tileset.json：{os.path.join(out, 'tileset.json')}\n", "ok")
@@ -610,7 +701,7 @@ class App:
             if not messagebox.askokcancel(
                     "退出", "转换仍在运行，退出会终止它。确定退出？", parent=self.root):
                 return
-            self.proc.kill()
+            self.proc.kill()  # 整棵进程树一起终止，不留后台转换器
         if self.web_proc and self.web_proc.poll() is None:
             self.web_proc.kill()
         self.root.destroy()
