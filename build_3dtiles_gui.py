@@ -84,8 +84,8 @@ class App:
         self._mode_radios = []
 
         root.title("SHP / OSGB → 3D Tiles 纠偏转换器")
-        root.geometry("880x860")
-        root.minsize(780, 680)
+        root.geometry("1200x880")
+        root.minsize(960, 780)
 
         self._build_ui()
         self._poll_log()
@@ -98,7 +98,12 @@ class App:
         main = ttk.Frame(self.root, padding=10)
         main.pack(fill="both", expand=True)
 
-        basic = ttk.LabelFrame(main, text="基本参数", padding=8)
+        # 左表单 / 右日志：日志占满整列高度，分隔条可拖动调宽
+        pane = ttk.PanedWindow(main, orient="horizontal")
+        left = ttk.Frame(pane)
+        pane.add(left, weight=0)
+
+        basic = ttk.LabelFrame(left, text="基本参数", padding=8)
         basic.pack(fill="x")
         mode_row = ttk.Frame(basic)
         mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
@@ -118,11 +123,11 @@ class App:
         self._row(basic, 7, "margin", "安全余量(m)", hint="最低点抬到 0 以上的余量，默认 5",
                   only="shp")
         self.meta_var = tk.StringVar(value="")
-        self._lbl(basic, 8, self.meta_var, only="osgb")
+        self._lbl(basic, 8, self.meta_var, only="osgb", wrap=580)
         self.hint_var = tk.StringVar(value="")
-        self._lbl(basic, 9, self.hint_var)
+        self._lbl(basic, 9, self.hint_var, wrap=580)
 
-        adv = ttk.LabelFrame(main, text="高级参数（试跑与调试用，一般不用改）", padding=8)
+        adv = ttk.LabelFrame(left, text="高级参数（试跑与调试用，一般不用改）", padding=8)
         adv.pack(fill="x", pady=(6, 0))
         self._row(adv, 0, "bbox", "范围 bbox", hint="试跑：minx,miny,maxx,maxy", only="shp")
         self._row(adv, 1, "limit", "要素上限", hint="试跑：只处理前 N 个要素", only="shp")
@@ -144,10 +149,9 @@ class App:
                   hint="--height 由高度字段自动同步，无需在此填写")
         self.chk_draco = ttk.Checkbutton(
             adv, variable=self.var_draco,
-            text="Draco 网格压缩：几何体积降 3~6 倍，带宽省、首屏快；"
-                 "代价是转换更慢，且客户端需 Draco 解码器")
+            text="Draco 网格压缩（体积降 3~6 倍，转换更慢，客户端需解码器）")
         self.chk_draco.grid(row=12, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
-        ttk.Label(adv, foreground="#888", wraplength=760, justify="left",
+        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
                   text="LOD 模式下 LOD0 不压缩、LOD1/LOD2 压缩，近处画质不变。"
                        "CesiumJS 1.50+ 内置解码器；老版本或自打包缺 draco 会白屏，"
                        "建议先 --limit 小范围试。").grid(
@@ -161,7 +165,7 @@ class App:
         adv.columnconfigure(1, weight=1)
         self._mode_widgets = {"shp": [self.chk_convert], "osgb": [self.chk_geofix]}
 
-        logbox = ttk.LabelFrame(main, text="运行日志", padding=8)
+        logbox = ttk.LabelFrame(pane, text="运行日志", padding=8)
         logbox.columnconfigure(0, weight=1)
         logbox.rowconfigure(0, weight=1)
         font = tkfont.Font(family="Consolas", size=9)
@@ -173,6 +177,7 @@ class App:
         self.log_text.configure(yscrollcommand=bar.set)
         self.log_text.tag_configure("err", foreground="#f48771")
         self.log_text.tag_configure("ok", foreground="#6a9955")
+        pane.add(logbox, weight=1)
 
         # 底部控件先按 side=bottom 入包：窗口再矮也只是压缩日志区，按钮不会被挤掉
         self.status_var = tk.StringVar(value="就绪")
@@ -188,7 +193,12 @@ class App:
         self.phase_var = tk.StringVar(value="")
         ttk.Label(prog, textvariable=self.phase_var, foreground="#666").pack(
             side="left", padx=(8, 0))
-        logbox.pack(fill="both", expand=True, pady=(6, 0))
+        pane.pack(fill="both", expand=True, pady=(6, 0))
+        self.root.update_idletasks()
+        try:
+            pane.sashpos(0, 640)
+        except tk.TclError:
+            pass
 
         self.start_btn = ttk.Button(btns, text="开始转换", command=self._start)
         self.start_btn.pack(side="left")
@@ -293,8 +303,10 @@ class App:
         parent.columnconfigure(1, weight=1)
         self._rows[key] = (items, only)
 
-    def _lbl(self, parent, r, var, only=None, colspan=3):
+    def _lbl(self, parent, r, var, only=None, colspan=3, wrap=0):
         lab = ttk.Label(parent, textvariable=var, foreground="#888")
+        if wrap:
+            lab.configure(wraplength=wrap, justify="left")
         spec = dict(row=r, column=0, columnspan=colspan, sticky="w", padx=4)
         lab.grid(**spec)
         self._rows.setdefault("lbl" + str(r), ([(lab, spec)], only))
