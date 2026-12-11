@@ -48,5 +48,5 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" `
             --title "3dtiles-converter ${{ github.ref_name }}" `
-            --generate-notes `
+            --notes-from-tag `
             "3dtiles-converter-${{ github.ref_name }}-win64.zip"
