@@ -85,7 +85,7 @@ class App:
 
         root.title("SHP / OSGB → 3D Tiles 纠偏转换器")
         root.geometry("1200x880")
-        root.minsize(960, 780)
+        root.minsize(960, 600)
 
         self._build_ui()
         self._poll_log()
@@ -100,8 +100,28 @@ class App:
 
         # 左表单 / 右日志：日志占满整列高度，分隔条可拖动调宽
         pane = ttk.PanedWindow(main, orient="horizontal")
-        left = ttk.Frame(pane)
-        pane.add(left, weight=0)
+        # 左侧表单套一层可滚动画布：窗口再矮也能滚到所有选项， scrollbar 按需出现
+        left_wrap = ttk.Frame(pane)
+        left_wrap.columnconfigure(0, weight=1)
+        left_wrap.rowconfigure(0, weight=1)
+        self._form_scrolling = False
+        self._form_canvas = tk.Canvas(left_wrap, highlightthickness=0, borderwidth=0,
+                                      width=640, height=600)
+        self._form_canvas.grid(row=0, column=0, sticky="nsew")
+        self._form_vsb = ttk.Scrollbar(left_wrap, orient="vertical",
+                                       command=self._form_canvas.yview)
+        self._form_canvas.configure(yscrollcommand=self._form_scroll_set)
+        left = ttk.Frame(self._form_canvas)
+        self._form_win = self._form_canvas.create_window((0, 0), window=left, anchor="nw")
+        left.bind("<Configure>", self._form_area_changed)
+        self._form_canvas.bind("<Configure>", self._form_canvas_changed)
+        self._form_canvas.bind_all("<MouseWheel>", self._on_form_wheel)
+        try:
+            self._form_canvas.configure(
+                background=ttk.Style().lookup("TFrame", "background"))
+        except tk.TclError:
+            pass
+        pane.add(left_wrap, weight=0)
 
         basic = ttk.LabelFrame(left, text="基本参数", padding=8)
         basic.pack(fill="x")
@@ -194,11 +214,6 @@ class App:
         ttk.Label(prog, textvariable=self.phase_var, foreground="#666").pack(
             side="left", padx=(8, 0))
         pane.pack(fill="both", expand=True, pady=(6, 0))
-        self.root.update_idletasks()
-        try:
-            pane.sashpos(0, 640)
-        except tk.TclError:
-            pass
 
         self.start_btn = ttk.Button(btns, text="开始转换", command=self._start)
         self.start_btn.pack(side="left")
@@ -211,6 +226,37 @@ class App:
         self._apply_mode()
         self.widgets["engine"].bind("<<ComboboxSelected>>", lambda _e: self._sync_format())
         self.widgets["out_format"].bind("<<ComboboxSelected>>", lambda _e: self._on_format())
+
+    def _form_scroll_set(self, first, last):
+        self._form_vsb.set(first, last)
+        self._sync_form_scrollbar()
+
+    def _form_area_changed(self, _e):
+        self._form_canvas.configure(scrollregion=self._form_canvas.bbox("all"))
+        self._sync_form_scrollbar()
+
+    def _form_canvas_changed(self, e):
+        self._form_canvas.itemconfigure(self._form_win, width=e.width)
+        self._sync_form_scrollbar()
+
+    def _sync_form_scrollbar(self):
+        """内容装得下就藏起滚动条并回到顶部；装不下才显示，保证选项不被裁掉。"""
+        box = self._form_canvas.bbox("all")
+        self._form_scrolling = bool(box) and box[3] > self._form_canvas.winfo_height() + 1
+        if self._form_scrolling:
+            self._form_vsb.grid(row=0, column=1, sticky="ns")
+        else:
+            self._form_vsb.grid_remove()
+            self._form_canvas.yview_moveto(0)
+
+    def _on_form_wheel(self, event):
+        """滚轮只在左侧表单区域生效，不干扰右侧日志自己的滚动。"""
+        w = self.root.winfo_containing(event.x_root, event.y_root)
+        while w is not None and w is not self._form_canvas:
+            w = getattr(w, "master", None)
+        if w is None or not self._form_scrolling:
+            return
+        self._form_canvas.yview_scroll(int(-event.delta / 120) * 3, "units")
 
     def _sync_format(self):
         """切到 tool 引擎时，glb 退回 b3dm（转换器写不了 glb；auto+glb 会解析成 native）。"""
