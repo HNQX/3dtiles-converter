@@ -48,21 +48,33 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $zip = "3dtiles-converter-$tag-win64.zip"
-          # Windows runner 默认代码页会把中文变成 ?，先统一 UTF-8
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          # 浅克隆可能只带提交不带附注 tag 对象，显式取回；否则 gh 会拿提交信息当注释
+          # 浅克隆可能只带提交不带附注 tag 对象，显式取回
           git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
-          if ((git cat-file -t "refs/tags/$tag") -ne 'tag') { throw "附注 tag 对象没取到：$tag" }
-          git tag -l --format="%(contents)" $tag | Out-File -FilePath notes.md -Encoding utf8
-          if (-not (Get-Content notes.md -Raw).Trim()) { throw 'tag 注释为空' }
+          $notesArgs = @('--generate-notes')
+          if ((git cat-file -t "refs/tags/$tag") -eq 'tag') {
+            # 无控制台环境下 pwsh 按 ASCII 解码原生输出，中文全变 ?（设 OutputEncoding 也无效）；
+            # 用 cmd 重定向拿原始字节，Latin1 无损剥离 tag 头，notes.md 保持 UTF-8 原样
+            cmd /c "git cat-file tag $tag > tag_raw.txt"
+            $enc = [System.Text.Encoding]::GetEncoding('ISO-8859-1')
+            $raw = $enc.GetString([System.IO.File]::ReadAllBytes("$PWD\tag_raw.txt"))
+            $parts = $raw -split "`n`n", 2
+            if ($parts.Count -eq 2 -and $parts[1].Trim()) {
+              [System.IO.File]::WriteAllBytes("$PWD\notes.md", $enc.GetBytes($parts[1]))
+              $strict = New-Object System.Text.UTF8Encoding($false, $true)
+              $null = $strict.GetString([System.IO.File]::ReadAllBytes("$PWD\notes.md"))
+              $notesArgs = @('--notes-file', 'notes.md')
+            }
+          }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             # tag 重推时 Release 已存在：只改说明并重传资产，不重复创建
-            gh release edit $tag --notes-file notes.md
-            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+            if ($notesArgs[0] -eq '--notes-file') {
+              gh release edit $tag --notes-file notes.md
+              if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+            }
             gh release upload $tag $zip --clobber
             if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
           } else {
-            gh release create $tag --title "3dtiles-converter $tag" --notes-file notes.md $zip
+            gh release create $tag --title "3dtiles-converter $tag" @notesArgs $zip
             if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
           }
