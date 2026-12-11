@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import task_spec
@@ -92,9 +93,12 @@ def start(fields):
             STATE.update(running=False, code=None, phase="failed")
             return None, f"启动子进程失败：{exc}"
         PROC[0] = proc
+        mode = task_spec.text(fields, "mode")
         STATE.update(running=True, code=None, cancelled=False,
-                     phase="scan" if task_spec.text(fields, "mode") == "osgb" else "prep",
-                     started=time.time(), out=task_spec.text(fields, "out"), tiles=0)
+                     phase="scan" if mode == "osgb" else "prep",
+                     started=time.time(),
+                     out=task_spec.text(fields, "tif_out" if mode == "gcj" else "out"),
+                     tiles=0)
         LOG.clear()
         LOG_SEQ[0] = 0
     log_line("$ " + " ".join(a if " " not in a else f'"{a}"' for a in args))
@@ -188,7 +192,7 @@ def geoid(fields):
 PAGE = """<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SHP / OSGB → 3D Tiles 转换</title>
+<title>3D Tiles 转换 / GCJ-02 影像纠偏</title>
 <style>
 :root{--fg:#1c1e21;--mut:#6b7280;--bd:#d5d9de;--bg:#f5f6f8;--ac:#1f6feb}
 *{box-sizing:border-box}
@@ -217,25 +221,37 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 .chk{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--fg)}
 .chk input{margin:0}
 .hidden{display:none}
+.mode-tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+.mode-tabs label{display:flex;align-items:center;gap:6px;padding:8px 16px;border:1px solid var(--bd);border-radius:6px;background:#fff;cursor:pointer;font-size:13px;color:var(--mut);margin:0}
+.mode-tabs label.active{background:var(--ac);border-color:var(--ac);color:#fff;font-weight:600}
+.mode-tabs input{position:absolute;opacity:0;pointer-events:none}
 </style></head><body><div class="wrap">
-<h1>SHP / OSGB → 3D Tiles 纠偏转换</h1>
+<h1>3D Tiles 纠偏转换 / GCJ-02 影像纠偏</h1>
 <div class="sub" id="env">读取环境信息…</div>
+
+<div class="mode-tabs">
+  <label class="active"><input type="radio" name="mode" value="shp" checked>建筑轮廓 SHP</label>
+  <label><input type="radio" name="mode" value="osgb">倾斜摄影 OSGB</label>
+  <label><input type="radio" name="mode" value="gcj">GCJ-02 影像纠偏</label>
+</div>
 
 <div class="card">
   <h2>基本参数</h2>
-  <div class="field"><label>输入类型</label><div class="btns">
-    <label class="chk"><input type="radio" name="mode" value="shp" checked> 建筑轮廓 SHP</label>
-    <label class="chk"><input type="radio" name="mode" value="osgb"> 倾斜摄影 OSGB</label>
-  </div></div>
   <div class="row">
     <div class="field shp-only"><label>输入 SHP（.shp 完整路径）</label><input type="text" id="shp"><div class="hint">容器里填挂载进来的路径，如 /data/buildings.shp</div></div>
     <div class="field osgb-only hidden"><label>OSGB 成果目录</label><input type="text" id="osgb"><div class="hint">需含 Data\\ 与 metadata.xml</div></div>
-    <div class="field"><label>输出目录</label><input type="text" id="out"><div class="hint">产物 tileset.json 所在目录</div></div>
+    <div class="field gcj-only hidden"><label>输入 TIF（GCJ-02 影像）</label><input type="text" id="tif_in"><div class="hint">需带地理参考：GCJ-02 经纬度或墨卡托米</div></div>
+    <div class="field gcj-only hidden"><label>输出 TIF</label><input type="text" id="tif_out"><div class="hint">默认自动加 _wgs84 / _3857 后缀，输出 LZW 压缩 GeoTIFF</div></div>
+    <div class="field gcj-only hidden"><label>目标坐标系</label><select id="epsg">
+      <option value="4326">WGS84 经纬度（EPSG:4326）</option>
+      <option value="3857">Web 墨卡托（EPSG:3857）</option>
+    </select></div>
+    <div class="field tiles-only"><label>输出目录</label><input type="text" id="out"><div class="hint">产物 tileset.json 所在目录</div></div>
   </div>
   <div class="row">
     <div class="field shp-only"><label>高度字段</label><select id="height_field"></select><div class="hint" id="hfHint">选好 SHP 后自动读出字段并猜一个</div></div>
     <div class="field shp-only"><label>DEM GeoTIFF（可选）</label><input type="text" id="dem"><div class="hint">留空则楼底贴椭球面</div></div>
-    <div class="field"><label>高程基准偏移(m)</label>
+    <div class="field tiles-only"><label>高程基准偏移(m)</label>
       <div class="btns"><input type="text" id="geoid" style="flex:1"><button id="geoidBtn" type="button">自动计算</button></div>
       <div class="hint">EGM2008 高程异常；1985 基准 DEM / OSGB 成果才需要</div></div>
     <div class="field shp-only"><label>高度安全余量(m)</label><input type="text" id="margin" value="5"></div>
@@ -257,9 +273,10 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <option value="glb">glb（3D Tiles 1.1）</option>
   </select><div class="hint">glb 只在「纯 Python」引擎下可用</div></div>
   <div class="field shp-only"><label>瓦片边长(m)</label><input type="text" id="tile_size" value="256"><div class="hint">仅「纯 Python」引擎使用</div></div>
-  <div class="field shp-only"><label>可见距离(km)</label><input type="text" id="visible_km" placeholder="留空=按数据范围自动"><div class="hint">填 10 = 相机进入 10 km 内就开始出瓦片</div></div>
-    <div class="field"><label>转换器路径</label><input type="text" id="bat"><div class="hint">留空则用脚本旁 bin\\convert-shp.bat</div></div>
-    <div class="field"><label>工具附加参数</label><input type="text" id="tool_args" value="--enable-lod --enable-simplify"><div class="hint">--height 由高度字段同步</div></div>
+  <div class="field tiles-only"><label>可见距离(km)</label><input type="text" id="visible_km" placeholder="留空=按数据范围自动"><div class="hint">填 10 = 相机进入 10 km 内就开始出瓦片</div></div>
+    <div class="field tiles-only"><label>转换器路径</label><input type="text" id="bat"><div class="hint">留空则用脚本旁 bin\\convert-shp.bat</div></div>
+    <div class="field tiles-only"><label>工具附加参数</label><input type="text" id="tool_args" value="--enable-lod --enable-simplify"><div class="hint">--height 由高度字段同步</div></div>
+    <div class="field gcj-only hidden"><label>控制点网格</label><input type="text" id="grid" value="12"><div class="hint">默认 12；越大越精细，TPS 计算也更慢</div></div>
     <div class="field shp-only"><label>中间 SHP 名</label><input type="text" id="name"></div>
     <div class="field shp-only"><label>中间目录</label><input type="text" id="work"></div>
   </div>
@@ -284,10 +301,10 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 </div>
 </div>
 <script>
-let seq=0, polling=null, cfg={}, locked=false, autoOut="";
+let seq=0, polling=null, cfg={}, locked=false, autoOut="", autoTif="";
 const TOOL_ARGS={shp:"--enable-lod --enable-simplify",osgb:"--enable-simplify"};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km","tif_in","tif_out","epsg","grid"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
@@ -295,10 +312,23 @@ function fields(){
   v.no_convert=$("no_convert").checked; v.no_geo_fix=$("no_geo_fix").checked;
   return v;
 }
+function gcjAutoOut(){
+  const src=$("tif_in").value.trim();
+  if(!src)return;
+  const suffix=$("epsg").value==="3857"?"_3857":"_wgs84";
+  const ext=(src.match(/\\.[^.\\\\/]+$/)||[""])[0];
+  const auto=src.slice(0,src.length-ext.length)+suffix+(ext||".tif");
+  const cur=$("tif_out").value.trim();
+  if(!cur||cur===autoTif){autoTif=auto;$("tif_out").value=auto;}
+}
 function applyMode(){
   const m=fields().mode;
   document.querySelectorAll(".shp-only").forEach(e=>e.classList.toggle("hidden",m!=="shp"));
   document.querySelectorAll(".osgb-only").forEach(e=>e.classList.toggle("hidden",m!=="osgb"));
+  document.querySelectorAll(".gcj-only").forEach(e=>e.classList.toggle("hidden",m!=="gcj"));
+  document.querySelectorAll(".tiles-only").forEach(e=>e.classList.toggle("hidden",m==="gcj"));
+  document.querySelectorAll(".mode-tabs label").forEach(l=>l.classList.toggle("active",l.querySelector("input").value===m));
+  if(m==="gcj"){gcjAutoOut();return;}
   const ta=$("tool_args").value.trim();
   if(!ta||ta===TOOL_ARGS[m==="shp"?"osgb":"shp"])$("tool_args").value=TOOL_ARGS[m];
   if(m==="osgb"&&$("engine").value==="native"){
@@ -355,6 +385,7 @@ function syncFormat(){
   syncEngine();
 }
 $("out_format").addEventListener("change",syncFormat);
+$("epsg").addEventListener("change",gcjAutoOut);
 $("engine").addEventListener("change",()=>{
   if($("engine").value==="tool"&&$("out_format").value==="glb")$("out_format").value="b3dm";
   syncEngine();
@@ -491,14 +522,42 @@ class Handler(BaseHTTPRequestHandler):
         sys.stdout.write("[web] " + fmt % a + "\n")
 
 
+def _our_server_up(host, port):
+    """端口上跑的是不是本服务：探 /api/info 的返回结构，避免把别的应用当成本服务。"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/info", timeout=2) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return isinstance(data, dict) and "toolReady" in data and "fields" in data
+    except Exception:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="3D Tiles 转换器的 Web 界面")
     ap.add_argument("--host", default=os.environ.get("WEB_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("WEB_PORT", "8765")))
+    ap.add_argument("--open-browser", action="store_true",
+                    help="绑定成功后自动打开浏览器（启动脚本用，避免固定等待抢跑）")
     args = ap.parse_args()
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"Web 界面: http://{args.host}:{args.port}/  （Ctrl+C 停止）")
+    host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    url = f"http://{host}:{args.port}/"
+    # Windows 的 SO_REUSEADDR 允许重复绑定同一端口（不会报占用），所以复用检测
+    # 必须主动探测：端口上已有本服务就直接开浏览器，不再起第二个实例
+    if args.open_browser and _our_server_up(host, args.port):
+        print(f"端口 {args.port} 已有 Web 服务在运行，直接打开浏览器复用")
+        webbrowser.open(url)
+        return 0
+    try:
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        print(f"启动失败：{exc}（端口 {args.port} 可能被其他程序占用）", file=sys.stderr)
+        return 1
+    print(f"Web 界面: {url}  （Ctrl+C 停止）")
     print(f"转换器: {'可用 ' + task_spec.default_bat() if task_spec.tool_ready() else '不可用，SHP 走纯 Python 引擎'}")
+    if args.open_browser:
+        # 构造成功即已 bind+listen，此时开浏览器不会抢跑
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

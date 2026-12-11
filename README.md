@@ -1,16 +1,17 @@
-# SHP / OSGB 转纠偏 3D Tiles 便携包
+# SHP / OSGB 转纠偏 3D Tiles 便携包（附 GCJ-02 影像纠偏）
 
 [![Latest Release](https://img.shields.io/github/v/release/HNQX/3dtiles-converter)](https://github.com/HNQX/3dtiles-converter/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HNQX/3dtiles-converter/total)](https://github.com/HNQX/3dtiles-converter/releases)
 
 建筑轮廓 SHP、OSGB 倾斜摄影成果 → Cesium 3D Tiles，自动纠正 fanvanzh/3dtiles 的水平偏移、
-浮空与高斯投影畸变。
+浮空与高斯投影畸变；另附 GCJ-02「火星坐标」影像纠偏（第三页签），输出 WGS84 / Web 墨卡托
+GeoTIFF，可与真实底图配准。
 
 ## 快速开始
 
-图形界面（推荐）：双击 `启动界面.bat`，选输入类型（SHP / OSGB）与输入，填输出目录，
-点「开始转换」。从 Release 下载的 win64 包已内置便携 Python 与全部依赖，
-解压即用，无需安装任何东西；克隆源码运行才需要自备 Python 3。
+图形界面（推荐）：双击 `启动界面.bat`，在三个页签（建筑轮廓 SHP / 倾斜摄影 OSGB /
+GCJ-02 影像纠偏）里选任务类型与输入，填输出，点「开始转换」。从 Release 下载的 win64 包
+已内置便携 Python 与全部依赖，解压即用，无需安装任何东西；克隆源码运行才需要自备 Python 3。
 
 Docker 一键部署（Alpine，转 SHP 白模）：
 
@@ -34,6 +35,7 @@ Windows 便携包。
 pip install -r requirements.txt   # 或 pip install numpy rasterio pyshp pyproj
 python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名 --visible-km 10
 python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
+python gcj_raster.py --input "D:\img\gcj.tif" --output "D:\img\gcj_wgs84.tif" --epsg 4326 --grid 12
 ```
 
 SHP 白模默认走 `bin\_3dtile.exe`（`--enable-lod --enable-simplify`）。`--visible-km` 控制
@@ -57,13 +59,23 @@ SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 �
 `metadata.xml` 读取，转换后逐瓦片写回锚点 transform，消掉子午线收敛角、投影比例尺与
 切平面曲率带来的米级偏差。
 
+## GCJ-02 影像纠偏
+
+第三个页签（Web 界面同款）把 GCJ-02「火星坐标」影像纠偏到真实坐标：输入带地理参考的
+GeoTIFF（GCJ-02 经纬度或墨卡托米，按原点经度自动识别），输出 WGS84（EPSG:4326）或
+Web 墨卡托（EPSG:3857）的 LZW 压缩 GeoTIFF，可直接配准到 Cesium / QGIS 的真实底图。
+算法与原 osgeo 版 gcj_tool.py 一致：grid×grid 控制点 + TPS 薄板样条 warp，只用项目已有的
+numpy / rasterio，不新增依赖。精度为米级残差（GDAL TPS 在规则网格上的数值行为，加密网格
+改善有限），gcj2wgs 本身是一次迭代近似；境外坐标原样返回。详见使用手册第六节。
+
 完整参数、自检输出说明、接入 Cesium 步骤与常见问题见 [使用手册.md](./使用手册.md)。
 
 ## 来源说明
 
 `bin\` 内的 `_3dtile.exe` 与依赖 DLL 为 [fanvanzh/3dtiles](https://github.com/fanvanzh/3dtiles)（MIT）
 及 GDAL、PROJ、OpenSceneGraph 等开源组件的编译产物，版权归原作者所有；
-纠偏脚本、图形界面、Web 界面、纯 Python 写出引擎与 geoid_offset.py 为本包新增。
+纠偏脚本、图形界面、Web 界面、纯 Python 写出引擎、geoid_offset.py 与 gcj_raster.py
+（GCJ-02 影像纠偏，算法移植自 osgeo 版 gcj_tool.py）为本包新增。
 
 ## 更新发布
 

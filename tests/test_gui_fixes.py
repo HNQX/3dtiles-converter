@@ -1,5 +1,7 @@
-"""GUI 回归：桌面布局/联动/启动失败恢复/任务快照，Web 启动失败回滚与端到端。"""
+"""GUI 回归：桌面三页签布局/联动/启动失败恢复/任务快照，Web 页签/启动复用/端到端。"""
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -43,6 +45,10 @@ class DesktopGuiTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.shp = os.path.join(cls.tmp.name, "bldg.shp")
         make_shp(cls.shp)
+        # gcj 分派测试只验证命令行拼装，build_command 仅检查文件存在
+        cls.dummy_tif = os.path.join(cls.tmp.name, "dummy.tif")
+        with open(cls.dummy_tif, "wb") as f:
+            f.write(b"stub")
 
     @classmethod
     def tearDownClass(cls):
@@ -50,6 +56,7 @@ class DesktopGuiTests(unittest.TestCase):
         cls.root.destroy()
 
     def setUp(self):
+        self.app.notebook.select(0)
         self.app.var_mode.set("shp")
         self.app.vars["engine"].set(self.gui.ENGINES[0][0])
         self.app.vars["out_format"].set(self.gui.FORMATS[0][0])
@@ -57,10 +64,17 @@ class DesktopGuiTests(unittest.TestCase):
         self.app.root.update()
 
     def test_visible_km_and_tool_args_no_overlap(self):
-        a = self.app.widgets["visible_km"].grid_info()
-        b = self.app.widgets["tool_args"].grid_info()
-        # 旧 bug：两者都在 row=7,column=1，控件重叠
-        self.assertNotEqual((a["row"], a["column"]), (b["row"], b["column"]))
+        # 旧 bug：两者都在 row=7,column=1，控件重叠。列表化后同一字段在多个页签
+        # 各有一个实例，只有同父容器（同一页签）的实例才可能真正重叠。
+        pairs = 0
+        for a in self.app.widgets["visible_km"]:
+            for b in self.app.widgets["tool_args"]:
+                if a.master is not b.master:
+                    continue
+                pairs += 1
+                ga, gb = a.grid_info(), b.grid_info()
+                self.assertNotEqual((ga["row"], ga["column"]), (gb["row"], gb["column"]))
+        self.assertGreaterEqual(pairs, 2)  # SHP 与 OSGB 页签各有一对
 
     def test_osgb_mode_resets_native_engine(self):
         self.app.vars["engine"].set(self.gui.ENGINES[2][0])  # native
@@ -80,14 +94,17 @@ class DesktopGuiTests(unittest.TestCase):
     def test_native_locks_tool_only_params(self):
         self.app.vars["engine"].set(self.gui.ENGINES[2][0])
         self.app._sync_engine_state()
-        self.assertEqual(str(self.app.widgets["tool_args"].cget("state")), "disabled")
-        self.assertEqual(str(self.app.widgets["margin"].cget("state")), "disabled")
+        for key in ("tool_args", "margin"):
+            for w in self.app.widgets[key]:
+                self.assertEqual(str(w.cget("state")), "disabled", key)
         self.assertEqual(str(self.app.chk_draco.cget("state")), "disabled")
         self.assertEqual(str(self.app.chk_convert.cget("state")), "disabled")
-        self.assertEqual(str(self.app.widgets["tile_size"].cget("state")), "normal")
+        for w in self.app.widgets["tile_size"]:
+            self.assertEqual(str(w.cget("state")), "normal")
         self.app.vars["engine"].set(self.gui.ENGINES[0][0])
         self.app._sync_engine_state()
-        self.assertEqual(str(self.app.widgets["tool_args"].cget("state")), "normal")
+        for w in self.app.widgets["tool_args"]:
+            self.assertEqual(str(w.cget("state")), "normal")
 
     def test_native_unchecks_no_convert(self):
         self.app.var_no_convert.set(True)
@@ -123,13 +140,17 @@ class DesktopGuiTests(unittest.TestCase):
 
     def test_form_locked_while_running(self):
         self.app._set_form_locked(True)
-        self.assertEqual(str(self.app.widgets["shp"].cget("state")), "disabled")
+        self.assertEqual(str(self.app.widgets["shp"][0].cget("state")), "disabled")
         self.assertEqual(str(self.app.chk_draco.cget("state")), "disabled")
+        # 运行中连页签切换也锁住，防止改出与运行任务不一致的显示
+        self.assertIn("disabled", self.app.notebook.state())
         self.app._set_form_locked(False)
-        self.assertEqual(str(self.app.widgets["shp"].cget("state")), "normal")
-        self.assertEqual(str(self.app.widgets["engine"].cget("state")), "readonly")
+        self.assertEqual(str(self.app.widgets["shp"][0].cget("state")), "normal")
+        self.assertEqual(str(self.app.widgets["engine"][0].cget("state")), "readonly")
+        self.assertNotIn("disabled", self.app.notebook.state())
 
     def test_finished_uses_task_snapshot(self):
+        self.app._clear_log()
         snap_out = os.path.join(self.tmp.name, "snapshot_out")
         self.app._task = {"out": snap_out, "no_convert": False, "mode": "shp"}
         self.app.vars["out"].set(os.path.join(self.tmp.name, "changed_out"))
@@ -139,6 +160,78 @@ class DesktopGuiTests(unittest.TestCase):
         # 旧 bug：收尾读当前变量，运行中改过的值会污染完成提示
         self.assertIn(snap_out, text)
         self.assertNotIn("changed_out", text)
+
+    # ---------- 三页签与 GCJ 影像纠偏 ----------
+
+    def test_tab_order_and_mode_sync(self):
+        nb = self.app.notebook
+        self.assertEqual([nb.tab(i, "text") for i in range(nb.index("end"))],
+                         ["建筑轮廓 SHP", "倾斜摄影 OSGB", "GCJ-02 影像纠偏"])
+        for idx, mode in ((2, "gcj"), (1, "osgb"), (0, "shp")):
+            nb.select(idx)
+            self.app.root.update()
+            self.assertEqual(self.app.var_mode.get(), mode)
+
+    def test_shared_fields_bound_to_same_var(self):
+        # 共享字段在 SHP/OSGB 两页各建一个控件，必须绑同一变量，切页签不丢值
+        for key in ("out", "geoid", "bat", "tool_args", "visible_km"):
+            ws = self.app.widgets[key]
+            self.assertEqual(len(ws), 2, key)
+            for w in ws:
+                self.assertEqual(w.cget("textvariable"), str(self.app.vars[key]), key)
+        shared = os.path.join(self.tmp.name, "shared_out")
+        self.app.vars["out"].set(shared)
+        for w in self.app.widgets["out"]:
+            self.assertEqual(w.get(), shared)
+
+    def test_gcj_auto_output_suffix(self):
+        self.app.var_mode.set("gcj")
+        src = os.path.join(self.tmp.name, "img.tif")
+        self.app.vars["tif_in"].set(src)  # trace 自动补输出名
+        self.assertEqual(self.app.vars["tif_out"].get(),
+                         os.path.join(self.tmp.name, "img_wgs84.tif"))
+        self.app.var_epsg.set("3857")
+        self.app._gcj_auto_out()
+        self.assertEqual(self.app.vars["tif_out"].get(),
+                         os.path.join(self.tmp.name, "img_3857.tif"))
+        custom = os.path.join(self.tmp.name, "custom.tif")
+        self.app.vars["tif_out"].set(custom)
+        self.app.var_epsg.set("4326")
+        self.app._gcj_auto_out()
+        # 用户改过的自定义输出不被自动名覆盖
+        self.assertEqual(self.app.vars["tif_out"].get(), custom)
+
+    def test_gcj_start_dispatches_gcj_script(self):
+        self.app.var_mode.set("gcj")
+        self.app.vars["tif_in"].set(self.dummy_tif)
+        dst = os.path.join(self.tmp.name, "gui_out.tif")
+        self.app.vars["tif_out"].set(dst)
+        self.app.var_epsg.set("3857")
+        captured = {}
+
+        def boom(args, **_kw):
+            captured["args"] = args
+            raise OSError("模拟启动失败")
+
+        with mock.patch.object(self.gui.process_tree, "popen", side_effect=boom), \
+                mock.patch.object(self.gui.messagebox, "showerror"):
+            self.app._start()
+        args = captured["args"]
+        self.assertEqual(args[2], self.gui.GCJ_SCRIPT)
+        self.assertEqual(args[args.index("--epsg") + 1], "3857")
+        self.assertIn(self.dummy_tif, args)
+        self.assertIn(dst, args)
+        self.assertTrue(self.app.done)  # 启动失败同样回滚运行态
+
+    def test_gcj_finished_reports_tif_out(self):
+        self.app._clear_log()
+        tif_out = os.path.join(self.tmp.name, "snap_wgs84.tif")
+        self.app._task = {"mode": "gcj", "tif_out": tif_out, "out": ""}
+        self.app.done = False
+        self.app._finished(0)
+        text = self.app.log_text.get("1.0", "end")
+        self.assertIn(tif_out, text)
+        self.assertNotIn("tileset.json", text)
 
 
 class WebGuiTests(unittest.TestCase):
@@ -150,6 +243,9 @@ class WebGuiTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.shp = os.path.join(cls.tmp.name, "bldg.shp")
         make_shp(cls.shp)
+        cls.dummy_tif = os.path.join(cls.tmp.name, "dummy.tif")
+        with open(cls.dummy_tif, "wb") as f:
+            f.write(b"stub")
 
     @classmethod
     def tearDownClass(cls):
@@ -202,6 +298,151 @@ class WebGuiTests(unittest.TestCase):
         self.assertIn("function setLocked", self.web.PAGE)
         self.assertIn("function syncEngine", self.web.PAGE)
         self.assertIn("autoOut", self.web.PAGE)
+
+    # ---------- 第三页签：GCJ-02 影像纠偏 ----------
+
+    def test_page_has_gcj_tab_and_fields(self):
+        page = self.web.PAGE
+        self.assertIn('value="gcj"', page)
+        self.assertIn("mode-tabs", page)
+        for fid in ("tif_in", "tif_out", "epsg", "grid"):
+            self.assertIn(f'id="{fid}"', page)
+        self.assertIn("gcjAutoOut", page)
+        self.assertIn(".gcj-only", page)
+        self.assertIn(".tiles-only", page)
+        # visible_km 对 SHP 与 OSGB 都生效（与桌面一致），不能只挂 shp-only
+        self.assertIn('class="field tiles-only"><label>可见距离', page)
+
+    def test_info_fields_include_gcj(self):
+        fields = self.web.info()["fields"]
+        for key in ("tif_in", "tif_out", "epsg", "grid"):
+            self.assertIn(key, fields)
+
+    def test_start_gcj_dispatches_script(self):
+        captured = {}
+
+        def boom(args, **_kw):
+            captured["args"] = args
+            raise OSError("模拟启动失败")
+
+        v = task_spec.spec(mode="gcj", tif_in=self.dummy_tif,
+                           tif_out=os.path.join(self.tmp.name, "web_out.tif"),
+                           epsg="3857", grid="8")
+        with mock.patch.object(self.web.process_tree, "popen", side_effect=boom):
+            ok, err = self.web.start(v)
+        self.assertIsNone(ok)
+        self.assertIn("启动子进程失败", err)
+        self.assertEqual(captured["args"][2], task_spec.GCJ_SCRIPT)
+        self.assertFalse(self.web.STATE["running"])
+
+    def test_gcj_end_to_end(self):
+        try:
+            import numpy as np
+            import rasterio
+            from rasterio.transform import from_origin
+        except ImportError as exc:
+            self.skipTest(f"缺少 GIS 依赖（请用 .temp/venv 运行）：{exc}")
+        src = os.path.join(self.tmp.name, "gcj_web.tif")
+        out = os.path.join(self.tmp.name, "gcj_web_wgs84.tif")
+        with rasterio.open(src, "w", driver="GTiff", width=16, height=16, count=1,
+                           dtype="float64", crs="EPSG:4326",
+                           transform=from_origin(113.8, 22.7, 0.001, 0.001),
+                           nodata=-9999.0) as dst:
+            dst.write(np.full((1, 16, 16), 1.0))
+        v = task_spec.spec(mode="gcj", tif_in=src, tif_out=out, epsg="4326", grid="4")
+        ok, err = self.web.start(v)
+        self.assertTrue(ok, err)
+        deadline = time.time() + 120
+        while time.time() < deadline and self.web.STATE["running"]:
+            time.sleep(0.2)
+        log = "\n".join(e["text"] for e in self.web.LOG)
+        self.assertFalse(self.web.STATE["running"], "gcj 任务超时未结束\n" + log)
+        self.assertEqual(self.web.STATE["code"], 0, log)
+        self.assertEqual(self.web.STATE["phase"], "done")
+        # gcj 模式的 out 快照是输出 TIF 文件本身，不是 3D Tiles 目录
+        self.assertEqual(self.web.STATE["out"], out)
+        self.assertTrue(os.path.isfile(out))
+        self.assertIn("完成", log)
+
+
+class WebLauncherTests(unittest.TestCase):
+    """启动脚本与 --open-browser：Windows SO_REUSEADDR 允许重复绑定不报占用，
+    复用必须靠主动探测；浏览器必须在 bind+listen 成功之后才打开。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import web_gui
+
+        cls.web = web_gui
+
+    def test_bat_gbk_crlf_foreground(self):
+        path = os.path.join(ROOT, "启动Web服务.bat")
+        raw = open(path, "rb").read()
+        text = raw.decode("gbk")  # 中文 cmd 要求 GBK；解码失败会抛异常
+        self.assertIn(b"\r\n", raw)
+        self.assertEqual(raw.count(b"\n") - raw.count(b"\r\n"), 0)  # 不能有裸 LF
+        self.assertIn("--open-browser", text)
+        self.assertNotIn("start /min", text)  # 旧 bug：错误藏在最小化窗口里
+        self.assertIn('"%PY%" -u', text)  # 前台运行，关窗即停服
+        self.assertIn("pause", text)  # 失败时窗口留住错误信息
+
+    def test_our_server_up_checks_payload(self):
+        import urllib.request
+
+        def fake_urlopen(payload):
+            @contextlib.contextmanager
+            def _cm(*_a, **_kw):
+                yield io.BytesIO(payload.encode("utf-8"))
+            return _cm
+
+        good = '{"toolReady": false, "fields": {}}'
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen(good)):
+            self.assertTrue(self.web._our_server_up("127.0.0.1", 8765))
+        # 别的应用占着端口：结构不对就不能当成本服务复用
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen('{"hello": 1}')):
+            self.assertFalse(self.web._our_server_up("127.0.0.1", 8765))
+        with mock.patch.object(urllib.request, "urlopen",
+                               side_effect=OSError("connection refused")):
+            self.assertFalse(self.web._our_server_up("127.0.0.1", 8765))
+
+    def test_main_reuse_path_skips_second_server(self):
+        with mock.patch.object(sys, "argv", ["web_gui.py", "--open-browser"]), \
+                mock.patch.object(self.web, "_our_server_up", return_value=True), \
+                mock.patch.object(self.web, "ThreadingHTTPServer") as srv, \
+                mock.patch.object(self.web.webbrowser, "open") as opener, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = self.web.main()
+        self.assertEqual(code, 0)
+        srv.assert_not_called()  # 已有本服务时绝不起第二个实例
+        opener.assert_called_once_with("http://127.0.0.1:8765/")
+
+    def test_main_opens_browser_after_bind(self):
+        events = []
+
+        def fake_server(*_a, **_kw):
+            events.append("bind")
+            s = mock.Mock()
+            s.serve_forever.side_effect = KeyboardInterrupt
+            return s
+
+        class SyncThread:  # 同步执行，断言不依赖线程调度时序
+            def __init__(self, target=None, args=(), daemon=None):
+                self.target, self.args = target, args
+
+            def start(self):
+                self.target(*self.args)
+
+        with mock.patch.object(sys, "argv", ["web_gui.py", "--open-browser"]), \
+                mock.patch.object(self.web, "_our_server_up", return_value=False), \
+                mock.patch.object(self.web, "ThreadingHTTPServer", side_effect=fake_server), \
+                mock.patch.object(self.web.threading, "Thread", SyncThread), \
+                mock.patch.object(self.web.webbrowser, "open",
+                                  side_effect=lambda _u: events.append("open")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = self.web.main()
+        self.assertEqual(code, 0)
+        # 旧 bug：bat 固定等 2 秒就开浏览器，冷启动抢跑；必须先 bind 再 open
+        self.assertEqual(events, ["bind", "open"])
 
 
 if __name__ == "__main__":

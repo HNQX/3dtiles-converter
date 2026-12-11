@@ -10,6 +10,7 @@ import sys
 BASE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(BASE, "build_3dtiles.py")
 GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
+GCJ_SCRIPT = os.path.join(BASE, "gcj_raster.py")
 TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
 
@@ -72,6 +73,11 @@ FIELDS = {
     "draco": False,
     "no_convert": False,
     "no_geo_fix": False,
+    # GCJ-02 影像纠偏（第三个页签）
+    "tif_in": "",
+    "tif_out": "",
+    "epsg": "4326",
+    "grid": "12",
 }
 
 
@@ -193,6 +199,8 @@ def append_common(args, v, errors, height_field=None):
 def build_command(v):
     """界面字段 -> 子进程命令行；返回 (args, 错误信息)，出错时 args 为 None。"""
     errors = []
+    if text(v, "mode") == "gcj":
+        return build_gcj_command(v, errors)
     out = text(v, "out")
     if not out:
         errors.append("请填写输出目录")
@@ -299,6 +307,36 @@ def _append_numbers(args, v, errors):
             args += ["--limit", str(n)]
         except ValueError:
             errors.append("要素上限必须是正整数")
+
+
+def build_gcj_command(v, errors):
+    """GCJ-02 影像纠偏模式：只跑 gcj_raster.py，不涉及 3D Tiles 转换器。"""
+    src = text(v, "tif_in")
+    if not src:
+        errors.append("请选择输入 TIF")
+    elif not os.path.isfile(src):
+        errors.append(f"找不到输入 TIF：{src}")
+    dst = text(v, "tif_out")
+    if not dst:
+        errors.append("请填写输出 TIF 路径")
+    elif os.path.abspath(dst) == os.path.abspath(src):
+        errors.append("输出不能与输入是同一个文件")
+    epsg = text(v, "epsg") or "4326"
+    if epsg not in ("4326", "3857"):
+        errors.append("目标坐标系只能是 EPSG:4326 或 EPSG:3857")
+    grid = text(v, "grid") or "12"
+    try:
+        n = int(grid)
+        if n < 2:
+            raise ValueError
+    except ValueError:
+        errors.append("控制点网格必须是 ≥2 的整数")
+        n = 12
+    if errors:
+        return None, "\n".join(errors)
+    args = [sys.executable, "-u", GCJ_SCRIPT,
+            "--input", src, "--output", dst, "--epsg", epsg, "--grid", str(n)]
+    return args, None
 
 
 def build_osgb_command(v, out, errors):

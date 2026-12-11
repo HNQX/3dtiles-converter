@@ -1,8 +1,9 @@
-"""SHP / OSGB → 3D Tiles 纠偏转换 GUI（包装同目录的 build_3dtiles.py）。
+"""3D Tiles 纠偏转换 / GCJ-02 影像纠偏 GUI（三个页签）。
 
-只用标准库 tkinter，不新增依赖；转换跑在子进程里，日志实时回显、可随时取消。
-双击 启动界面.bat 或运行 `python build_3dtiles_gui.py` 打开；命令行拼装与 web_gui.py
-共用 task_spec.py，两边字段一致。
+页签 1/2 包装同目录的 build_3dtiles.py（SHP / OSGB → 3D Tiles），页签 3 包装
+gcj_raster.py（GCJ-02 影像 → WGS84 / Web 墨卡托）。只用标准库 tkinter，不新增依赖；
+任务跑在子进程里，日志实时回显、可随时取消。双击 启动界面.bat 或运行
+`python build_3dtiles_gui.py` 打开；命令行拼装与 web_gui.py 共用 task_spec.py。
 """
 
 import contextlib
@@ -20,6 +21,7 @@ from tkinter import filedialog, messagebox, ttk
 import process_tree
 from task_spec import (
     BASE,
+    GCJ_SCRIPT,
     GEOID_TOOL,
     SCRIPT,
     TOOL_ARGS,
@@ -71,19 +73,23 @@ class App:
             "tile_size": tk.StringVar(value="256"),
             "out_format": tk.StringVar(value=FORMATS[0][0]),
             "visible_km": tk.StringVar(),
+            "tif_in": tk.StringVar(),
+            "tif_out": tk.StringVar(),
+            "grid": tk.StringVar(value="12"),
         }
         self.var_draco = tk.BooleanVar(value=False)
         self.var_no_convert = tk.BooleanVar()
         self.var_no_geo_fix = tk.BooleanVar()
         self.var_mode = tk.StringVar(value="shp")
-        self._rows = {}
+        self.var_epsg = tk.StringVar(value="4326")
         self._hints = {}
-        self.widgets = {}
+        self.widgets = {}   # key -> 控件实例列表（同一字段可能在多个页签出现，共用同一变量）
         self._btns = {}
         self._readonly = set()
-        self._mode_radios = []
+        self._epsg_radios = []
+        self._gcj_auto = ""
 
-        root.title("SHP / OSGB → 3D Tiles 纠偏转换器")
+        root.title("3D Tiles 转换 / GCJ-02 影像纠偏")
         root.geometry("1200x880")
         root.minsize(960, 600)
 
@@ -123,67 +129,22 @@ class App:
             pass
         pane.add(left_wrap, weight=0)
 
-        basic = ttk.LabelFrame(left, text="基本参数", padding=8)
-        basic.pack(fill="x")
-        mode_row = ttk.Frame(basic)
-        mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        ttk.Label(mode_row, text="输入类型", width=12, anchor="e").pack(side="left")
-        for text, val in (("建筑轮廓 SHP", "shp"), ("倾斜摄影 OSGB", "osgb")):
-            rb = ttk.Radiobutton(mode_row, text=text, value=val, variable=self.var_mode,
-                                 command=self._apply_mode)
-            rb.pack(side="left", padx=(8, 0))
-            self._mode_radios.append(rb)
-        self._row(basic, 1, "shp", "输入 SHP", browse=self._pick_shp, only="shp")
-        self._row(basic, 2, "osgb", "OSGB 目录", browse=self._pick_osgb, only="osgb")
-        self._row(basic, 3, "out", "输出目录", browse=self._pick_out)
-        self._row(basic, 4, "height_field", "高度字段", only="shp",
-                  values=[], editable=True)
-        self._row(basic, 5, "dem", "DEM（可选）", browse=self._pick_dem, only="shp")
-        self._row(basic, 6, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算")
-        self._row(basic, 7, "margin", "安全余量(m)", hint="最低点抬到 0 以上的余量，默认 5",
-                  only="shp")
+        # 三个页签：SHP / OSGB / GCJ 影像纠偏。共享字段（输出目录、高程偏移、转换器
+        # 路径等）在两个页签各建一个控件，绑同一 StringVar，切页签不丢值。
+        self.notebook = ttk.Notebook(left)
+        self.notebook.pack(fill="both", expand=True)
+        self.hint_var = tk.StringVar(value=self.HINTS["shp"])
         self.meta_var = tk.StringVar(value="")
-        self._lbl(basic, 8, self.meta_var, only="osgb", wrap=580)
-        self.hint_var = tk.StringVar(value="")
-        self._lbl(basic, 9, self.hint_var, wrap=580)
-
-        adv = ttk.LabelFrame(left, text="高级参数（试跑与调试用，一般不用改）", padding=8)
-        adv.pack(fill="x", pady=(6, 0))
-        self._row(adv, 0, "bbox", "范围 bbox", hint="试跑：minx,miny,maxx,maxy", only="shp")
-        self._row(adv, 1, "limit", "要素上限", hint="试跑：只处理前 N 个要素", only="shp")
-        self._row(adv, 2, "name", "中间 SHP 名", only="shp")
-        self._row(adv, 3, "work", "中间目录", only="shp")
-        self._row(adv, 4, "engine", "转换引擎", only="shp",
-                  values=[label for label, _v in ENGINES],
-                  hint="纯 Python 无 LOD，适合小数据/容器/要 glb")
-        self._row(adv, 5, "out_format", "输出格式", only="shp",
-                  values=[label for label, _v in FORMATS],
-                  hint="glb 只在「纯 Python」引擎下可用；转换器只能写 b3dm")
-        self._row(adv, 6, "tile_size", "瓦片边长(m)", only="shp",
-                  hint="仅「纯 Python」引擎用，按切平面米数网格分块")
-        self._row(adv, 7, "visible_km", "可见距离(km)",
-                  hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
-        self._row(adv, 8, "bat", "转换器路径", browse=self._pick_bat,
-                  hint="默认自动找 bin\\convert-shp.bat")
-        self._row(adv, 9, "tool_args", "工具附加参数",
-                  hint="--height 由高度字段自动同步，无需在此填写")
-        self.chk_draco = ttk.Checkbutton(
-            adv, variable=self.var_draco,
-            text="Draco 网格压缩（体积降 3~6 倍，转换更慢，客户端需解码器）")
-        self.chk_draco.grid(row=12, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
-        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
-                  text="LOD 模式下 LOD0 不压缩、LOD1/LOD2 压缩，近处画质不变。"
-                       "CesiumJS 1.50+ 内置解码器；老版本或自打包缺 draco 会白屏，"
-                       "建议先 --limit 小范围试。").grid(
-            row=13, column=0, columnspan=3, sticky="w", padx=(28, 4))
-        self.chk_convert = ttk.Checkbutton(adv, text="只预处理不转换（--no-convert）",
-                                           variable=self.var_no_convert)
-        self.chk_convert.grid(row=14, column=1, sticky="w", padx=4, pady=3)
-        self.chk_geofix = ttk.Checkbutton(adv, text="不纠偏，直接用工具结果（--no-geo-fix）",
-                                          variable=self.var_no_geo_fix)
-        self.chk_geofix.grid(row=15, column=1, sticky="w", padx=4, pady=3)
-        adv.columnconfigure(1, weight=1)
-        self._mode_widgets = {"shp": [self.chk_convert], "osgb": [self.chk_geofix]}
+        page_shp = ttk.Frame(self.notebook, padding=6)
+        page_osgb = ttk.Frame(self.notebook, padding=6)
+        page_gcj = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(page_shp, text="建筑轮廓 SHP")
+        self.notebook.add(page_osgb, text="倾斜摄影 OSGB")
+        self.notebook.add(page_gcj, text="GCJ-02 影像纠偏")
+        self._build_shp_page(page_shp)
+        self._build_osgb_page(page_osgb)
+        self._build_gcj_page(page_gcj)
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab)
 
         logbox = ttk.LabelFrame(pane, text="运行日志", padding=8)
         logbox.columnconfigure(0, weight=1)
@@ -224,8 +185,102 @@ class App:
         self.web_btn = ttk.Button(btns, text="Web 界面", command=self._open_web)
         self.web_btn.pack(side="right", padx=(0, 8))
         self._apply_mode()
-        self.widgets["engine"].bind("<<ComboboxSelected>>", lambda _e: self._sync_format())
-        self.widgets["out_format"].bind("<<ComboboxSelected>>", lambda _e: self._on_format())
+        for w in self.widgets.get("engine", []):
+            w.bind("<<ComboboxSelected>>", lambda _e: self._sync_format())
+        for w in self.widgets.get("out_format", []):
+            w.bind("<<ComboboxSelected>>", lambda _e: self._on_format())
+
+    def _build_shp_page(self, page):
+        basic = ttk.LabelFrame(page, text="基本参数", padding=8)
+        basic.pack(fill="x")
+        self._row(basic, 0, "shp", "输入 SHP", browse=self._pick_shp)
+        self._row(basic, 1, "out", "输出目录", browse=self._pick_out)
+        self._row(basic, 2, "height_field", "高度字段", values=[], editable=True)
+        self._row(basic, 3, "dem", "DEM（可选）", browse=self._pick_dem)
+        self._row(basic, 4, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算")
+        self._row(basic, 5, "margin", "安全余量(m)", hint="最低点抬到 0 以上的余量，默认 5")
+        self._lbl(basic, 6, self.hint_var, wrap=580)
+
+        adv = ttk.LabelFrame(page, text="高级参数（试跑与调试用，一般不用改）", padding=8)
+        adv.pack(fill="x", pady=(6, 0))
+        self._row(adv, 0, "bbox", "范围 bbox", hint="试跑：minx,miny,maxx,maxy")
+        self._row(adv, 1, "limit", "要素上限", hint="试跑：只处理前 N 个要素")
+        self._row(adv, 2, "name", "中间 SHP 名")
+        self._row(adv, 3, "work", "中间目录")
+        self._row(adv, 4, "engine", "转换引擎",
+                  values=[label for label, _v in ENGINES],
+                  hint="纯 Python 无 LOD，适合小数据/容器/要 glb")
+        self._row(adv, 5, "out_format", "输出格式",
+                  values=[label for label, _v in FORMATS],
+                  hint="glb 只在「纯 Python」引擎下可用；转换器只能写 b3dm")
+        self._row(adv, 6, "tile_size", "瓦片边长(m)",
+                  hint="仅「纯 Python」引擎用，按切平面米数网格分块")
+        self._row(adv, 7, "visible_km", "可见距离(km)",
+                  hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
+        self._row(adv, 8, "bat", "转换器路径", browse=self._pick_bat,
+                  hint="默认自动找 bin\\convert-shp.bat")
+        self._row(adv, 9, "tool_args", "工具附加参数", hint=self.TOOL_ARGS_HINT["shp"])
+        self.chk_draco = ttk.Checkbutton(
+            adv, variable=self.var_draco,
+            text="Draco 网格压缩（体积降 3~6 倍，转换更慢，客户端需解码器）")
+        self.chk_draco.grid(row=10, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
+                  text="LOD 模式下 LOD0 不压缩、LOD1/LOD2 压缩，近处画质不变。"
+                       "CesiumJS 1.50+ 内置解码器；老版本或自打包缺 draco 会白屏，"
+                       "建议先 --limit 小范围试。").grid(
+            row=11, column=0, columnspan=3, sticky="w", padx=(28, 4))
+        self.chk_convert = ttk.Checkbutton(adv, text="只预处理不转换（--no-convert）",
+                                           variable=self.var_no_convert)
+        self.chk_convert.grid(row=12, column=1, sticky="w", padx=4, pady=3)
+        adv.columnconfigure(1, weight=1)
+
+    def _build_osgb_page(self, page):
+        basic = ttk.LabelFrame(page, text="基本参数", padding=8)
+        basic.pack(fill="x")
+        self._row(basic, 0, "osgb", "OSGB 目录", browse=self._pick_osgb)
+        self._row(basic, 1, "out", "输出目录", browse=self._pick_out)
+        self._row(basic, 2, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算")
+        self._lbl(basic, 3, self.meta_var, wrap=580)
+        self._lbl(basic, 4, self.hint_var, wrap=580)
+
+        adv = ttk.LabelFrame(page, text="高级参数（试跑与调试用，一般不用改）", padding=8)
+        adv.pack(fill="x", pady=(6, 0))
+        self._row(adv, 0, "visible_km", "可见距离(km)",
+                  hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
+        self._row(adv, 1, "bat", "转换器路径", browse=self._pick_bat,
+                  hint="默认自动找 bin\\convert-shp.bat")
+        self._row(adv, 2, "tool_args", "工具附加参数", hint=self.TOOL_ARGS_HINT["osgb"])
+        self.chk_geofix = ttk.Checkbutton(adv, text="不纠偏，直接用工具结果（--no-geo-fix）",
+                                          variable=self.var_no_geo_fix)
+        self.chk_geofix.grid(row=3, column=1, sticky="w", padx=4, pady=3)
+        adv.columnconfigure(1, weight=1)
+
+    def _build_gcj_page(self, page):
+        basic = ttk.LabelFrame(page, text="基本参数", padding=8)
+        basic.pack(fill="x")
+        self._row(basic, 0, "tif_in", "输入 TIF", browse=self._pick_tif_in)
+        self._row(basic, 1, "tif_out", "输出 TIF", browse=self._pick_tif_out, btn_text="另存为…")
+        lab = ttk.Label(basic, text="目标坐标系", width=12, anchor="e")
+        lab.grid(row=2, column=0, sticky="e", padx=4, pady=3)
+        epsg_row = ttk.Frame(basic)
+        epsg_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=3)
+        for text, val in (("WGS84 经纬度 (EPSG:4326)", "4326"),
+                          ("Web 墨卡托 (EPSG:3857)", "3857")):
+            rb = ttk.Radiobutton(epsg_row, text=text, value=val, variable=self.var_epsg,
+                                 command=self._gcj_auto_out)
+            rb.pack(side="left", padx=(0, 12))
+            self._epsg_radios.append(rb)
+        gcj_hint = tk.StringVar(value="把 GCJ-02（火星坐标）影像纠偏到真实坐标：输入须带地理参考"
+                                      "（GCJ-02 经纬度或墨卡托米），输出为 LZW 压缩 GeoTIFF；"
+                                      "输出名默认自动加 _wgs84 / _3857 后缀")
+        self._lbl(basic, 3, gcj_hint, wrap=580)
+
+        adv = ttk.LabelFrame(page, text="高级参数", padding=8)
+        adv.pack(fill="x", pady=(6, 0))
+        self._row(adv, 0, "grid", "控制点网格", hint="默认 12；越大越精细，TPS 计算也更慢")
+        adv.columnconfigure(1, weight=1)
+        # 手输输入路径也自动补输出名（与浏览选择一致）
+        self.vars["tif_in"].trace_add("write", lambda *_a: self._gcj_auto_out())
 
     def _form_scroll_set(self, first, last):
         self._form_vsb.set(first, last)
@@ -282,47 +337,48 @@ class App:
         engine = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
         native = engine == "native"
         for key in ("tool_args", "margin"):
-            w = self.widgets.get(key)
-            if w is not None:
+            for w in self.widgets.get(key, []):
                 w.configure(state="disabled" if native else "normal")
         self.chk_draco.configure(state="disabled" if native else "normal")
         self.chk_convert.configure(state="disabled" if native else "normal")
         if native and self.var_no_convert.get():
             self.var_no_convert.set(False)
             self.status_var.set("纯 Python 引擎一步出瓦片，已取消「只预处理」")
-        ts = self.widgets.get("tile_size")
-        if ts is not None:
+        for ts in self.widgets.get("tile_size", []):
             # auto 在无转换器时也会落到 native，所以只有明确 tool 才锁瓦片边长
             ts.configure(state="disabled" if engine == "tool" else "normal")
 
     def _set_form_locked(self, locked):
-        """运行中锁定整个表单，防止改出与运行任务不一致的显示。"""
-        for key, w in self.widgets.items():
+        """运行中锁定整个表单（含页签切换），防止改出与运行任务不一致的显示。"""
+        for key, ws in self.widgets.items():
             if locked:
                 state = "disabled"
             else:
                 state = "readonly" if key in self._readonly else "normal"
-            try:
-                w.configure(state=state)
-            except tk.TclError:
-                pass
-        for b in self._btns.values():
-            b.configure(state="disabled" if locked else "normal")
-        for w in self._mode_radios:
-            w.configure(state="disabled" if locked else "normal")
+            for w in ws:
+                try:
+                    w.configure(state=state)
+                except tk.TclError:
+                    pass
+        for bs in self._btns.values():
+            for b in bs:
+                b.configure(state="disabled" if locked else "normal")
         for w in (self.chk_draco, self.chk_convert, self.chk_geofix):
             w.configure(state="disabled" if locked else "normal")
+        for rb in self._epsg_radios:
+            rb.configure(state="disabled" if locked else "normal")
+        try:
+            self.notebook.state(["disabled"] if locked else ["!disabled"])
+        except tk.TclError:
+            pass
         if not locked:
             self._sync_engine_state()
 
-    def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…", only=None,
+    def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…",
              values=None, editable=False):
         pad = dict(padx=4, pady=3)
-        items = []
         lab = ttk.Label(parent, text=label, width=12, anchor="e")
-        spec = dict(row=r, column=0, sticky="e", **pad)
-        lab.grid(**spec)
-        items.append((lab, spec))
+        lab.grid(row=r, column=0, sticky="e", **pad)
         if values is not None:
             ent = ttk.Combobox(parent, textvariable=self.vars[key], values=values, width=26,
                                state="normal" if editable else "readonly")
@@ -330,32 +386,23 @@ class App:
                 self._readonly.add(key)
         else:
             ent = ttk.Entry(parent, textvariable=self.vars[key])
-        spec = dict(row=r, column=1, sticky="ew", **pad)
-        ent.grid(**spec)
-        items.append((ent, spec))
-        self.widgets[key] = ent
+        ent.grid(row=r, column=1, sticky="ew", **pad)
+        self.widgets.setdefault(key, []).append(ent)
         if browse:
-            spec = dict(row=r, column=2, **pad)
             btn = ttk.Button(parent, text=btn_text, width=8, command=browse)
-            btn.grid(**spec)
-            items.append((btn, spec))
-            self._btns[key] = btn
+            btn.grid(row=r, column=2, **pad)
+            self._btns.setdefault(key, []).append(btn)
         elif hint:
-            spec = dict(row=r, column=2, sticky="w", **pad)
             hl = ttk.Label(parent, text=hint, foreground="#888")
-            hl.grid(**spec)
-            items.append((hl, spec))
-            self._hints[key] = hl
+            hl.grid(row=r, column=2, sticky="w", **pad)
+            self._hints.setdefault(key, []).append(hl)
         parent.columnconfigure(1, weight=1)
-        self._rows[key] = (items, only)
 
-    def _lbl(self, parent, r, var, only=None, colspan=3, wrap=0):
+    def _lbl(self, parent, r, var, colspan=3, wrap=0):
         lab = ttk.Label(parent, textvariable=var, foreground="#888")
         if wrap:
             lab.configure(wraplength=wrap, justify="left")
-        spec = dict(row=r, column=0, columnspan=colspan, sticky="w", padx=4)
-        lab.grid(**spec)
-        self._rows.setdefault("lbl" + str(r), ([(lab, spec)], only))
+        lab.grid(row=r, column=0, columnspan=colspan, sticky="w", padx=4)
 
     # ---------- 模式切换 ----------
 
@@ -370,32 +417,62 @@ class App:
         "osgb": "OSGB 不用 --height，一般保持 --enable-simplify 即可",
     }
 
+    def _on_tab(self, _e=None):
+        try:
+            idx = self.notebook.index(self.notebook.select())
+        except tk.TclError:
+            return
+        self.var_mode.set(("shp", "osgb", "gcj")[idx])
+        self._apply_mode()
+
     def _apply_mode(self):
         mode = self.var_mode.get()
-        for items, only in self._rows.values():
-            for w, spec in items:
-                if only in (None, mode):
-                    w.grid(**spec)
-                else:
-                    w.grid_remove()
-        for m, widgets in self._mode_widgets.items():
-            for w in widgets:
-                w.grid() if m == mode else w.grid_remove()
-        cur = self.vars["tool_args"].get().strip()
-        if not cur or cur == TOOL_ARGS["osgb" if mode == "shp" else "shp"]:
-            self.vars["tool_args"].set(TOOL_ARGS[mode])
-        if "tool_args" in self._hints:
-            self._hints["tool_args"].configure(text=self.TOOL_ARGS_HINT[mode])
-        self.hint_var.set(self.HINTS[mode])
-        if mode == "osgb":
-            # OSGB 只有转换器一条路：残留的 native 选择会让启动直接报错
-            if ENGINE_NAME.get(self.vars["engine"].get(), "auto") == "native":
-                self.vars["engine"].set(ENGINES[0][0])
-                self.status_var.set("OSGB 不能用纯 Python 引擎，已切回「自动」")
-            p = self.vars["osgb"].get().strip()
-            if p and os.path.isdir(p) and not self.meta_var.get():
-                self._show_meta(p)
+        if mode in ("shp", "osgb"):
+            cur = self.vars["tool_args"].get().strip()
+            if not cur or cur == TOOL_ARGS["osgb" if mode == "shp" else "shp"]:
+                self.vars["tool_args"].set(TOOL_ARGS[mode])
+            for hl in self._hints.get("tool_args", []):
+                hl.configure(text=self.TOOL_ARGS_HINT[mode])
+            self.hint_var.set(self.HINTS[mode])
+            if mode == "osgb":
+                # OSGB 只有转换器一条路：残留的 native 选择会让启动直接报错
+                if ENGINE_NAME.get(self.vars["engine"].get(), "auto") == "native":
+                    self.vars["engine"].set(ENGINES[0][0])
+                    self.status_var.set("OSGB 不能用纯 Python 引擎，已切回「自动」")
+                p = self.vars["osgb"].get().strip()
+                if p and os.path.isdir(p) and not self.meta_var.get():
+                    self._show_meta(p)
+        elif mode == "gcj":
+            self._gcj_auto_out()
         self._sync_engine_state()
+
+    def _gcj_auto_out(self):
+        """输入/目标坐标系变化时自动补输出名；用户改过的自定义输出不覆盖。"""
+        src = self.vars["tif_in"].get().strip()
+        if not src:
+            return
+        base, ext = os.path.splitext(src)
+        suffix = "_wgs84" if self.var_epsg.get() == "4326" else "_3857"
+        auto = f"{base}{suffix}{ext or '.tif'}"
+        cur = self.vars["tif_out"].get().strip()
+        if not cur or cur == self._gcj_auto:
+            self.vars["tif_out"].set(auto)
+            self._gcj_auto = auto
+
+    def _pick_tif_in(self):
+        p = filedialog.askopenfilename(
+            parent=self.root, title="选择 GCJ-02 影像 GeoTIFF",
+            filetypes=[("GeoTIFF", "*.tif *.tiff"), ("所有文件", "*.*")])
+        if p:
+            self.vars["tif_in"].set(p)
+            self._gcj_auto_out()
+
+    def _pick_tif_out(self):
+        p = filedialog.asksaveasfilename(
+            parent=self.root, title="输出 GeoTIFF 另存为", defaultextension=".tif",
+            filetypes=[("GeoTIFF", "*.tif")])
+        if p:
+            self.vars["tif_out"].set(p)
 
     def _show_meta(self, path):
         """读 metadata.xml，把解出的原点显示出来（不弹框，失败只写一行提示）。"""
@@ -426,10 +503,10 @@ class App:
 
     def _refresh_fields(self, path=None):
         """读 DBF 字段名，把「高度字段」变下拉框；猜不到时保留原值不动。"""
-        combo = self.widgets.get("height_field")
+        combos = self.widgets.get("height_field", [])
         path = (path or self.vars["shp"].get()).strip()
         if not path or not os.path.isfile(path):
-            if combo is not None:
+            for combo in combos:
                 combo.configure(values=[])
             return
         try:
@@ -437,7 +514,7 @@ class App:
         except Exception as exc:  # 文件被占用 / 不是 shapefile 等，不弹框
             self.status_var.set(f"读字段失败：{exc}")
             return
-        if combo is not None:
+        for combo in combos:
             combo.configure(values=fields)
         cur = self.vars["height_field"].get().strip()
         if cur in fields:
@@ -516,8 +593,7 @@ class App:
             messagebox.showerror("自动计算", f"找不到 {GEOID_TOOL}", parent=self.root)
             return
         self.status_var.set("正在查 EGM2008 高程异常…")
-        btn = self._btns.get("geoid")
-        if btn is not None:
+        for btn in self._btns.get("geoid", []):
             btn.configure(state="disabled")
         # 查询可能要几十秒，放进工作线程，结果经日志队列回 Tk 主线程，不阻塞窗口
         threading.Thread(target=self._geoid_worker, args=(osgb, src), daemon=True).start()
@@ -540,9 +616,9 @@ class App:
             self.log_q.put(("geoid", None, f"{type(exc).__name__}: {exc}", osgb))
 
     def _geoid_done(self, value, out, osgb):
-        btn = self._btns.get("geoid")
-        if btn is not None and self.done:
-            btn.configure(state="normal")
+        if self.done:
+            for btn in self._btns.get("geoid", []):
+                btn.configure(state="normal")
         if value is not None:
             self.vars["geoid"].set(value)
             self.status_var.set(f"已按{'模型原点' if osgb else 'SHP 中心'}查 EGM2008："
@@ -562,16 +638,18 @@ class App:
         v["no_geo_fix"] = self.var_no_geo_fix.get()
         v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
         v["out_format"] = FORMAT_NAME.get(self.vars["out_format"].get(), "b3dm")
+        v["epsg"] = self.var_epsg.get()
         return v
 
     def _start(self):
         if self.proc and self.proc.poll() is None:
             messagebox.showwarning("正在转换", "已有转换任务在运行，请先取消或等它结束", parent=self.root)
             return
-        if not os.path.exists(SCRIPT):
-            messagebox.showerror("缺少脚本", f"找不到 {SCRIPT}", parent=self.root)
-            return
         v = self._values()
+        script = GCJ_SCRIPT if v["mode"] == "gcj" else SCRIPT
+        if not os.path.exists(script):
+            messagebox.showerror("缺少脚本", f"找不到 {script}", parent=self.root)
+            return
         args, err = build_command(v)
         if err:
             messagebox.showerror("参数有误", err, parent=self.root)
@@ -583,8 +661,11 @@ class App:
         self.done = False
         self.phase = "scan" if v["mode"] == "osgb" else "prep"
         self._t0 = time.time()
-        self.status_var.set("转换中…")
-        self.phase_var.set("读 metadata.xml…" if self.phase == "scan" else "预处理中…")
+        self.status_var.set("纠偏中…" if v["mode"] == "gcj" else "转换中…")
+        if self.phase == "scan":
+            self.phase_var.set("读 metadata.xml…")
+        else:
+            self.phase_var.set("影像纠偏中…" if v["mode"] == "gcj" else "预处理中…")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.start_btn.configure(state="disabled")
@@ -666,13 +747,16 @@ class App:
         if self.proc is not None and self.proc.poll() is None:
             elapsed = int(time.time() - self._t0)
             mm, ss = divmod(elapsed, 60)
-            base = {"scan": "读 metadata.xml…", "prep": "预处理中…", "convert": "转换中…",
-                    "patch": "写回纠偏矩阵…", "wrap": "收尾…"}.get(self.phase, "转换中…")
-            suffix = ""
-            if self.phase == "convert":
-                n = count_b3dm((self._task.get("out") or "").strip())
-                if n:
-                    suffix = f" 已生成 {n} 个瓦片"
+            if self._task.get("mode") == "gcj":
+                base, suffix = "影像纠偏中…", ""
+            else:
+                base = {"scan": "读 metadata.xml…", "prep": "预处理中…", "convert": "转换中…",
+                        "patch": "写回纠偏矩阵…", "wrap": "收尾…"}.get(self.phase, "转换中…")
+                suffix = ""
+                if self.phase == "convert":
+                    n = count_b3dm((self._task.get("out") or "").strip())
+                    if n:
+                        suffix = f" 已生成 {n} 个瓦片"
             self.phase_var.set(f"{base}{suffix}  已用时 {mm:02d}:{ss:02d}")
         elif self.done:
             self.phase_var.set("")
@@ -692,7 +776,9 @@ class App:
             # 一律用启动时的任务快照，不读运行中可能被改过的当前变量
             out = (self._task.get("out") or "").strip()
             self.status_var.set("完成")
-            if self._task.get("no_convert"):
+            if self._task.get("mode") == "gcj":
+                self._append_log(f"\n[完成] 输出：{self._task.get('tif_out')}\n", "ok")
+            elif self._task.get("no_convert"):
                 self._append_log("\n[完成] 只做了预处理，未调用转换器\n", "ok")
             else:
                 self._append_log(f"\n[完成] tileset.json：{os.path.join(out, 'tileset.json')}\n", "ok")
@@ -720,8 +806,11 @@ class App:
     # ---------- 其它 ----------
 
     def _open_output(self):
-        out = self.vars["out"].get().strip()
-        if os.path.isdir(out):
+        if self.var_mode.get() == "gcj":
+            out = os.path.dirname(self.vars["tif_out"].get().strip())
+        else:
+            out = self.vars["out"].get().strip()
+        if out and os.path.isdir(out):
             os.startfile(out)
         else:
             messagebox.showinfo("输出目录", f"目录不存在：\n{out}", parent=self.root)
@@ -733,25 +822,28 @@ class App:
             return sock.connect_ex(("127.0.0.1", WEB_PORT)) == 0
 
     def _open_web(self):
-        """拉起 web_gui（只在 127.0.0.1 监听）并用默认浏览器打开，重复点击不会起第二个服务。"""
+        """拉起 web_gui（只在 127.0.0.1 监听）；浏览器由服务绑定成功后自己打开，
+        已在运行则直接开浏览器复用，重复点击不会起第二个服务。"""
         import webbrowser
         url = f"http://127.0.0.1:{WEB_PORT}/"
-        if not self._web_up():
+        if self._web_up():
+            webbrowser.open(url)
+        else:
             if not os.path.exists(WEB_SCRIPT):
                 messagebox.showerror("缺少脚本", f"找不到 {WEB_SCRIPT}", parent=self.root)
                 return
             self.web_proc = subprocess.Popen(
                 [sys.executable, "-u", WEB_SCRIPT, "--host", "127.0.0.1",
-                 "--port", str(WEB_PORT)],
+                 "--port", str(WEB_PORT), "--open-browser"],
                 cwd=BASE, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-            for _ in range(20):
+            # 冷启动（杀毒扫描/便携包首次运行）可能超过几秒，等到 10 秒再提示
+            for _ in range(40):
                 if self._web_up():
                     break
-                time.sleep(0.15)
+                time.sleep(0.25)
             else:
                 messagebox.showwarning("Web 界面", f"服务似乎没起来，看看 {BASE}\\web.log",
                                        parent=self.root)
-        webbrowser.open(url)
         self.status_var.set("Web 界面：" + url)
 
     def _on_close(self):

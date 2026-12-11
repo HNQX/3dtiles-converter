@@ -2,6 +2,8 @@
 setlocal EnableExtensions EnableDelayedExpansion
 rem SHP -> 3D Tiles Web launcher (same page as the Docker image, local ports)
 rem 一律用完整路径启动，避免 PATH 中畸形条目导致裸名搜索失败（详见 启动界面.bat）。
+rem 浏览器由 web_gui.py 绑定成功后自己打开（--open-browser），不再固定等 2 秒抢跑；
+rem 端口已有本服务时自动复用；前台运行，出错信息留在窗口里可见。
 
 set "PY="
 
@@ -32,13 +34,11 @@ if not defined PY (
     exit /b 1
 )
 
-start "3dtiles Web" /min "%PY%" -u "%~dp0web_gui.py" --host 127.0.0.1 --port 8765
+rem 前台运行：服务运行期间窗口保持打开，关闭该窗口即停止服务
+"%PY%" -u "%~dp0web_gui.py" --host 127.0.0.1 --port 8765 --open-browser
 if errorlevel 1 (
-    echo Web 服务启动失败，请检查上方错误信息。
+    echo.
+    echo Web 服务异常退出，请查看上方错误信息。
     pause
-    exit /b 1
 )
-rem wait for the port before opening the browser
-ping -n 3 127.0.0.1 >nul
-start "" http://127.0.0.1:8765/
 endlocal
