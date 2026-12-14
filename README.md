@@ -3,10 +3,82 @@
 [![Latest Release](https://img.shields.io/github/v/release/HNQX/3dtiles-converter)](https://github.com/HNQX/3dtiles-converter/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HNQX/3dtiles-converter/total)](https://github.com/HNQX/3dtiles-converter/releases)
 
-建筑轮廓 SHP、OSGB 倾斜摄影成果 → Cesium 3D Tiles，自动纠正 fanvanzh/3dtiles 的水平偏移、
-浮空与高斯投影畸变；另附 GCJ-02「火星坐标」影像纠偏（第三页签），输出 WGS84 / Web 墨卡托
-GeoTIFF，可与真实底图配准；以及 DEM GeoTIFF → Cesium 地形瓦片（第四页签）：
-quantized-mesh `.terrain` 金字塔 + layer.json / mbtiles，`CesiumTerrainProvider` 直接加载。
+一套 Cesium 离线数据生产线：四个页签对应四条转换链路，桌面 GUI / Web 界面 / 命令行
+三套入口共用同一套参数与自检，Windows 便携包解压即用。
+
+## 功能一览
+
+| # | 页签 | 链路 | 输出 | 可用性 |
+| --- | --- | --- | --- | --- |
+| 1 | 建筑轮廓 SHP | SHP → 3D Tiles，自动纠偏 | b3dm / glb + tileset.json | 全平台（LOD 仅 Windows） |
+| 2 | 倾斜摄影 OSGB | OSGB → 3D Tiles，逐瓦片锚点纠偏 | b3dm + tileset.json | 仅 Windows |
+| 3 | GCJ-02 影像纠偏 | 火星坐标影像 → 真实坐标 | WGS84 / Web 墨卡托 GeoTIFF | Windows / 源码运行 |
+| 4 | DEM 转 Cesium 地形 | DEM GeoTIFF → quantized-mesh 地形 | .terrain 金字塔 + layer.json / mbtiles | Windows / 源码运行 |
+
+### 1 建筑轮廓 SHP → 3D Tiles
+
+用 `bin\_3dtile.exe`（fanvanzh/3dtiles，带 LOD / 网格简化 / 可选 Draco 压缩）转换后，
+自动纠正其水平偏移、悬空与高斯投影畸变。
+
+**能做到**：自动识别高度字段（`--list-fields` / `--auto-height-field`）；
+中文路径自动换 ASCII junction 转换再搬回；可选 DEM 贴地；EGM2008 高程异常一键查询；
+b3dm 与 glb（3D Tiles 1.1）两种输出；纯 Python 引擎（Linux / Docker 可用，可出 glb）；
+几何误差按数据范围自动标定；生成后自动自检瓦片结构。
+
+**限制**：纯 Python 引擎无 LOD；转换器引擎仅 Windows；glb 仅纯 Python 引擎；
+SHP 需 WGS84（EPSG:4326），其他坐标系请先重投影。
+
+### 2 倾斜摄影 OSGB → 3D Tiles
+
+**能做到**：原点与坐标系从 metadata.xml 自动读取；转换后逐瓦片写回锚点 transform，
+消子午线收敛角、投影比例尺与切平面曲率带来的米级偏差；EGM2008 偏移一键查询；
+高度异常自动补齐。
+
+**限制**：仅 Windows 转换器一条路（实景网格暂无纯 Python 实现）；仅 b3dm；
+metadata.xml 缺失或 SRS 不对时不纠偏，需 `--srs` / `--origin` 手动指定。
+
+### 3 GCJ-02 影像纠偏
+
+**能做到**：自动识别 GCJ-02 经纬度或墨卡托米坐标；grid×grid 控制点 + TPS 薄板样条
+warp（算法与原 osgeo 版 gcj_tool.py 一致，不新增依赖）；输出 WGS84（EPSG:4326）或
+Web 墨卡托（EPSG:3857）的 LZW 压缩 GeoTIFF，可直接配准 Cesium / QGIS 真实底图；
+境外坐标原样返回。
+
+**限制**：精度为米级残差（GDAL TPS 规则网格 + gcj2wgs 一次迭代近似，加密网格
+改善有限）；只做栅格影像，矢量（SHP）纠偏不做。详见使用手册第六节。
+
+### 4 DEM 转 Cesium 地形
+
+**能做到**：任意坐标系 DEM 自动重投影（rasterio + pyproj，无需预先转 4326）；
+quantized-mesh（推荐）与 heightmap 两种编码；散列目录 / SQLite mbtiles / 双输出；
+33 / 65 / 129 三档网格、5 种采样算法、自适应层级；NoData 平滑填充与有效范围裁剪；
+可选 GZIP 压缩；生成离线 Cesium 测试页 terrain.html；逐瓦片自检。
+
+**限制**：整幅读入内存（约 4 字节/像元），超大数据需先分块；带旋转的 GeoTIFF
+不支持，请先转正；mbtiles 为文件输出，不含发布服务（目录模式可直接 nginx / IIS
+静态发布）。
+
+## 三套入口与平台支持
+
+| 入口 | 覆盖范围 |
+| --- | --- |
+| 桌面 GUI（`启动界面.bat`） | 四条链路全可用（Windows 便携包，解压即用） |
+| Web 界面（`启动Web服务.bat`） | 与桌面同款全功能，本机 `http://127.0.0.1:8765/`，无鉴权仅绑定本机 |
+| Docker（Alpine） | **仅 SHP 白模**（native 引擎）：镜像未含 `_3dtile.exe`，也未打包
+  gcj_raster / dem_terrain 与 pyproj（见 TODO） |
+| 命令行 | 任意平台自备 Python 3 + `requirements.txt`（Linux / macOS 路线 1/3/4 可用） |
+
+工程能力：任务子进程不弹控制台黑窗、随时取消、实时日志与进度；参数全部校验、
+错误中文提示；103 项回归测试；CI 自动出 win64 便携包。
+
+## TODO
+
+- [ ] 大 DEM 分块处理（当前整幅进内存，30000×30000 约 3.6 GB）
+- [ ] 纯 Python 引擎（SHP）LOD
+- [ ] OSGB 的非 Windows 转换路线
+- [ ] GCJ-02 矢量（SHP）纠偏
+- [ ] mbtiles 地形发布服务示例
+- [ ] Docker 镜像补 pyproj 与 gcj_raster / dem_terrain，让容器也能跑纠偏与地形切片
 
 ## 快速开始
 
@@ -39,6 +111,7 @@ python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录"
 python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
 python gcj_raster.py --input "D:\img\gcj.tif" --output "D:\img\gcj_wgs84.tif" --epsg 4326 --grid 12
 python dem_terrain.py --input "D:\dem\地形.tif" --output "D:\tiles\terrain" --threads 4
+# SHP 贴地：另加 --dem "D:\path\dem.tif"；EGM2008 偏移用 geoid_offset.py 查后填 --geoid-offset
 ```
 
 SHP 白模默认走 `bin\_3dtile.exe`（`--enable-lod --enable-simplify`）。`--visible-km` 控制
@@ -49,27 +122,6 @@ SHP 白模默认走 `bin\_3dtile.exe`（`--enable-lod --enable-simplify`）。`-
 不知道高度字段叫什么时：`python build_3dtiles.py --list-fields 建筑.shp` 会列出全部 DBF 字段
 并标出猜的高度字段；也可以直接加 `--auto-height-field` 让它自己选。图形界面与 Web
 界面就是把这个列表做成下拉框。
-
-> [!IMPORTANT]
-> 转换器（`bin\_3dtile.exe`）内部只认 ANSI 路径：输入或输出目录带中文时，它建不出
-> `attributes.db`，日志报 `Failed to open attribute database` 但**退出码仍是 0**，
-> 产物缺根节点 `transform`（脚本最后报 `KeyError: 'transform'`）。当前脚本会自动换到
-> 同盘 ASCII 临时目录（目录 junction，不拷数据）里转换再搬回，不必改路径。
-
-SHP 带地形：加 `--dem "D:\path\dem.tif"`；倾斜摄影的 z 多为 1985 正常高，用
-`python geoid_offset.py --shp 输入.shp` 或 `--osgb 成果目录` 查 EGM2008 高程异常填给
-`--geoid-offset`（太原约 -19.6，合肥约 -4.6）。OSGB 的原点与坐标系从成果根目录的
-`metadata.xml` 读取，转换后逐瓦片写回锚点 transform，消掉子午线收敛角、投影比例尺与
-切平面曲率带来的米级偏差。
-
-## GCJ-02 影像纠偏
-
-第三个页签（Web 界面同款）把 GCJ-02「火星坐标」影像纠偏到真实坐标：输入带地理参考的
-GeoTIFF（GCJ-02 经纬度或墨卡托米，按原点经度自动识别），输出 WGS84（EPSG:4326）或
-Web 墨卡托（EPSG:3857）的 LZW 压缩 GeoTIFF，可直接配准到 Cesium / QGIS 的真实底图。
-算法与原 osgeo 版 gcj_tool.py 一致：grid×grid 控制点 + TPS 薄板样条 warp，只用项目已有的
-numpy / rasterio，不新增依赖。精度为米级残差（GDAL TPS 在规则网格上的数值行为，加密网格
-改善有限），gcj2wgs 本身是一次迭代近似；境外坐标原样返回。详见使用手册第六节。
 
 完整参数、自检输出说明、接入 Cesium 步骤与常见问题见 [使用手册.md](./使用手册.md)。
 
