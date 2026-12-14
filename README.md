@@ -1,17 +1,19 @@
-# SHP / OSGB 转纠偏 3D Tiles 便携包（附 GCJ-02 影像纠偏）
+# SHP / OSGB 转纠偏 3D Tiles 便携包（附 GCJ-02 影像纠偏、DEM 转 Cesium 地形）
 
 [![Latest Release](https://img.shields.io/github/v/release/HNQX/3dtiles-converter)](https://github.com/HNQX/3dtiles-converter/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HNQX/3dtiles-converter/total)](https://github.com/HNQX/3dtiles-converter/releases)
 
 建筑轮廓 SHP、OSGB 倾斜摄影成果 → Cesium 3D Tiles，自动纠正 fanvanzh/3dtiles 的水平偏移、
 浮空与高斯投影畸变；另附 GCJ-02「火星坐标」影像纠偏（第三页签），输出 WGS84 / Web 墨卡托
-GeoTIFF，可与真实底图配准。
+GeoTIFF，可与真实底图配准；以及 DEM GeoTIFF → Cesium 地形瓦片（第四页签）：
+quantized-mesh `.terrain` 金字塔 + layer.json / mbtiles，`CesiumTerrainProvider` 直接加载。
 
 ## 快速开始
 
-图形界面（推荐）：双击 `启动界面.bat`，在三个页签（建筑轮廓 SHP / 倾斜摄影 OSGB /
-GCJ-02 影像纠偏）里选任务类型与输入，填输出，点「开始转换」。从 Release 下载的 win64 包
-已内置便携 Python 与全部依赖，解压即用，无需安装任何东西；克隆源码运行才需要自备 Python 3。
+图形界面（推荐）：双击 `启动界面.bat`，在四个页签（建筑轮廓 SHP / 倾斜摄影 OSGB /
+GCJ-02 影像纠偏 / DEM 转 Cesium 地形）里选任务类型与输入，填输出，点「开始转换」。
+从 Release 下载的 win64 包已内置便携 Python 与全部依赖，解压即用，无需安装任何东西；
+克隆源码运行才需要自备 Python 3。
 
 Docker 一键部署（Alpine，转 SHP 白模）：
 
@@ -36,6 +38,7 @@ pip install -r requirements.txt   # 或 pip install numpy rasterio pyshp pyproj
 python build_3dtiles.py --shp "D:\path\建筑.shp" --out "D:\tiles\输出目录" --name 输出目录名 --visible-km 10
 python build_3dtiles.py --osgb "D:\OSGB\成果目录" --out "D:\tiles\输出目录" --geoid-offset -4.58
 python gcj_raster.py --input "D:\img\gcj.tif" --output "D:\img\gcj_wgs84.tif" --epsg 4326 --grid 12
+python dem_terrain.py --input "D:\dem\地形.tif" --output "D:\tiles\terrain" --threads 4
 ```
 
 SHP 白模默认走 `bin\_3dtile.exe`（`--enable-lod --enable-simplify`）。`--visible-km` 控制

@@ -49,6 +49,9 @@ class DesktopGuiTests(unittest.TestCase):
         cls.dummy_tif = os.path.join(cls.tmp.name, "dummy.tif")
         with open(cls.dummy_tif, "wb") as f:
             f.write(b"stub")
+        cls.dummy_dem = os.path.join(cls.tmp.name, "dummy_dem.tif")
+        with open(cls.dummy_dem, "wb") as f:
+            f.write(b"stub")
 
     @classmethod
     def tearDownClass(cls):
@@ -179,6 +182,39 @@ class DesktopGuiTests(unittest.TestCase):
             self.app._open_web()
         self.assertEqual(popen_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
 
+    def test_terrain_tab_defaults_and_format_lock(self):
+        self.app.notebook.select(3)
+        self.root.update()
+        self.assertEqual(self.app.var_mode.get(), "terrain")
+        # 默认全选推荐项：quantized-mesh / 65 / bilinear / dir / smooth / 裁剪 / 测试页，gzip 关
+        self.assertEqual(self.gui.TERRAIN_FORMAT_NAME.get(self.app.vars["terr_format"].get()),
+                         "quantized-mesh")
+        self.assertEqual(self.gui.TERRAIN_GRID_NAME.get(self.app.vars["terr_grid"].get()), "65")
+        self.assertEqual(self.gui.TERRAIN_METHOD_NAME.get(self.app.vars["terr_method"].get()), "bilinear")
+        self.assertEqual(self.gui.TERRAIN_STORAGE_NAME.get(self.app.vars["terr_storage"].get()), "dir")
+        self.assertEqual(self.gui.TERRAIN_NODATA_NAME.get(self.app.vars["terr_nodata"].get()), "smooth")
+        self.assertTrue(self.app.var_terr_crop.get())
+        self.assertTrue(self.app.var_terr_testpage.get())
+        self.assertFalse(self.app.var_terr_gzip.get())
+        # 命令拼装走 dem_terrain.py
+        self.app.vars["terrain_dem"].set(self.dummy_dem)
+        self.app.vars["out"].set(os.path.join(self.tmp.name, "terr_out"))
+        args, err = task_spec.build_command(self.app._values())
+        self.assertIsNone(err)
+        self.assertIn("dem_terrain.py", args[2])
+        # heightmap 锁死 65 网格
+        self.app.vars["terr_format"].set(self.gui.TERRAIN_FORMATS[1][0])
+        self.app.vars["terr_grid"].set(self.gui.TERRAIN_GRIDS[2][0])
+        self.app._on_terr_format()
+        self.assertEqual(self.gui.TERRAIN_GRID_NAME.get(self.app.vars["terr_grid"].get()), "65")
+        for w in self.app.widgets["terr_grid"]:
+            self.assertEqual(str(w.cget("state")), "disabled")
+        # 切回 quantized-mesh 后网格恢复可选
+        self.app.vars["terr_format"].set(self.gui.TERRAIN_FORMATS[0][0])
+        self.app._on_terr_format()
+        for w in self.app.widgets["terr_grid"]:
+            self.assertEqual(str(w.cget("state")), "readonly")
+
     def test_form_locked_while_running(self):
         self.app._set_form_locked(True)
         self.assertEqual(str(self.app.widgets["shp"][0].cget("state")), "disabled")
@@ -207,17 +243,18 @@ class DesktopGuiTests(unittest.TestCase):
     def test_tab_order_and_mode_sync(self):
         nb = self.app.notebook
         self.assertEqual([nb.tab(i, "text") for i in range(nb.index("end"))],
-                         ["建筑轮廓 SHP", "倾斜摄影 OSGB", "GCJ-02 影像纠偏"])
-        for idx, mode in ((2, "gcj"), (1, "osgb"), (0, "shp")):
+                         ["建筑轮廓 SHP", "倾斜摄影 OSGB", "GCJ-02 影像纠偏", "DEM 转 Cesium 地形"])
+        for idx, mode in ((3, "terrain"), (2, "gcj"), (1, "osgb"), (0, "shp")):
             nb.select(idx)
             self.app.root.update()
             self.assertEqual(self.app.var_mode.get(), mode)
 
     def test_shared_fields_bound_to_same_var(self):
-        # 共享字段在 SHP/OSGB 两页各建一个控件，必须绑同一变量，切页签不丢值
+        # 共享字段在 SHP/OSGB 两页各建一个控件，必须绑同一变量，切页签不丢值；
+        # 输出目录在第四页签（地形）也有一份，共 3 个实例
         for key in ("out", "geoid", "bat", "tool_args", "visible_km"):
             ws = self.app.widgets[key]
-            self.assertEqual(len(ws), 2, key)
+            self.assertEqual(len(ws), 3 if key == "out" else 2, key)
             for w in ws:
                 self.assertEqual(w.cget("textvariable"), str(self.app.vars[key]), key)
         shared = os.path.join(self.tmp.name, "shared_out")
@@ -304,6 +341,40 @@ class WebGuiTests(unittest.TestCase):
                            engine="native")
         v.update(over)
         return v
+
+    def test_page_has_terrain_tab_and_fields(self):
+        page = self.web.PAGE
+        # 第四个模式页签与全部参数控件
+        self.assertIn('value="terrain"', page)
+        self.assertIn('id="terrain_dem"', page)
+        for fid in ("terr_format", "terr_grid", "terr_method", "terr_storage",
+                    "terr_maxzoom", "terr_nodata", "terr_fill_value",
+                    "terr_threads", "terr_cesium_dir", "terr_name"):
+            self.assertIn(f'id="{fid}"', page)
+        for chk in ("terr_crop", "terr_gzip", "terr_testpage"):
+            self.assertIn(f'id="{chk}"', page)
+        # 输出目录在 terrain 模式也要可见（tiles-only 之外加了 terrain-out）
+        self.assertIn("field tiles-only terrain-out", page)
+        # 每项默认推荐值直接写在 HTML 里
+        self.assertIn('<option value="quantized-mesh"', page)
+        self.assertIn('id="terr_maxzoom" value="auto"', page)
+        self.assertIn('id="terr_crop" checked', page)
+        # heightmap 锁 65 的联动函数存在
+        self.assertIn("function syncTerrFormat", page)
+
+    def test_start_terrain_dispatches_dem_script(self):
+        v = self._fields(mode="terrain", terrain_dem=self.shp,
+                         out=os.path.join(self.tmp.name, "terr"))
+        captured = {}
+
+        def boom(args, *a, **kw):
+            captured["args"] = args
+            raise OSError("仅捕获参数")
+
+        with mock.patch.object(self.web.process_tree, "popen", side_effect=boom):
+            self.web.start(v)
+        self.assertIn("dem_terrain.py", captured["args"][2])
+        self.assertEqual(captured["args"].count("--format"), 1)
 
     def test_start_failure_rolls_back(self):
         with mock.patch.object(self.web.process_tree, "popen",

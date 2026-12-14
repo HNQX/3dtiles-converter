@@ -11,6 +11,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(BASE, "build_3dtiles.py")
 GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
 GCJ_SCRIPT = os.path.join(BASE, "gcj_raster.py")
+TERRAIN_SCRIPT = os.path.join(BASE, "dem_terrain.py")
 TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
 
@@ -78,6 +79,21 @@ FIELDS = {
     "tif_out": "",
     "epsg": "4326",
     "grid": "12",
+    # DEM → Cesium 地形（第四个页签）
+    "terrain_dem": "",
+    "terr_name": "terrain",
+    "terr_threads": "4",
+    "terr_grid": "65",
+    "terr_method": "bilinear",
+    "terr_format": "quantized-mesh",
+    "terr_storage": "dir",
+    "terr_maxzoom": "auto",
+    "terr_nodata": "smooth",
+    "terr_fill_value": "0",
+    "terr_cesium_dir": "",
+    "terr_gzip": False,
+    "terr_crop": True,
+    "terr_testpage": True,
 }
 
 
@@ -125,6 +141,15 @@ def count_b3dm(root_dir):
     if root_dir and os.path.isdir(root_dir):
         for _, _, files in os.walk(root_dir):
             n += sum(1 for f in files if f.lower().endswith((".b3dm", ".glb")))
+    return n
+
+
+def count_terrain(root_dir):
+    """已生成的 .terrain 瓦片数（第四页签运行中进度用）。"""
+    n = 0
+    if root_dir and os.path.isdir(root_dir):
+        for _, _, files in os.walk(root_dir):
+            n += sum(1 for f in files if f.lower().endswith(".terrain"))
     return n
 
 
@@ -199,8 +224,11 @@ def append_common(args, v, errors, height_field=None):
 def build_command(v):
     """界面字段 -> 子进程命令行；返回 (args, 错误信息)，出错时 args 为 None。"""
     errors = []
-    if text(v, "mode") == "gcj":
+    mode = text(v, "mode")
+    if mode == "gcj":
         return build_gcj_command(v, errors)
+    if mode == "terrain":
+        return build_terrain_command(v, errors)
     out = text(v, "out")
     if not out:
         errors.append("请填写输出目录")
@@ -336,6 +364,81 @@ def build_gcj_command(v, errors):
         return None, "\n".join(errors)
     args = [sys.executable, "-u", GCJ_SCRIPT,
             "--input", src, "--output", dst, "--epsg", epsg, "--grid", str(n)]
+    return args, None
+
+
+def build_terrain_command(v, errors):
+    """DEM → Cesium 地形模式：只跑 dem_terrain.py，不涉及 3D Tiles 转换器。"""
+    src = text(v, "terrain_dem")
+    if not src:
+        errors.append("请选择输入 DEM GeoTIFF")
+    elif not os.path.isfile(src):
+        errors.append(f"找不到输入 DEM：{src}")
+    out = text(v, "out")
+    if not out:
+        errors.append("请填写输出目录")
+    fmt = text(v, "terr_format") or "quantized-mesh"
+    if fmt not in ("quantized-mesh", "heightmap"):
+        errors.append("地形输出格式只能是 quantized-mesh 或 heightmap")
+    grid = text(v, "terr_grid") or "65"
+    try:
+        grid = int(grid)
+        if grid not in (33, 65, 129):
+            raise ValueError
+    except ValueError:
+        errors.append("瓦片网格只能是 33 / 65 / 129")
+        grid = 65
+    if fmt == "heightmap" and grid != 65:
+        grid = 65  # heightmap 规范固定 65×65，界面上同步锁死
+    v["terr_grid"] = str(grid)
+    method = text(v, "terr_method") or "bilinear"
+    if method not in ("bilinear", "average", "nearest", "min", "max"):
+        errors.append("采样算法只能是 bilinear/average/nearest/min/max")
+    storage = text(v, "terr_storage") or "dir"
+    if storage not in ("dir", "mbtiles", "both"):
+        errors.append("存储方式只能是目录 / mbtiles / 两者")
+    maxzoom = text(v, "terr_maxzoom") or "auto"
+    if maxzoom != "auto":
+        try:
+            z = int(maxzoom)
+            if not 1 <= z <= 22:
+                raise ValueError
+            maxzoom = str(z)
+        except ValueError:
+            errors.append("最大层级须是 1-22 的整数或 auto")
+    threads = text(v, "terr_threads") or "4"
+    try:
+        threads = max(1, int(threads))
+    except ValueError:
+        errors.append("线程数须是正整数")
+        threads = 4
+    nodata = text(v, "terr_nodata") or "smooth"
+    if nodata not in ("smooth", "nearest", "value", "keep"):
+        errors.append("NoData 处理只能是 smooth/nearest/value/keep")
+    fill = text(v, "terr_fill_value") or "0"
+    try:
+        fill = str(float(fill))
+    except ValueError:
+        errors.append("填充值必须是数字")
+    name = text(v, "terr_name") or "terrain"
+    if errors:
+        return None, "\n".join(errors)
+    args = [sys.executable, "-u", TERRAIN_SCRIPT,
+            "--input", src, "--output", out, "--name", name,
+            "--grid", str(grid), "--format", fmt, "--storage", storage,
+            "--method", method, "--max-zoom", maxzoom, "--threads", str(threads),
+            "--nodata", nodata]
+    if nodata == "value":
+        args += ["--fill-value", fill]
+    if not v.get("terr_crop"):
+        args.append("--no-crop")
+    if v.get("terr_gzip"):
+        args.append("--gzip")
+    if not v.get("terr_testpage"):
+        args.append("--no-testpage")
+    cesium_dir = text(v, "terr_cesium_dir")
+    if cesium_dir:
+        args += ["--cesium-dir", cesium_dir]
     return args, None
 
 

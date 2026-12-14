@@ -24,9 +24,11 @@ from task_spec import (
     GCJ_SCRIPT,
     GEOID_TOOL,
     SCRIPT,
+    TERRAIN_SCRIPT,
     TOOL_ARGS,
     build_command,
     count_b3dm,
+    count_terrain,
     guess_height_field,
     read_fields,
 )
@@ -44,6 +46,29 @@ FORMAT_NAME = {label: value for label, value in FORMATS}
 # 任务子进程新分配一个黑色控制台窗口，用户关掉它或按 Ctrl+C 就会以 0xC000013A
 # （退出码 3221225786）中断整棵进程树。隐藏窗口从根上断掉这条误触路径。
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# 第四页签：DEM → Cesium 地形。每个选项都给出优缺点，默认选推荐项
+TERRAIN_FORMATS = [("quantized-mesh（推荐，Cesium 3D 地形标准）", "quantized-mesh"),
+                   ("heightmap（旧格式，兼容老版 Cesium）", "heightmap")]
+TERRAIN_FORMAT_NAME = {label: value for label, value in TERRAIN_FORMATS}
+TERRAIN_GRIDS = [("65（推荐，精度与体积均衡）", "65"),
+                 ("33（瓦片更小，轮廓更糙）", "33"),
+                 ("129（细节更多，文件更大）", "129")]
+TERRAIN_GRID_NAME = {label: value for label, value in TERRAIN_GRIDS}
+TERRAIN_METHODS = [("bilinear（推荐，平滑准确）", "bilinear"),
+                   ("average（降层级抗走样）", "average"),
+                   ("nearest（最快，有台阶感）", "nearest"),
+                   ("min（保守低估）", "min"),
+                   ("max（保守高估）", "max")]
+TERRAIN_METHOD_NAME = {label: value for label, value in TERRAIN_METHODS}
+TERRAIN_STORAGES = [("散列文件目录（推荐，可直接静态发布）", "dir"),
+                    ("SQLite mbtiles（单文件）", "mbtiles"),
+                    ("两者都输出", "both")]
+TERRAIN_STORAGE_NAME = {label: value for label, value in TERRAIN_STORAGES}
+TERRAIN_NODATA = [("smooth（平滑填充，推荐）", "smooth"),
+                  ("nearest（最近邻，快但有条纹）", "nearest"),
+                  ("value（固定值填充）", "value"),
+                  ("keep（保留不填）", "keep")]
+TERRAIN_NODATA_NAME = {label: value for label, value in TERRAIN_NODATA}
 
 
 class App:
@@ -80,10 +105,24 @@ class App:
             "tif_in": tk.StringVar(),
             "tif_out": tk.StringVar(),
             "grid": tk.StringVar(value="12"),
+            "terrain_dem": tk.StringVar(),
+            "terr_name": tk.StringVar(value="terrain"),
+            "terr_threads": tk.StringVar(value="4"),
+            "terr_grid": tk.StringVar(value=TERRAIN_GRIDS[0][0]),
+            "terr_method": tk.StringVar(value=TERRAIN_METHODS[0][0]),
+            "terr_format": tk.StringVar(value=TERRAIN_FORMATS[0][0]),
+            "terr_storage": tk.StringVar(value=TERRAIN_STORAGES[0][0]),
+            "terr_maxzoom": tk.StringVar(value="auto"),
+            "terr_nodata": tk.StringVar(value=TERRAIN_NODATA[0][0]),
+            "terr_fill_value": tk.StringVar(value="0"),
+            "terr_cesium_dir": tk.StringVar(),
         }
         self.var_draco = tk.BooleanVar(value=False)
         self.var_no_convert = tk.BooleanVar()
         self.var_no_geo_fix = tk.BooleanVar()
+        self.var_terr_crop = tk.BooleanVar(value=True)
+        self.var_terr_gzip = tk.BooleanVar(value=False)
+        self.var_terr_testpage = tk.BooleanVar(value=True)
         self.var_mode = tk.StringVar(value="shp")
         self.var_epsg = tk.StringVar(value="4326")
         self._hints = {}
@@ -142,12 +181,15 @@ class App:
         page_shp = ttk.Frame(self.notebook, padding=6)
         page_osgb = ttk.Frame(self.notebook, padding=6)
         page_gcj = ttk.Frame(self.notebook, padding=6)
+        page_terrain = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(page_shp, text="建筑轮廓 SHP")
         self.notebook.add(page_osgb, text="倾斜摄影 OSGB")
         self.notebook.add(page_gcj, text="GCJ-02 影像纠偏")
+        self.notebook.add(page_terrain, text="DEM 转 Cesium 地形")
         self._build_shp_page(page_shp)
         self._build_osgb_page(page_osgb)
         self._build_gcj_page(page_gcj)
+        self._build_terrain_page(page_terrain)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab)
 
         logbox = ttk.LabelFrame(pane, text="运行日志", padding=8)
@@ -193,6 +235,8 @@ class App:
             w.bind("<<ComboboxSelected>>", lambda _e: self._sync_format())
         for w in self.widgets.get("out_format", []):
             w.bind("<<ComboboxSelected>>", lambda _e: self._on_format())
+        for w in self.widgets.get("terr_format", []):
+            w.bind("<<ComboboxSelected>>", lambda _e: self._on_terr_format())
 
     def _build_shp_page(self, page):
         basic = ttk.LabelFrame(page, text="基本参数", padding=8)
@@ -286,6 +330,79 @@ class App:
         # 手输输入路径也自动补输出名（与浏览选择一致）
         self.vars["tif_in"].trace_add("write", lambda *_a: self._gcj_auto_out())
 
+    def _build_terrain_page(self, page):
+        basic = ttk.LabelFrame(page, text="基本参数", padding=8)
+        basic.pack(fill="x")
+        self._row(basic, 0, "terrain_dem", "输入 DEM", browse=self._pick_terrain_dem)
+        self._row(basic, 1, "out", "输出目录", browse=self._pick_out)
+        self._row(basic, 2, "terr_name", "图层名",
+                  hint="layer.json 名称与 mbtiles 文件名")
+        hint = tk.StringVar(value="把 DEM GeoTIFF 切成 Cesium 可直接加载的 .terrain 地形瓦片；"
+                                  "输出 layer.json + {z}/{x}/{y}.terrain，用 CesiumTerrainProvider 加载。"
+                                  "任意坐标系自动重投影，无需预先转 4326。")
+        self._lbl(basic, 3, hint, wrap=580)
+
+        adv = ttk.LabelFrame(page, text="生成参数（各项默认已选推荐值，右侧为优缺点）", padding=8)
+        adv.pack(fill="x", pady=(6, 0))
+        self._row(adv, 0, "terr_format", "输出格式",
+                  values=[label for label, _v in TERRAIN_FORMATS],
+                  hint="quantized-mesh 是标准：体积小、带裙边防裂缝；heightmap 仅为兼容老版 Cesium")
+        self._row(adv, 1, "terr_grid", "瓦片网格",
+                  values=[label for label, _v in TERRAIN_GRIDS],
+                  hint="每边采样点数：65 均衡；33 更小更糙；129 更细更大（heightmap 固定 65）")
+        self._row(adv, 2, "terr_method", "采样算法",
+                  values=[label for label, _v in TERRAIN_METHODS],
+                  hint="bilinear 平滑准确；average 防低层级走样；nearest 快但台阶；min/max 保守估计")
+        self._row(adv, 3, "terr_storage", "存储方式",
+                  values=[label for label, _v in TERRAIN_STORAGES],
+                  hint="目录可直接 nginx/IIS 静态发布；mbtiles 单文件便于拷贝分发")
+        self._row(adv, 4, "terr_maxzoom", "最大层级",
+                  hint="auto=按 DEM 分辨率自适应（推荐）；也可填 1-22")
+        self._row(adv, 5, "terr_nodata", "NoData 填充",
+                  values=[label for label, _v in TERRAIN_NODATA],
+                  hint="smooth 平滑补面无条纹；value 需填填充值；keep 会在洞区出低值")
+        self._row(adv, 6, "terr_fill_value", "填充值(m)",
+                  hint="仅「固定值填充」时生效")
+        self._row(adv, 7, "terr_threads", "线程数",
+                  hint="默认 4；多线程加速切片")
+        self._row(adv, 8, "terr_cesium_dir", "测试页 Cesium 目录",
+                  browse=self._pick_cesium_dir, btn_text="浏览…",
+                  hint="留空=输出目录下 ./Cesium/，供 terrain.html 离线预览")
+        self.chk_terr_crop = ttk.Checkbutton(
+            adv, variable=self.var_terr_crop,
+            text="裁剪到有效数据范围（去掉四周 NoData，推荐）")
+        self.chk_terr_crop.grid(row=9, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
+        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
+                  text="不裁剪时四周 NoData 会被填充面拉出去，瓦片范围比实际数据大。").grid(
+            row=10, column=0, columnspan=3, sticky="w", padx=(28, 4))
+        self.chk_terr_gzip = ttk.Checkbutton(
+            adv, variable=self.var_terr_gzip,
+            text="GZIP 压缩瓦片（体积约减半；服务器需配 Content-Encoding: gzip）")
+        self.chk_terr_gzip.grid(row=11, column=0, columnspan=3, sticky="w", padx=4)
+        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
+                  text="生产建议勾选并在 nginx 加 gzip_static on；用 python -m http.server 快速预览时请关闭，"
+                       "否则 Cesium 解不开瓦片。").grid(
+            row=12, column=0, columnspan=3, sticky="w", padx=(28, 4))
+        self.chk_terr_testpage = ttk.Checkbutton(
+            adv, variable=self.var_terr_testpage,
+            text="生成 Cesium 离线测试页 terrain.html（推荐）")
+        self.chk_terr_testpage.grid(row=13, column=0, columnspan=3, sticky="w", padx=4)
+        adv.columnconfigure(1, weight=1)
+
+    def _on_terr_format(self):
+        """heightmap 固定 65×65：选中时锁死瓦片网格，防止无效组合。"""
+        if self.var_mode.get() != "terrain" and not self.widgets.get("terr_format"):
+            return
+        hm = TERRAIN_FORMAT_NAME.get(self.vars["terr_format"].get()) == "heightmap"
+        if hm and TERRAIN_GRID_NAME.get(self.vars["terr_grid"].get()) != "65":
+            self.vars["terr_grid"].set(TERRAIN_GRIDS[0][0])
+            self.status_var.set("heightmap 固定 65×65 网格，已自动改回")
+        for w in self.widgets.get("terr_grid", []):
+            try:
+                w.configure(state="disabled" if hm else "readonly")
+            except tk.TclError:
+                pass
+
     def _form_scroll_set(self, first, last):
         self._form_vsb.set(first, last)
         self._sync_form_scrollbar()
@@ -367,7 +484,8 @@ class App:
         for bs in self._btns.values():
             for b in bs:
                 b.configure(state="disabled" if locked else "normal")
-        for w in (self.chk_draco, self.chk_convert, self.chk_geofix):
+        for w in (self.chk_draco, self.chk_convert, self.chk_geofix,
+                  self.chk_terr_crop, self.chk_terr_gzip, self.chk_terr_testpage):
             w.configure(state="disabled" if locked else "normal")
         for rb in self._epsg_radios:
             rb.configure(state="disabled" if locked else "normal")
@@ -377,6 +495,7 @@ class App:
             pass
         if not locked:
             self._sync_engine_state()
+            self._on_terr_format()
 
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…",
              values=None, editable=False):
@@ -426,7 +545,7 @@ class App:
             idx = self.notebook.index(self.notebook.select())
         except tk.TclError:
             return
-        self.var_mode.set(("shp", "osgb", "gcj")[idx])
+        self.var_mode.set(("shp", "osgb", "gcj", "terrain")[idx])
         self._apply_mode()
 
     def _apply_mode(self):
@@ -579,6 +698,29 @@ class App:
         if p:
             self.vars["dem"].set(p)
 
+    def _pick_terrain_dem(self):
+        init = os.path.join(BASE, "input")
+        p = filedialog.askopenfilename(
+            parent=self.root, title="选择 DEM GeoTIFF",
+            initialdir=init if os.path.isdir(init) else BASE,
+            filetypes=[("GeoTIFF", "*.tif *.tiff"), ("所有文件", "*.*")])
+        if not p:
+            return
+        self.vars["terrain_dem"].set(p)
+        stem = os.path.splitext(os.path.basename(p))[0]
+        auto = os.path.join(BASE, "output", stem + "_terrain")
+        cur = self.vars["out"].get().strip()
+        if not cur or cur == self._auto_out:
+            self.vars["out"].set(auto)
+            self._auto_out = auto
+
+    def _pick_cesium_dir(self):
+        p = filedialog.askdirectory(
+            parent=self.root, title="选择本地 Cesium 构建目录（含 Cesium.js 的 Build/Cesium）",
+            initialdir=BASE)
+        if p:
+            self.vars["terr_cesium_dir"].set(p)
+
     def _pick_bat(self):
         p = filedialog.askopenfilename(
             parent=self.root, title="选择 convert-shp.bat 或 _3dtile.exe",
@@ -644,6 +786,15 @@ class App:
         v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
         v["out_format"] = FORMAT_NAME.get(self.vars["out_format"].get(), "b3dm")
         v["epsg"] = self.var_epsg.get()
+        for key, mapping in (("terr_format", TERRAIN_FORMAT_NAME),
+                             ("terr_grid", TERRAIN_GRID_NAME),
+                             ("terr_method", TERRAIN_METHOD_NAME),
+                             ("terr_storage", TERRAIN_STORAGE_NAME),
+                             ("terr_nodata", TERRAIN_NODATA_NAME)):
+            v[key] = mapping.get(self.vars[key].get(), self.vars[key].get().split("（")[0])
+        v["terr_gzip"] = self.var_terr_gzip.get()
+        v["terr_crop"] = self.var_terr_crop.get()
+        v["terr_testpage"] = self.var_terr_testpage.get()
         return v
 
     def _start(self):
@@ -651,7 +802,7 @@ class App:
             messagebox.showwarning("正在转换", "已有转换任务在运行，请先取消或等它结束", parent=self.root)
             return
         v = self._values()
-        script = GCJ_SCRIPT if v["mode"] == "gcj" else SCRIPT
+        script = {"gcj": GCJ_SCRIPT, "terrain": TERRAIN_SCRIPT}.get(v["mode"], SCRIPT)
         if not os.path.exists(script):
             messagebox.showerror("缺少脚本", f"找不到 {script}", parent=self.root)
             return
@@ -666,11 +817,13 @@ class App:
         self.done = False
         self.phase = "scan" if v["mode"] == "osgb" else "prep"
         self._t0 = time.time()
-        self.status_var.set("纠偏中…" if v["mode"] == "gcj" else "转换中…")
+        self.status_var.set("地形生成中…" if v["mode"] == "terrain"
+                            else "纠偏中…" if v["mode"] == "gcj" else "转换中…")
         if self.phase == "scan":
             self.phase_var.set("读 metadata.xml…")
         else:
-            self.phase_var.set("影像纠偏中…" if v["mode"] == "gcj" else "预处理中…")
+            self.phase_var.set("读取 DEM…" if v["mode"] == "terrain"
+                              else "影像纠偏中…" if v["mode"] == "gcj" else "预处理中…")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.start_btn.configure(state="disabled")
@@ -737,15 +890,17 @@ class App:
         self.root.after(120, self._poll_log)
 
     def _on_log_line(self, text):
-        # 阶段标记来自 build_3dtiles.py 的固定输出行；转换器 exe 主阶段无输出
+        # 阶段标记来自 build_3dtiles.py / dem_terrain.py 的固定输出行；转换器 exe 主阶段无输出
         if text.startswith("运行:"):
+            self.phase = "convert"
+        elif text.startswith("开始：") or text.startswith("进度:"):
             self.phase = "convert"
         elif text.startswith("OSGB 原点") or text.startswith("OSGB SRS"):
             self.phase = "scan"
         elif text.startswith("纠偏：") or text.startswith("工具实际原点") \
                 or text.startswith("根 transform"):
             self.phase = "patch"
-        elif text.startswith("完成"):
+        elif text.startswith("完成") or text.startswith("自检："):
             self.phase = "wrap"
         self._append_log(text + "\n")
 
@@ -755,6 +910,14 @@ class App:
             mm, ss = divmod(elapsed, 60)
             if self._task.get("mode") == "gcj":
                 base, suffix = "影像纠偏中…", ""
+            elif self._task.get("mode") == "terrain":
+                base = {"prep": "读取 DEM…", "convert": "地形切片中…",
+                        "wrap": "自检…"}.get(self.phase, "地形切片中…")
+                suffix = ""
+                if self.phase == "convert":
+                    n = count_terrain((self._task.get("out") or "").strip())
+                    if n:
+                        suffix = f" 已生成 {n} 个瓦片"
             else:
                 base = {"scan": "读 metadata.xml…", "prep": "预处理中…", "convert": "转换中…",
                         "patch": "写回纠偏矩阵…", "wrap": "收尾…"}.get(self.phase, "转换中…")
@@ -784,6 +947,8 @@ class App:
             self.status_var.set("完成")
             if self._task.get("mode") == "gcj":
                 self._append_log(f"\n[完成] 输出：{self._task.get('tif_out')}\n", "ok")
+            elif self._task.get("mode") == "terrain":
+                self._append_log(f"\n[完成] layer.json：{os.path.join(out, 'layer.json')}\n", "ok")
             elif self._task.get("no_convert"):
                 self._append_log("\n[完成] 只做了预处理，未调用转换器\n", "ok")
             else:

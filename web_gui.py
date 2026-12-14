@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import task_spec
 import process_tree
 from task_spec import (BASE, GEOID_TOOL, SCRIPT, build_command, count_b3dm,
-                       guess_height_field, read_fields)
+                       count_terrain, guess_height_field, read_fields)
 
 # 与桌面 GUI 同因：服务可能被 pythonw/隐藏窗口拉起，任务子进程若新分配控制台窗口，
 # 用户关窗或 Ctrl+C 会以 0xC000013A 中断整棵进程树。统一隐藏子进程窗口。
@@ -37,6 +37,7 @@ STATE = {
     "started": 0.0,
     "out": "",
     "tiles": 0,
+    "mode": "shp",
 }
 LOG = collections.deque(maxlen=MAX_LOG)
 LOG_SEQ = [0]
@@ -52,14 +53,16 @@ def log_line(line):
     with LOCK:
         LOG_SEQ[0] += 1
         LOG.append({"i": LOG_SEQ[0], "text": line})
-    # 阶段标记来自 build_3dtiles.py 的固定输出行；转换器 exe 主阶段几乎没输出
+    # 阶段标记来自 build_3dtiles.py / dem_terrain.py 的固定输出行；转换器 exe 主阶段几乎没输出
     if line.startswith("运行:"):
+        STATE["phase"] = "convert"
+    elif line.startswith("开始：") or line.startswith("进度:"):
         STATE["phase"] = "convert"
     elif line.startswith("OSGB 原点") or line.startswith("OSGB SRS"):
         STATE["phase"] = "scan"
     elif line.startswith("纠偏：") or line.startswith("工具实际原点") or line.startswith("根 transform"):
         STATE["phase"] = "patch"
-    elif line.startswith("完成"):
+    elif line.startswith("完成") or line.startswith("自检："):
         STATE["phase"] = "wrap"
 
 
@@ -101,7 +104,7 @@ def start(fields):
         mode = task_spec.text(fields, "mode")
         STATE.update(running=True, code=None, cancelled=False,
                      phase="scan" if mode == "osgb" else "prep",
-                     started=time.time(),
+                     started=time.time(), mode=mode,
                      out=task_spec.text(fields, "tif_out" if mode == "gcj" else "out"),
                      tiles=0)
         LOG.clear()
@@ -126,7 +129,9 @@ def state(since):
     with LOCK:
         lines = [dict(e) for e in LOG if e["i"] > since]
         if STATE["running"] and STATE["phase"] == "convert":
-            STATE["tiles"] = count_b3dm(STATE["out"])
+            STATE["tiles"] = (count_terrain(STATE["out"])
+                               if STATE.get("mode") == "terrain"
+                               else count_b3dm(STATE["out"]))
         info = {
             "running": STATE["running"],
             "code": STATE["code"],
@@ -238,6 +243,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
   <label class="active"><input type="radio" name="mode" value="shp" checked>建筑轮廓 SHP</label>
   <label><input type="radio" name="mode" value="osgb">倾斜摄影 OSGB</label>
   <label><input type="radio" name="mode" value="gcj">GCJ-02 影像纠偏</label>
+  <label><input type="radio" name="mode" value="terrain">DEM 转 Cesium 地形</label>
 </div>
 
 <div class="card">
@@ -251,7 +257,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
       <option value="4326">WGS84 经纬度（EPSG:4326）</option>
       <option value="3857">Web 墨卡托（EPSG:3857）</option>
     </select></div>
-    <div class="field tiles-only"><label>输出目录</label><input type="text" id="out"><div class="hint">产物 tileset.json 所在目录</div></div>
+    <div class="field tiles-only terrain-out"><label>输出目录</label><input type="text" id="out"><div class="hint">tileset.json / layer.json 所在目录</div></div>
   </div>
   <div class="row">
     <div class="field shp-only"><label>高度字段</label><select id="height_field"></select><div class="hint" id="hfHint">选好 SHP 后自动读出字段并猜一个</div></div>
@@ -284,6 +290,39 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <div class="field gcj-only hidden"><label>控制点网格</label><input type="text" id="grid" value="12"><div class="hint">默认 12；越大越精细，TPS 计算也更慢</div></div>
     <div class="field shp-only"><label>中间 SHP 名</label><input type="text" id="name"></div>
     <div class="field shp-only"><label>中间目录</label><input type="text" id="work"></div>
+    <div class="field terrain-only hidden"><label>输入 DEM（GeoTIFF 完整路径）</label><input type="text" id="terrain_dem"><div class="hint">任意坐标系自动重投影，无需预先转 4326</div></div>
+    <div class="field terrain-only hidden"><label>图层名</label><input type="text" id="terr_name" value="terrain"><div class="hint">layer.json 名称与 mbtiles 文件名</div></div>
+    <div class="field terrain-only hidden"><label>输出格式</label><select id="terr_format">
+      <option value="quantized-mesh">quantized-mesh（推荐，Cesium 标准）</option>
+      <option value="heightmap">heightmap（旧格式，固定 65×65）</option>
+    </select><div class="hint">quantized-mesh 体积小且带裙边防裂缝；heightmap 仅兼容老版 Cesium</div></div>
+    <div class="field terrain-only hidden"><label>瓦片网格</label><select id="terr_grid">
+      <option value="65">65（推荐，精度与体积均衡）</option>
+      <option value="33">33（瓦片更小，轮廓更糙）</option>
+      <option value="129">129（细节更多，文件更大）</option>
+    </select><div class="hint">每瓦片每边采样点数；heightmap 固定 65</div></div>
+    <div class="field terrain-only hidden"><label>采样算法</label><select id="terr_method">
+      <option value="bilinear">bilinear（推荐，平滑准确）</option>
+      <option value="average">average（降层级抗走样）</option>
+      <option value="nearest">nearest（最快，有台阶感）</option>
+      <option value="min">min（保守低估）</option>
+      <option value="max">max（保守高估）</option>
+    </select><div class="hint">低层级用 average 可防高峰被平均抹掉</div></div>
+    <div class="field terrain-only hidden"><label>存储方式</label><select id="terr_storage">
+      <option value="dir">散列文件目录（推荐，可直接静态发布）</option>
+      <option value="mbtiles">SQLite mbtiles（单文件）</option>
+      <option value="both">两者都输出</option>
+    </select></div>
+    <div class="field terrain-only hidden"><label>最大层级</label><input type="text" id="terr_maxzoom" value="auto"><div class="hint">auto=按 DEM 分辨率自适应（推荐）；也可填 1-22</div></div>
+    <div class="field terrain-only hidden"><label>NoData 填充</label><select id="terr_nodata">
+      <option value="smooth">smooth（平滑填充，推荐）</option>
+      <option value="nearest">nearest（最近邻，快但有条纹）</option>
+      <option value="value">value（固定值填充）</option>
+      <option value="keep">keep（保留不填）</option>
+    </select></div>
+    <div class="field terrain-only hidden"><label>填充值(m)</label><input type="text" id="terr_fill_value" value="0"><div class="hint">仅「固定值填充」时生效</div></div>
+    <div class="field terrain-only hidden"><label>线程数</label><input type="text" id="terr_threads" value="4"></div>
+    <div class="field terrain-only hidden"><label>测试页 Cesium 目录</label><input type="text" id="terr_cesium_dir" placeholder="留空=输出目录下 ./Cesium/"><div class="hint">terrain.html 离线预览用</div></div>
   </div>
   <div class="field shp-only" style="margin-top:4px">
     <label class="chk"><input type="checkbox" id="draco"> <b>Draco 网格压缩</b> —— 几何体积降 3~6 倍，带宽省、首屏更快</label>
@@ -292,6 +331,9 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
   <div class="btns">
     <label class="chk shp-only"><input type="checkbox" id="no_convert"> 只预处理不转换</label>
     <label class="chk osgb-only hidden"><input type="checkbox" id="no_geo_fix"> 不纠偏，直接用工具结果</label>
+    <label class="chk terrain-only hidden"><input type="checkbox" id="terr_crop" checked> 裁剪到有效数据范围（推荐）</label>
+    <label class="chk terrain-only hidden"><input type="checkbox" id="terr_testpage" checked> 生成 Cesium 离线测试页</label>
+    <label class="chk terrain-only hidden"><input type="checkbox" id="terr_gzip"> GZIP 压缩（需服务器配 Content-Encoding）</label>
   </div>
 </div>
 
@@ -309,12 +351,13 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 let seq=0, polling=null, cfg={}, locked=false, autoOut="", autoTif="";
 const TOOL_ARGS={shp:"--enable-lod --enable-simplify",osgb:"--enable-simplify"};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km","tif_in","tif_out","epsg","grid"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
   v.draco=$("draco").checked;
   v.no_convert=$("no_convert").checked; v.no_geo_fix=$("no_geo_fix").checked;
+  v.terr_crop=$("terr_crop").checked; v.terr_gzip=$("terr_gzip").checked; v.terr_testpage=$("terr_testpage").checked;
   return v;
 }
 function gcjAutoOut(){
@@ -331,9 +374,21 @@ function applyMode(){
   document.querySelectorAll(".shp-only").forEach(e=>e.classList.toggle("hidden",m!=="shp"));
   document.querySelectorAll(".osgb-only").forEach(e=>e.classList.toggle("hidden",m!=="osgb"));
   document.querySelectorAll(".gcj-only").forEach(e=>e.classList.toggle("hidden",m!=="gcj"));
-  document.querySelectorAll(".tiles-only").forEach(e=>e.classList.toggle("hidden",m==="gcj"));
+  document.querySelectorAll(".terrain-only").forEach(e=>e.classList.toggle("hidden",m!=="terrain"));
+  document.querySelectorAll(".tiles-only").forEach(e=>e.classList.toggle("hidden",m==="gcj"||m==="terrain"));
+  document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m!=="terrain"));
   document.querySelectorAll(".mode-tabs label").forEach(l=>l.classList.toggle("active",l.querySelector("input").value===m));
   if(m==="gcj"){gcjAutoOut();return;}
+  if(m==="terrain"){
+    const src=$("terrain_dem").value.trim();
+    const out=$("out").value.trim();
+    if(src&&(!out||out===autoOut)){
+      autoOut=src.replace(/[\\/][^\\/]*$/,"")+"/out_"+(src.split(/[\\/]/).pop()||"terrain").replace(/\.\w+$/,"")+"_terrain";
+      $("out").value=autoOut;
+    }
+    syncTerrFormat();
+    return;
+  }
   const ta=$("tool_args").value.trim();
   if(!ta||ta===TOOL_ARGS[m==="shp"?"osgb":"shp"])$("tool_args").value=TOOL_ARGS[m];
   if(m==="osgb"&&$("engine").value==="native"){
@@ -360,8 +415,8 @@ function setLocked(busy){
   locked=busy;
   names.forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
   document.querySelectorAll('input[name=mode]').forEach(e=>e.disabled=busy);
-  ["draco","no_convert","no_geo_fix","geoidBtn"].forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
-  if(!busy)syncEngine();
+  ["draco","no_convert","no_geo_fix","geoidBtn","terr_crop","terr_gzip","terr_testpage"].forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
+  if(!busy){syncEngine();syncTerrFormat();}
 }
 async function jget(u){const r=await fetch(u);return r.json();}
 let lastShp="";
@@ -391,6 +446,12 @@ function syncFormat(){
 }
 $("out_format").addEventListener("change",syncFormat);
 $("epsg").addEventListener("change",gcjAutoOut);
+function syncTerrFormat(){
+  const hm=$("terr_format").value==="heightmap";
+  if(hm&&$("terr_grid").value!=="65"){$("terr_grid").value="65";$("status").textContent="heightmap 固定 65×65 网格，已自动改回";}
+  $("terr_grid").disabled=hm||locked;
+}
+$("terr_format").addEventListener("change",syncTerrFormat);
 $("engine").addEventListener("change",()=>{
   if($("engine").value==="tool"&&$("out_format").value==="glb")$("out_format").value="b3dm";
   syncEngine();
