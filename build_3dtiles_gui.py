@@ -40,6 +40,10 @@ ENGINE_NAME = {label: value for label, value in ENGINES}
 WEB_PORT = 8765
 FORMATS = [("b3dm（3D Tiles 1.0）", "b3dm"), ("glb（3D Tiles 1.1）", "glb")]
 FORMAT_NAME = {label: value for label, value in FORMATS}
+# GUI 经 pythonw 启动、自身没有控制台：不加 CREATE_NO_WINDOW 时 Windows 会给每个
+# 任务子进程新分配一个黑色控制台窗口，用户关掉它或按 Ctrl+C 就会以 0xC000013A
+# （退出码 3221225786）中断整棵进程树。隐藏窗口从根上断掉这条误触路径。
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 class App:
@@ -603,7 +607,8 @@ class App:
             r = subprocess.run([sys.executable, "-u", GEOID_TOOL,
                                 "--osgb" if osgb else "--shp", src],
                                capture_output=True, timeout=120, cwd=BASE,
-                               env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+                               env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                               creationflags=CREATE_NO_WINDOW)
             out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", errors="replace")
             value = None
             for line in out.splitlines():
@@ -674,7 +679,8 @@ class App:
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         try:
             self.proc = process_tree.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                           cwd=BASE, env=env)
+                                           cwd=BASE, env=env,
+                                           creationflags=CREATE_NO_WINDOW)
         except OSError as exc:
             # 启动失败必须回滚运行态，否则开始按钮永远 disabled、界面卡死
             self.done = True
@@ -835,7 +841,8 @@ class App:
             self.web_proc = subprocess.Popen(
                 [sys.executable, "-u", WEB_SCRIPT, "--host", "127.0.0.1",
                  "--port", str(WEB_PORT), "--open-browser"],
-                cwd=BASE, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+                cwd=BASE, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                creationflags=CREATE_NO_WINDOW)
             # 冷启动（杀毒扫描/便携包首次运行）可能超过几秒，等到 10 秒再提示
             for _ in range(40):
                 if self._web_up():

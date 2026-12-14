@@ -277,6 +277,36 @@ class CommandTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_RASTERIO, "需要 rasterio/pyproj")
+class ToolInterruptTests(unittest.TestCase):
+    """0xC000013A（Ctrl+C/关控制台窗）要给可操作提示，而不是裸退出码。"""
+
+    def test_ctrl_c_exit_code_gets_actionable_hint(self):
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with mock.patch.object(core.subprocess, "run",
+                               return_value=mock.Mock(returncode=3221225786)), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                core._run_tool("x.bat", "b3dm", "in.shp", "out", [])
+        self.assertIn("3221225786", str(cm.exception))
+        self.assertIn("Ctrl+C", buf.getvalue())
+        self.assertIn("重新运行", buf.getvalue())
+
+    def test_other_failure_keeps_plain_message(self):
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with mock.patch.object(core.subprocess, "run",
+                               return_value=mock.Mock(returncode=3)), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                core._run_tool("x.bat", "b3dm", "in.shp", "out", [])
+        self.assertNotIn("Ctrl+C", buf.getvalue())
+
+
 class DemSamplerTests(unittest.TestCase):
     """修复 6：DEM 投影 CRS、旋转仿射、数据源关闭。"""
 

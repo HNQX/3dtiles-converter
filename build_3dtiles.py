@@ -377,6 +377,9 @@ def _run_tool(bat, fmt, in_path, out_dir, extra_args):
     print("运行:", " ".join(cmd))
     r = subprocess.run(cmd, shell=False)
     if r.returncode != 0:
+        if r.returncode in (3221225786, -1073741510):  # 0xC000013A STATUS_CONTROL_C_EXIT
+            print("[失败] 转换器被 Ctrl+C 或关闭其控制台窗口中断（退出码 3221225786）。"
+                  "请重新运行，转换期间不要关闭命令行窗口或按 Ctrl+C。", flush=True)
         raise SystemExit(f"转换失败，退出码 {r.returncode}")
 
 

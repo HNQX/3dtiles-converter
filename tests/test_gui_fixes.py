@@ -138,6 +138,47 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertEqual(str(self.app.start_btn.cget("state")), "normal")
         self.assertEqual(str(self.app.cancel_btn.cget("state")), "disabled")
 
+    def test_start_hides_child_console_window(self):
+        # 旧 bug：pythonw 拉起 GUI 时子进程被新分配控制台窗口，关窗/Ctrl+C
+        # 会以 0xC000013A（3221225786）中断整棵进程树。必须传 CREATE_NO_WINDOW。
+        self.app.vars["shp"].set(self.shp)
+        self.app.vars["out"].set(os.path.join(self.tmp.name, "out"))
+        self.app.vars["engine"].set(self.gui.ENGINES[2][0])
+        captured = {}
+
+        def boom(*a, **kw):
+            captured.update(kw)
+            raise OSError("仅捕获参数")
+
+        with mock.patch.object(self.gui.process_tree, "popen", side_effect=boom), \
+                mock.patch.object(self.gui.messagebox, "showerror"):
+            self.app._start()
+        self.assertEqual(captured.get("creationflags"), self.gui.CREATE_NO_WINDOW)
+        if os.name == "nt":
+            self.assertEqual(self.gui.CREATE_NO_WINDOW, 0x08000000)
+
+    def test_geoid_and_web_children_hidden(self):
+        run_kw = {}
+
+        def fake_run(*a, **kw):
+            run_kw.update(kw)
+            return mock.Mock(stdout=b"OFFSET=8.9\n", stderr=b"")
+
+        with mock.patch.object(self.gui.subprocess, "run", side_effect=fake_run):
+            self.app._geoid_worker(False, self.shp)
+        self.assertEqual(run_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
+        popen_kw = {}
+
+        def fake_popen(*a, **kw):
+            popen_kw.update(kw)
+            return mock.Mock()
+
+        with mock.patch.object(self.app, "_web_up", side_effect=[False, True]), \
+                mock.patch.object(self.gui.os.path, "exists", return_value=True), \
+                mock.patch.object(self.gui.subprocess, "Popen", side_effect=fake_popen):
+            self.app._open_web()
+        self.assertEqual(popen_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
+
     def test_form_locked_while_running(self):
         self.app._set_form_locked(True)
         self.assertEqual(str(self.app.widgets["shp"][0].cget("state")), "disabled")
@@ -272,6 +313,20 @@ class WebGuiTests(unittest.TestCase):
         self.assertIsNone(ok)
         self.assertIn("启动子进程失败", err)
         self.assertFalse(self.web.STATE["running"])
+
+    def test_start_hides_child_console_window(self):
+        captured = {}
+
+        def boom(*a, **kw):
+            captured.update(kw)
+            raise OSError("仅捕获参数")
+
+        with mock.patch.object(self.web.process_tree, "popen", side_effect=boom):
+            ok, err = self.web.start(self._fields())
+        self.assertIsNone(ok)
+        self.assertEqual(captured.get("creationflags"), self.web.CREATE_NO_WINDOW)
+        if os.name == "nt":
+            self.assertEqual(self.web.CREATE_NO_WINDOW, 0x08000000)
 
     def test_cancel_without_task(self):
         err = self.web.cancel()

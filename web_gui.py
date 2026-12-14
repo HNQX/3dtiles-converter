@@ -24,6 +24,10 @@ import process_tree
 from task_spec import (BASE, GEOID_TOOL, SCRIPT, build_command, count_b3dm,
                        guess_height_field, read_fields)
 
+# 与桌面 GUI 同因：服务可能被 pythonw/隐藏窗口拉起，任务子进程若新分配控制台窗口，
+# 用户关窗或 Ctrl+C 会以 0xC000013A 中断整棵进程树。统一隐藏子进程窗口。
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
 MAX_LOG = 800
 STATE = {
     "running": False,
@@ -88,7 +92,8 @@ def start(fields):
             return None, "已有任务在运行，请先取消或等它结束"
         try:
             proc = process_tree.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      cwd=BASE, env=env)
+                                      cwd=BASE, env=env,
+                                      creationflags=CREATE_NO_WINDOW)
         except OSError as exc:
             STATE.update(running=False, code=None, phase="failed")
             return None, f"启动子进程失败：{exc}"
