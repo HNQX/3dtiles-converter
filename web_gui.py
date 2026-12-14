@@ -332,6 +332,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <label class="chk shp-only"><input type="checkbox" id="no_convert"> 只预处理不转换</label>
     <label class="chk osgb-only hidden"><input type="checkbox" id="no_geo_fix"> 不纠偏，直接用工具结果</label>
     <label class="chk terrain-only hidden"><input type="checkbox" id="terr_crop" checked> 裁剪到有效数据范围（推荐）</label>
+    <label class="chk terrain-only hidden"><input type="checkbox" id="terr_fillbase" checked> 全球根级填充 z0-z3（推荐：Cesium 全球视图不坠入虚空）</label>
     <label class="chk terrain-only hidden"><input type="checkbox" id="terr_testpage" checked> 生成 Cesium 离线测试页</label>
     <label class="chk terrain-only hidden"><input type="checkbox" id="terr_gzip"> GZIP 压缩（需服务器配 Content-Encoding）</label>
   </div>
@@ -358,6 +359,7 @@ function fields(){
   v.draco=$("draco").checked;
   v.no_convert=$("no_convert").checked; v.no_geo_fix=$("no_geo_fix").checked;
   v.terr_crop=$("terr_crop").checked; v.terr_gzip=$("terr_gzip").checked; v.terr_testpage=$("terr_testpage").checked;
+  v.terr_fill_base=$("terr_fillbase").checked?"3":"0";
   return v;
 }
 function gcjAutoOut(){
@@ -383,7 +385,7 @@ function applyMode(){
     const src=$("terrain_dem").value.trim();
     const out=$("out").value.trim();
     if(src&&(!out||out===autoOut)){
-      autoOut=src.replace(/[\\/][^\\/]*$/,"")+"/out_"+(src.split(/[\\/]/).pop()||"terrain").replace(/\.\w+$/,"")+"_terrain";
+      autoOut=src.replace(/[\\/][^\\/]*$/,"")+"/out_"+(src.split(/[\\/]/).pop()||"terrain").replace(/\\.\\w+$/,"")+"_terrain";
       $("out").value=autoOut;
     }
     syncTerrFormat();
@@ -415,7 +417,7 @@ function setLocked(busy){
   locked=busy;
   names.forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
   document.querySelectorAll('input[name=mode]').forEach(e=>e.disabled=busy);
-  ["draco","no_convert","no_geo_fix","geoidBtn","terr_crop","terr_gzip","terr_testpage"].forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
+  ["draco","no_convert","no_geo_fix","geoidBtn","terr_crop","terr_gzip","terr_testpage","terr_fillbase"].forEach(n=>{const el=$(n);if(el)el.disabled=busy;});
   if(!busy){syncEngine();syncTerrFormat();}
 }
 async function jget(u){const r=await fetch(u);return r.json();}

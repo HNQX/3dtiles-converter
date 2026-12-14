@@ -218,6 +218,11 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
         layer = json.load(open(os.path.join(out, "layer.json"), encoding="utf-8"))
         self.assertEqual(layer["format"], "quantized-mesh-1.0")
+        # z0--z3 全域填充：任何半球都有根瓦片，Cesium 全球视图不再有空白半球
+        for z in range(4):
+            rr = layer["available"][z][0]
+            self.assertEqual((rr["startX"], rr["endX"], rr["startY"], rr["endY"]),
+                             (0, (2 << z) - 1, 0, (1 << z) - 1), f"z{z}")
         total = 0
         for z, ranges in enumerate(layer["available"]):
             rr = ranges[0]
@@ -235,10 +240,27 @@ class CliEndToEndTests(unittest.TestCase):
         d = decode_qm(buf)
         self.assertGreaterEqual(d["minh"], -900.0)
         self.assertLess(d["maxh"], 400.0)
+        # HOP 基于顶点采样：z0 级瓦片（角点全部重合到极点）也必须有有效约束（模 > 1）
+        z0 = open(os.path.join(out, "0", "1", "0.terrain"), "rb").read()
+        d0 = decode_qm(z0)
+        hop_norm = math.sqrt(sum(c * c for c in d0["horizon"]))
+        self.assertGreater(hop_norm, 1.01)
+        self.assertFalse(any(math.isnan(c) for c in d0["horizon"]))
+        self.assertIn("根级全域填充".encode("utf-8"), r.stdout)
         self.assertIn(b"\xe8\x87\xaa\xe6\xa3\x80", r.stdout)  # 「自检」输出行
         # meta.json 齐全
         meta = json.load(open(os.path.join(out, "meta.json"), encoding="utf-8"))
         self.assertEqual(meta["format"], "quantized-mesh")
+
+    def test_fill_base_zero_reproduces_old_scope(self):
+        """--fill-base 0：低层级只切数据范围（旧版行为，Cesium 全球视图会有空洞）。"""
+        out = os.path.join(self.tmp.name, "out_nofill")
+        r = self._run(out, "--fill-base", "0")
+        self.assertEqual(r.returncode, 0)
+        layer = json.load(open(os.path.join(out, "layer.json"), encoding="utf-8"))
+        rr = layer["available"][0][0]
+        self.assertEqual(rr["startX"], 1)
+        self.assertEqual(rr["endX"], 1)
 
     def test_heightmap_cli_forces_grid65(self):
         out = os.path.join(self.tmp.name, "out_hm")
@@ -292,10 +314,18 @@ class CommandBuildTests(unittest.TestCase):
                      "--grid", "65", "--method", "bilinear", "--storage", "dir",
                      "--max-zoom", "auto", "--nodata", "smooth"):
             self.assertIn(flag, joined)
-        # 默认推荐项：裁剪、测试页开，gzip 关
+        # 默认推荐项：裁剪、测试页开，gzip 关，根级填充默认 3 不传参
         self.assertNotIn("--no-crop", args)
         self.assertNotIn("--no-testpage", args)
         self.assertNotIn("--gzip", args)
+        self.assertNotIn("--fill-base", args)
+        # 关掉根级填充时显式传 --fill-base 0；越界给出中文错误
+        args2a, err2a = task_spec.build_command(self._v(terr_fill_base="0"))
+        self.assertIsNone(err2a)
+        self.assertIn("--fill-base", args2a)
+        self.assertEqual(args2a[args2a.index("--fill-base") + 1], "0")
+        _, err7 = task_spec.build_command(self._v(terr_fill_base="12"))
+        self.assertIn("根级", err7)
 
     def test_flags_and_validation(self):
         v = self._v(terr_gzip=True, terr_crop=False, terr_testpage=False,
@@ -325,6 +355,24 @@ class CommandBuildTests(unittest.TestCase):
     def test_count_terrain(self):
         self.assertEqual(task_spec.count_terrain(None), 0)
         self.assertEqual(task_spec.count_terrain(os.path.join(self.tmp.name, "missing")), 0)
+
+
+class WriteTestpageTests(unittest.TestCase):
+    def test_absolute_cesium_dir_becomes_relative(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            out = os.path.join(tmp.name, "out")
+            os.makedirs(out, exist_ok=True)
+            os.makedirs(os.path.join(out, "Cesium"), exist_ok=True)
+            dt.write_testpage(out, os.path.join(out, "Cesium"), "t", (1, 2, 3, 4))
+            html = open(os.path.join(out, "terrain.html"), encoding="utf-8").read()
+            self.assertNotIn(":\\\\", html)   # 不得出现盘符绝对路径（浏览器会当 file:// 拦截）
+            self.assertIn("'./Cesium/'", html)  # 输出目录内的路径转成 ./Cesium/
+            dt.write_testpage(out, "", "t", (1, 2, 3, 4))
+            html2 = open(os.path.join(out, "terrain.html"), encoding="utf-8").read()
+            self.assertIn("'./Cesium/'", html2)
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

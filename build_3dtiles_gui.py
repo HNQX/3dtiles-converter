@@ -145,6 +145,7 @@ class App:
         self.var_terr_crop = tk.BooleanVar(value=True)
         self.var_terr_gzip = tk.BooleanVar(value=False)
         self.var_terr_testpage = tk.BooleanVar(value=True)
+        self.var_terr_fillbase = tk.BooleanVar(value=True)
         self.var_mode = tk.StringVar(value="shp")
         self.var_epsg = tk.StringVar(value="4326")
         self._hints = {}
@@ -406,22 +407,31 @@ class App:
         ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
                   text="不裁剪时四周 NoData 会被填充面拉出去，瓦片范围比实际数据大。").grid(
             row=10, column=0, columnspan=3, sticky="w", padx=(28, 4))
+        self.chk_terr_fillbase = ttk.Checkbutton(
+            adv, variable=self.var_terr_fillbase,
+            text="全球根级填充 z0-z3（推荐：Cesium 全球视图不坠入虚空）")
+        self.chk_terr_fillbase.grid(row=11, column=0, columnspan=3, sticky="w", padx=4)
+        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
+                  text="Cesium 对元数据未覆盖的区域不渲染椭球回退；局部 DEM 不铺满根级时，开启地形后"
+                       "未覆盖半球会整体变成黑洞。勾选后 z0-z3 全域生成（约 +170 片小瓦片，几 MB）。"
+                       "关掉可复现旧版行为。在 z4+ 仍只切数据范围。").grid(
+            row=12, column=0, columnspan=3, sticky="w", padx=(28, 4))
         self.chk_terr_gzip = ttk.Checkbutton(
             adv, variable=self.var_terr_gzip,
             text="GZIP 压缩瓦片（体积约减半；服务器需配 Content-Encoding: gzip）")
-        self.chk_terr_gzip.grid(row=11, column=0, columnspan=3, sticky="w", padx=4)
+        self.chk_terr_gzip.grid(row=13, column=0, columnspan=3, sticky="w", padx=4)
         ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
                   text="生产建议勾选并在 nginx 加 gzip_static on；用 python -m http.server 快速预览时请关闭，"
                        "否则 Cesium 解不开瓦片。").grid(
-            row=12, column=0, columnspan=3, sticky="w", padx=(28, 4))
+            row=14, column=0, columnspan=3, sticky="w", padx=(28, 4))
         self.chk_terr_testpage = ttk.Checkbutton(
             adv, variable=self.var_terr_testpage,
             text="生成 Cesium 离线测试页 terrain.html（推荐）")
-        self.chk_terr_testpage.grid(row=13, column=0, columnspan=3, sticky="w", padx=4)
+        self.chk_terr_testpage.grid(row=15, column=0, columnspan=3, sticky="w", padx=4)
         ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
                   text="Cesium 目录留空 = 输出目录下 ./Cesium/；把 Cesium 构建放进去后双击 terrain.html "
                        "即可离线预览（不联网拉影像）。改这个目录用上一行「Cesium 目录」。").grid(
-            row=14, column=0, columnspan=3, sticky="w", padx=(28, 4))
+            row=16, column=0, columnspan=3, sticky="w", padx=(28, 4))
         adv.columnconfigure(1, weight=1)
 
     def _on_terr_format(self):
@@ -542,7 +552,8 @@ class App:
             for b in bs:
                 b.configure(state="disabled" if locked else "normal")
         for w in (self.chk_draco, self.chk_convert, self.chk_geofix,
-                  self.chk_terr_crop, self.chk_terr_gzip, self.chk_terr_testpage):
+                  self.chk_terr_crop, self.chk_terr_gzip, self.chk_terr_testpage,
+                  self.chk_terr_fillbase):
             w.configure(state="disabled" if locked else "normal")
         for rb in self._epsg_radios:
             rb.configure(state="disabled" if locked else "normal")
@@ -853,6 +864,8 @@ class App:
         v["terr_gzip"] = self.var_terr_gzip.get()
         v["terr_crop"] = self.var_terr_crop.get()
         v["terr_testpage"] = self.var_terr_testpage.get()
+        # 根级填充勾选框：勾=z0-z3 全域（默认），不勾=0（仅数据范围，旧版行为）
+        v["terr_fill_base"] = "3" if self.var_terr_fillbase.get() else "0"
         return v
 
     def _start(self):

@@ -55,39 +55,58 @@ def geodetic_to_ecef(lon_deg, lat_deg, h):
 
 
 def horizon_occlusion_point(center_ecef, points):
-    """按 quantized-mesh 规范算地平线遮挡点；算不出来就退回缩放后的中心点。
+    """按 quantized-mesh 规范算地平线遮挡点（矢量化，基于真实顶点采样）。
 
-    规范：把所有坐标除以地球半径缩到单位球，遮挡点 = 中心方向 d 上使全部采样点
-    位于地平线之下的最小倍数 m，写成 m*d。退化时用中心点本身（几乎不会被剔除，
-    只损失一点遮挡剔除的性能，不会错剔）。
+    规范：把坐标除以椭球半径缩到单位球，遮挡点 = 中心方向 d 上使全部采样点
+    位于地平线之下的最小倍数 m，写成 m*d。旧版只采样包围球 8 角点，对大瓦片
+    （z0 角点全重合到极点）会退化成 m=1，Cesium 会在部分视角错划掉整块瓦片；
+    现在直接用瓦片自身网格顶点计算，采样不足时至少再采样角点。估算不出来时
+    用 m=2.0 兜底（保守：宁可少剔不误剔）。
     """
-    sx, sy, sz = center_ecef[0] / _A, center_ecef[1] / _A, center_ecef[2] / _A
-    m = math.sqrt(sx * sx + sy * sy + sz * sz)
-    if m <= 0:
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if pts.size == 0:
         return center_ecef
-    d = (sx / m, sy / m, sz / m)
-    res = 1.0  # 中心点本身，保守兜底
-    for p in points:
-        px, py, pz = p[0] / _A, p[1] / _A, p[2] / _A
-        mag2 = px * px + py * py + pz * pz
-        mag = math.sqrt(mag2)
-        if mag <= 0:
-            return center_ecef
-        cos_a = (px * d[0] + py * d[1] + pz * d[2]) / mag
-        cx = py * d[2] - pz * d[1]
-        cy = pz * d[0] - px * d[2]
-        cz = px * d[1] - py * d[0]
-        sin_a = math.sqrt(cx * cx + cy * cy + cz * cz) / mag
-        mag2 = max(1.0, mag2)
-        cos_b = 1.0 / math.sqrt(mag2)
-        sin_b = math.sqrt(mag2 - 1.0) * cos_b
+    scaled = pts / _A
+    mag2 = np.einsum("ij,ij->i", scaled, scaled)
+    mag = np.sqrt(mag2)
+    if center_ecef is None or not any(np.isfinite(center_ecef)):
+        return center_ecef
+    cv = np.asarray(center_ecef, dtype=np.float64) / _A
+    cm = float(np.linalg.norm(cv))
+    if cm <= 0:
+        return center_ecef
+    d = cv / cm
+    safe = np.maximum(mag2, 1e-30)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cos_a = (scaled @ d) / mag
+        cross = np.cross(scaled, d)
+        sin_a = np.linalg.norm(cross, axis=1) / mag
+        m2 = np.maximum(mag2, 1.0)
+        cos_b = 1.0 / np.sqrt(m2)
+        sin_b = np.sqrt(np.maximum(m2 - 1.0, 0.0)) * cos_b
         denom = cos_a * cos_b - sin_a * sin_b
-        if denom <= 1e-12:
-            continue  # 该点不产生约束（在地平线之下不会更严）
-        val = 1.0 / denom
-        if val > res:
-            res = val
+        with np.errstate(divide="ignore"):
+            vals = np.where(denom > 1e-12, 1.0 / np.maximum(denom, 1e-12), 0.0)
+    finite = vals[np.isfinite(vals)]
+    res = float(finite.max()) if finite.size else 0.0
+    if res < 1.0:
+        res = 2.0  # 退化兑底：过估 HOP 只损失剔除性能，不会误剔瓦片
     return (d[0] * res, d[1] * res, d[2] * res)
+
+
+def geodetic_to_ecef_grid(lons, lats, heights):
+    """网格顶点批量 ECEF（lon/lat 一维、heights g×g，返回 g*g×3）。"""
+    lo = np.radians(np.asarray(lons, dtype=np.float64))
+    la = np.radians(np.asarray(lats, dtype=np.float64))
+    LO, LA = np.meshgrid(lo, la)
+    h = np.asarray(heights, dtype=np.float64)
+    sin_lat = np.sin(LA)
+    cos_lat = np.cos(LA)
+    rn = _A / np.sqrt(1.0 - _E2 * sin_lat * sin_lat)
+    x = (rn + h) * cos_lat * np.cos(LO)
+    y = (rn + h) * cos_lat * np.sin(LO)
+    z = (rn * (1.0 - _E2) + h) * sin_lat
+    return np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1)
 
 
 # ---------------------------------------------------------------- DEM 读取
@@ -402,7 +421,11 @@ class TilingScheme:
 # ---------------------------------------------------------------- 采样
 
 def _to_pixels(dem, lon, lat):
-    """经纬度 -> 像素行列（浮点）。仅支持无旋转的常规 DEM。"""
+    """经纬度 -> 像素行列（浮点）。仅支持无旋转的常规 DEM。
+
+    全球填充瓦片可能取到投影 CRS 无法表达的点（如墨卡托的极点），
+    变换结果是 inf/nan：统一钳到边缘（越界处延用边缘值，与常规行为一致）。
+    """
     tr = dem.transformer_from_wgs84()
     mx, my = tr.transform(lon, lat)
     mx = np.asarray(mx, dtype=np.float64)
@@ -412,6 +435,10 @@ def _to_pixels(dem, lon, lat):
         raise SystemExit("带旋转的 DEM 暂不支持，请先在 GIS 里转正")
     cols = (mx - t.c) / t.a - 0.5
     rows = (my - t.f) / t.e - 0.5
+    if dem.height > 1:
+        rows = np.where(np.isfinite(rows), rows, 0.5 * (dem.height - 1) if rows.size else rows)
+    if dem.width > 1:
+        cols = np.where(np.isfinite(cols), cols, 0.5 * (dem.width - 1) if cols.size else cols)
     return rows, cols
 
 
@@ -597,7 +624,14 @@ class QuantizedMeshEncoder:
             for hh in (minh, maxh):
                 corners.append(geodetic_to_ecef(lo, la, hh))
         radius = max(math.dist(center, p) for p in corners)
-        hp = horizon_occlusion_point(center, corners)
+        # HOP 用瓦片自身网格顶点计算（规范要求），角点仅作采不到时的补充
+        g = self.grid
+        lons = west + np.arange(g) / (g - 1) * (east - west)
+        lats = north - np.arange(g) / (g - 1) * (north - south)
+        hop_pts = geodetic_to_ecef_grid(lons, lats, h.reshape(g, g))
+        hp = horizon_occlusion_point(center, hop_pts)
+        if not all(np.isfinite(hp)):
+            hp = horizon_occlusion_point(center, corners)
         out = bytearray()
         out += struct.pack("<3d2f", center[0], center[1], center[2], minh, maxh)
         out += struct.pack("<4d", center[0], center[1], center[2], radius)
@@ -682,9 +716,25 @@ class MBTiles:
 
 
 def write_testpage(out_dir, cesium_dir, name, bounds):
-    rel = (cesium_dir or "./Cesium/").replace("\\", "/")
+    """写 Cesium 离线测试页。cesium_dir 必须转成相对输出目录的相对路径：
+    写绝对路径（含盘符）时浏览器会当 file:/// 加载，经 http 服务必被拦（同源策略）。"""
+    if cesium_dir:
+        try:
+            rel = os.path.relpath(os.path.abspath(cesium_dir),
+                                  os.path.abspath(out_dir)).replace("\\", "/")
+        except ValueError:  # Windows 跨盘符算不出相对路径
+            print(f"提示：Cesium 目录与输出目录不在同一磁盘，测试页改用默认 ./Cesium/；"
+                  f"请把 Cesium 构建拷到输出目录的 Cesium\\ 子目录")
+            rel = "./Cesium/"
+        if rel.startswith(".."):
+            print(f"提示：Cesium 目录在输出目录之外（{rel}）；若浏览器加载失败，"
+                  f"请把 Cesium 构建拷到输出目录的 Cesium\\ 子目录后留空重跑")
+    else:
+        rel = "./Cesium/"
     if not rel.endswith("/"):
         rel += "/"
+    if not rel.startswith("."):
+        rel = "./" + rel
     cx = (bounds[0] + bounds[2]) / 2.0
     cy = (bounds[1] + bounds[3]) / 2.0
     html = f"""<!DOCTYPE html>
@@ -748,6 +798,14 @@ def generate(args):
     per_level = {}
     for z in range(0, max_zoom + 1):
         per_level[z] = TilingScheme.tile_ranges(bounds, z)
+    # 全球根级填充：Cesium 的 Globe 对 available 之外的区域不渲染（没有椭球回退），
+    # 局部地形若低层级只覆盖数据范围，全球视图/其他半球会整块变黑洞「遁入虚空」。
+    # 把 z0~N 铺满全球（边缘钳制采样，几 KB/片），保证任意相机位置都有祖先瓦片。
+    fill_base = int(getattr(args, "fill_base", 3) or 0)
+    if fill_base > 0:
+        for z in range(0, min(fill_base, max_zoom) + 1):
+            per_level[z] = (0, (2 << z) - 1, 0, (1 << z) - 1)
+        print(f"根级全域填充：z0~z{min(fill_base, max_zoom)}（Cesium 全球视图无缝洞）")
     tasks = [(z, x, y) for z in sorted(per_level)
              for x in range(per_level[z][0], per_level[z][1] + 1)
              for y in range(per_level[z][2], per_level[z][3] + 1)]
@@ -884,6 +942,9 @@ def main():
                     help="NoData=--nodata value 时的填充值")
     ap.add_argument("--no-crop", action="store_true",
                     help="不裁剪到有效数据范围（默认裁掉四周 NoData）")
+    ap.add_argument("--fill-base", type=int, default=3, metavar="N",
+                    help="z0~N 层级铺满全球根级瓦片，保证 Cesium 全球视图无缝洞，"
+                         "默认 3；填 0 关闭（只切数据范围，旧版行为）")
     ap.add_argument("--gzip", action="store_true",
                     help="gzip 压缩瓦片（发布服务需配 Content-Encoding: gzip）")
     ap.add_argument("--no-testpage", action="store_true",
@@ -902,6 +963,8 @@ def main():
         if args.grid != 65:
             print("提示：heightmap-1.0 固定 65×65 网格，已按 65 处理")
         args.grid = 65
+    if not 0 <= args.fill_base <= 10:
+        raise SystemExit("根级全域填充层级须是 0-10（0=关闭）")
     if args.threads < 1:
         args.threads = 1
     sys.exit(generate(args))

@@ -91,6 +91,7 @@ FIELDS = {
     "terr_nodata": "smooth",
     "terr_fill_value": "0",
     "terr_cesium_dir": "",
+    "terr_fill_base": "3",
     "terr_gzip": False,
     "terr_crop": True,
     "terr_testpage": True,
@@ -415,6 +416,15 @@ def build_terrain_command(v, errors):
     nodata = text(v, "terr_nodata") or "smooth"
     if nodata not in ("smooth", "nearest", "value", "keep"):
         errors.append("NoData 处理只能是 smooth/nearest/value/keep")
+    fill_base = text(v, "terr_fill_base") or "3"
+    try:
+        fill_base = int(fill_base)
+        if not 0 <= fill_base <= 10:
+            raise ValueError
+        fill_base = str(fill_base)
+    except ValueError:
+        errors.append("全球根级填充层级须是 0-10（0=关闭）")
+        fill_base = "3"
     fill = text(v, "terr_fill_value") or "0"
     try:
         fill = str(float(fill))
@@ -430,6 +440,8 @@ def build_terrain_command(v, errors):
             "--nodata", nodata]
     if nodata == "value":
         args += ["--fill-value", fill]
+    if fill_base != "3":
+        args += ["--fill-base", fill_base]
     if not v.get("terr_crop"):
         args.append("--no-crop")
     if v.get("terr_gzip"):

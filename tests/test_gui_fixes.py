@@ -195,6 +195,7 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertEqual(self.gui.TERRAIN_NODATA_NAME.get(self.app.vars["terr_nodata"].get()), "smooth")
         self.assertTrue(self.app.var_terr_crop.get())
         self.assertTrue(self.app.var_terr_testpage.get())
+        self.assertTrue(self.app.var_terr_fillbase.get())
         self.assertFalse(self.app.var_terr_gzip.get())
         # 命令拼装走 dem_terrain.py
         self.app.vars["terrain_dem"].set(self.dummy_dem)
@@ -202,6 +203,13 @@ class DesktopGuiTests(unittest.TestCase):
         args, err = task_spec.build_command(self.app._values())
         self.assertIsNone(err)
         self.assertIn("dem_terrain.py", args[2])
+        # 根级填充：勾选（默认）不传参走 CLI 默认 3；不勾显式 --fill-base 0
+        self.assertNotIn("--fill-base", args)
+        self.app.var_terr_fillbase.set(False)
+        args_fb, err_fb = task_spec.build_command(self.app._values())
+        self.assertIsNone(err_fb)
+        self.assertEqual(args_fb[args_fb.index("--fill-base") + 1], "0")
+        self.app.var_terr_fillbase.set(True)
         # heightmap 锁死 65 网格
         self.app.vars["terr_format"].set(self.gui.TERRAIN_FORMATS[1][0])
         self.app.vars["terr_grid"].set(self.gui.TERRAIN_GRIDS[2][0])
@@ -377,7 +385,7 @@ class WebGuiTests(unittest.TestCase):
                     "terr_maxzoom", "terr_nodata", "terr_fill_value",
                     "terr_threads", "terr_cesium_dir", "terr_name"):
             self.assertIn(f'id="{fid}"', page)
-        for chk in ("terr_crop", "terr_gzip", "terr_testpage"):
+        for chk in ("terr_crop", "terr_gzip", "terr_testpage", "terr_fillbase"):
             self.assertIn(f'id="{chk}"', page)
         # 输出目录在 terrain 模式也要可见（tiles-only 之外加了 terrain-out）
         self.assertIn("field tiles-only terrain-out", page)

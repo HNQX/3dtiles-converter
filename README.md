@@ -52,7 +52,8 @@ Web 墨卡托（EPSG:3857）的 LZW 压缩 GeoTIFF，可直接配准 Cesium / QG
 **能做到**：任意坐标系 DEM 自动重投影（rasterio + pyproj，无需预先转 4326）；
 quantized-mesh（推荐）与 heightmap 两种编码；散列目录 / SQLite mbtiles / 双输出；
 33 / 65 / 129 三档网格、5 种采样算法、自适应层级；NoData 平滑填充与有效范围裁剪；
-可选 GZIP 压缩；生成离线 Cesium 测试页 terrain.html；逐瓦片自检。
+z0-z3 全球根级填充（Cesium 全球视图无缝洞）；可选 GZIP 压缩；生成离线 Cesium
+测试页 terrain.html；逐瓦片自检。
 
 **限制**：整幅读入内存（约 4 字节/像元），超大数据需先分块；带旋转的 GeoTIFF
 不支持，请先转正；mbtiles 为文件输出，不含发布服务（目录模式可直接 nginx / IIS
