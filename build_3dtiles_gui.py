@@ -46,29 +46,51 @@ FORMAT_NAME = {label: value for label, value in FORMATS}
 # 任务子进程新分配一个黑色控制台窗口，用户关掉它或按 Ctrl+C 就会以 0xC000013A
 # （退出码 3221225786）中断整棵进程树。隐藏窗口从根上断掉这条误触路径。
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-# 第四页签：DEM → Cesium 地形。每个选项都给出优缺点，默认选推荐项
-TERRAIN_FORMATS = [("quantized-mesh（推荐，Cesium 3D 地形标准）", "quantized-mesh"),
-                   ("heightmap（旧格式，兼容老版 Cesium）", "heightmap")]
+# 第四页签：DEM → Cesium 地形。下拉里只放短标签（避免选中后被裁断），
+# 每项的详细优缺点放 TERRAIN_DETAILS，选中后实时显示在该行右侧；默认第一项即推荐项
+TERRAIN_FORMATS = [("quantized-mesh（推荐）", "quantized-mesh"),
+                   ("heightmap（旧格式）", "heightmap")]
 TERRAIN_FORMAT_NAME = {label: value for label, value in TERRAIN_FORMATS}
-TERRAIN_GRIDS = [("65（推荐，精度与体积均衡）", "65"),
-                 ("33（瓦片更小，轮廓更糙）", "33"),
-                 ("129（细节更多，文件更大）", "129")]
+TERRAIN_GRIDS = [("65（推荐）", "65"), ("33", "33"), ("129", "129")]
 TERRAIN_GRID_NAME = {label: value for label, value in TERRAIN_GRIDS}
-TERRAIN_METHODS = [("bilinear（推荐，平滑准确）", "bilinear"),
-                   ("average（降层级抗走样）", "average"),
-                   ("nearest（最快，有台阶感）", "nearest"),
-                   ("min（保守低估）", "min"),
-                   ("max（保守高估）", "max")]
+TERRAIN_METHODS = [("bilinear（推荐）", "bilinear"), ("average", "average"),
+                   ("nearest", "nearest"), ("min", "min"), ("max", "max")]
 TERRAIN_METHOD_NAME = {label: value for label, value in TERRAIN_METHODS}
-TERRAIN_STORAGES = [("散列文件目录（推荐，可直接静态发布）", "dir"),
-                    ("SQLite mbtiles（单文件）", "mbtiles"),
-                    ("两者都输出", "both")]
+TERRAIN_STORAGES = [("目录（推荐）", "dir"), ("mbtiles", "mbtiles"), ("两者都输出", "both")]
 TERRAIN_STORAGE_NAME = {label: value for label, value in TERRAIN_STORAGES}
-TERRAIN_NODATA = [("smooth（平滑填充，推荐）", "smooth"),
-                  ("nearest（最近邻，快但有条纹）", "nearest"),
-                  ("value（固定值填充）", "value"),
-                  ("keep（保留不填）", "keep")]
+TERRAIN_NODATA = [("smooth（推荐）", "smooth"), ("nearest", "nearest"),
+                  ("value", "value"), ("keep", "keep")]
 TERRAIN_NODATA_NAME = {label: value for label, value in TERRAIN_NODATA}
+# 每个选项的详细说明（选中即展示）：下拉短标签放不下，也不必放
+TERRAIN_DETAILS = {
+    "terr_format": {
+        "quantized-mesh": "Cesium 标准：体积小、带裙边防裂缝",
+        "heightmap": "仅兼容老版 Cesium；体积更大，固定 65×65",
+    },
+    "terr_grid": {
+        "65": "精度与体积均衡",
+        "33": "瓦片更小下载快，山脊轮廓稍糙",
+        "129": "细节更多，体积与加载量更大",
+    },
+    "terr_method": {
+        "bilinear": "平滑准确，通用首选",
+        "average": "低层级抗走样，防高峰被抹平",
+        "nearest": "最快，但有台阶感",
+        "min": "保守低估（如防洪分析）",
+        "max": "保守高估",
+    },
+    "terr_storage": {
+        "dir": "目录可直接 nginx/IIS 静态发布",
+        "mbtiles": "单文件 SQLite，便于拷贝分发",
+        "both": "目录与 mbtiles 都写，最灵活",
+    },
+    "terr_nodata": {
+        "smooth": "平滑补面，无条纹",
+        "nearest": "最近邻，快但可能有条纹",
+        "value": "用下方填充值填平",
+        "keep": "保留不填，洞区出低值",
+    },
+}
 
 
 class App:
@@ -147,6 +169,12 @@ class App:
         main = ttk.Frame(self.root, padding=10)
         main.pack(fill="both", expand=True)
 
+        # 页签拉开内边距：四个页签不再挤作一团，编号一眼定位
+        try:
+            ttk.Style().configure("TNotebook.Tab", padding=(18, 9))
+        except tk.TclError:
+            pass
+
         # 左表单 / 右日志：日志占满整列高度，分隔条可拖动调宽
         pane = ttk.PanedWindow(main, orient="horizontal")
         # 左侧表单套一层可滚动画布：窗口再矮也能滚到所有选项， scrollbar 按需出现
@@ -172,8 +200,8 @@ class App:
             pass
         pane.add(left_wrap, weight=0)
 
-        # 三个页签：SHP / OSGB / GCJ 影像纠偏。共享字段（输出目录、高程偏移、转换器
-        # 路径等）在两个页签各建一个控件，绑同一 StringVar，切页签不丢值。
+        # 四个页签：SHP / OSGB / GCJ 影像纠偏 / DEM 地形。共享字段（输出目录、高程偏移、转换器
+        # 路径等）在多个页签各建一个控件，绑同一 StringVar，切页签不丢值。
         self.notebook = ttk.Notebook(left)
         self.notebook.pack(fill="both", expand=True)
         self.hint_var = tk.StringVar(value=self.HINTS["shp"])
@@ -182,10 +210,10 @@ class App:
         page_osgb = ttk.Frame(self.notebook, padding=6)
         page_gcj = ttk.Frame(self.notebook, padding=6)
         page_terrain = ttk.Frame(self.notebook, padding=6)
-        self.notebook.add(page_shp, text="建筑轮廓 SHP")
-        self.notebook.add(page_osgb, text="倾斜摄影 OSGB")
-        self.notebook.add(page_gcj, text="GCJ-02 影像纠偏")
-        self.notebook.add(page_terrain, text="DEM 转 Cesium 地形")
+        self.notebook.add(page_shp, text="1 建筑轮廓 SHP")
+        self.notebook.add(page_osgb, text="2 倾斜摄影 OSGB")
+        self.notebook.add(page_gcj, text="3 GCJ-02 影像纠偏")
+        self.notebook.add(page_terrain, text="4 DEM 转 Cesium 地形")
         self._build_shp_page(page_shp)
         self._build_osgb_page(page_osgb)
         self._build_gcj_page(page_gcj)
@@ -209,7 +237,7 @@ class App:
         # 底部控件先按 side=bottom 入包：窗口再矮也只是压缩日志区，按钮不会被挤掉
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(main, textvariable=self.status_var, foreground="#666").pack(
-            side="bottom", anchor="w")
+            side="bottom", anchor="w", pady=(2, 2))
         btns = ttk.Frame(main, padding=(0, 8, 0, 0))
         btns.pack(side="bottom", fill="x")
         prog = ttk.Frame(main, padding=(0, 6, 0, 0))
@@ -237,6 +265,9 @@ class App:
             w.bind("<<ComboboxSelected>>", lambda _e: self._on_format())
         for w in self.widgets.get("terr_format", []):
             w.bind("<<ComboboxSelected>>", lambda _e: self._on_terr_format())
+        for key in ("terr_grid", "terr_method", "terr_storage", "terr_nodata"):
+            for w in self.widgets.get(key, []):
+                w.bind("<<ComboboxSelected>>", lambda _e, k=key: self._sync_terr_hints())
 
     def _build_shp_page(self, page):
         basic = ttk.LabelFrame(page, text="基本参数", padding=8)
@@ -342,32 +373,32 @@ class App:
                                   "任意坐标系自动重投影，无需预先转 4326。")
         self._lbl(basic, 3, hint, wrap=580)
 
-        adv = ttk.LabelFrame(page, text="生成参数（各项默认已选推荐值，右侧为优缺点）", padding=8)
+        adv = ttk.LabelFrame(page, text="生成参数（已选推荐值；右侧提示随 selections 显示当前项说明）",
+                             padding=8)
         adv.pack(fill="x", pady=(6, 0))
         self._row(adv, 0, "terr_format", "输出格式",
-                  values=[label for label, _v in TERRAIN_FORMATS],
-                  hint="quantized-mesh 是标准：体积小、带裙边防裂缝；heightmap 仅为兼容老版 Cesium")
+                  values=[label for label, _v in TERRAIN_FORMATS], combo_width=24,
+                  hint=TERRAIN_DETAILS["terr_format"]["quantized-mesh"])
         self._row(adv, 1, "terr_grid", "瓦片网格",
-                  values=[label for label, _v in TERRAIN_GRIDS],
-                  hint="每边采样点数：65 均衡；33 更小更糙；129 更细更大（heightmap 固定 65）")
+                  values=[label for label, _v in TERRAIN_GRIDS], combo_width=24,
+                  hint=TERRAIN_DETAILS["terr_grid"]["65"] + "（heightmap 固定 65）")
         self._row(adv, 2, "terr_method", "采样算法",
-                  values=[label for label, _v in TERRAIN_METHODS],
-                  hint="bilinear 平滑准确；average 防低层级走样；nearest 快但台阶；min/max 保守估计")
+                  values=[label for label, _v in TERRAIN_METHODS], combo_width=24,
+                  hint=TERRAIN_DETAILS["terr_method"]["bilinear"])
         self._row(adv, 3, "terr_storage", "存储方式",
-                  values=[label for label, _v in TERRAIN_STORAGES],
-                  hint="目录可直接 nginx/IIS 静态发布；mbtiles 单文件便于拷贝分发")
+                  values=[label for label, _v in TERRAIN_STORAGES], combo_width=24,
+                  hint=TERRAIN_DETAILS["terr_storage"]["dir"])
         self._row(adv, 4, "terr_maxzoom", "最大层级",
-                  hint="auto=按 DEM 分辨率自适应（推荐）；也可填 1-22")
+                  hint="auto=按 DEM 分辨率自适应；也可填 1-22")
         self._row(adv, 5, "terr_nodata", "NoData 填充",
-                  values=[label for label, _v in TERRAIN_NODATA],
-                  hint="smooth 平滑补面无条纹；value 需填填充值；keep 会在洞区出低值")
+                  values=[label for label, _v in TERRAIN_NODATA], combo_width=24,
+                  hint=TERRAIN_DETAILS["terr_nodata"]["smooth"])
         self._row(adv, 6, "terr_fill_value", "填充值(m)",
                   hint="仅「固定值填充」时生效")
         self._row(adv, 7, "terr_threads", "线程数",
                   hint="默认 4；多线程加速切片")
-        self._row(adv, 8, "terr_cesium_dir", "测试页 Cesium 目录",
-                  browse=self._pick_cesium_dir, btn_text="浏览…",
-                  hint="留空=输出目录下 ./Cesium/，供 terrain.html 离线预览")
+        self._row(adv, 8, "terr_cesium_dir", "Cesium 目录",
+                  browse=self._pick_cesium_dir, btn_text="浏览…")
         self.chk_terr_crop = ttk.Checkbutton(
             adv, variable=self.var_terr_crop,
             text="裁剪到有效数据范围（去掉四周 NoData，推荐）")
@@ -387,6 +418,10 @@ class App:
             adv, variable=self.var_terr_testpage,
             text="生成 Cesium 离线测试页 terrain.html（推荐）")
         self.chk_terr_testpage.grid(row=13, column=0, columnspan=3, sticky="w", padx=4)
+        ttk.Label(adv, foreground="#888", wraplength=560, justify="left",
+                  text="Cesium 目录留空 = 输出目录下 ./Cesium/；把 Cesium 构建放进去后双击 terrain.html "
+                       "即可离线预览（不联网拉影像）。改这个目录用上一行「Cesium 目录」。").grid(
+            row=14, column=0, columnspan=3, sticky="w", padx=(28, 4))
         adv.columnconfigure(1, weight=1)
 
     def _on_terr_format(self):
@@ -402,6 +437,28 @@ class App:
                 w.configure(state="disabled" if hm else "readonly")
             except tk.TclError:
                 pass
+        self._sync_terr_hints()
+
+    def _sync_terr_hints(self):
+        """地形页签：下拉右侧提示随当前选择实时切换为该项的详细说明。"""
+        specs = (("terr_format", TERRAIN_FORMAT_NAME),
+                 ("terr_grid", TERRAIN_GRID_NAME),
+                 ("terr_method", TERRAIN_METHOD_NAME),
+                 ("terr_storage", TERRAIN_STORAGE_NAME),
+                 ("terr_nodata", TERRAIN_NODATA_NAME))
+        for key, mapping in specs:
+            val = mapping.get(self.vars[key].get(), "")
+            text = TERRAIN_DETAILS.get(key, {}).get(val)
+            if not text:
+                continue
+            for hl in self._hints.get(key, []):
+                if key == "terr_grid":
+                    extra = "（heightmap 固定 65）" \
+                        if TERRAIN_FORMAT_NAME.get(self.vars["terr_format"].get()) == "heightmap" \
+                        else ""
+                    hl.configure(text=text + extra)
+                else:
+                    hl.configure(text=text)
 
     def _form_scroll_set(self, first, last):
         self._form_vsb.set(first, last)
@@ -498,12 +555,13 @@ class App:
             self._on_terr_format()
 
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…",
-             values=None, editable=False):
+             values=None, editable=False, combo_width=26):
         pad = dict(padx=4, pady=3)
         lab = ttk.Label(parent, text=label, width=12, anchor="e")
         lab.grid(row=r, column=0, sticky="e", **pad)
         if values is not None:
-            ent = ttk.Combobox(parent, textvariable=self.vars[key], values=values, width=26,
+            ent = ttk.Combobox(parent, textvariable=self.vars[key], values=values,
+                               width=combo_width,
                                state="normal" if editable else "readonly")
             if not editable:
                 self._readonly.add(key)

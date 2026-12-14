@@ -215,6 +215,31 @@ class DesktopGuiTests(unittest.TestCase):
         for w in self.app.widgets["terr_grid"]:
             self.assertEqual(str(w.cget("state")), "readonly")
 
+    def test_terrain_combos_short_labels_and_dynamic_hints(self):
+        # 窄框里只放短标签，避免选中值被截断成「qua」「bilir」这类残缺
+        for label, _v in self.gui.TERRAIN_FORMATS:
+            self.assertLessEqual(len(label), 24, label)
+        for pairs in (self.gui.TERRAIN_GRIDS, self.gui.TERRAIN_METHODS,
+                      self.gui.TERRAIN_STORAGES, self.gui.TERRAIN_NODATA):
+            for label, _v in pairs:
+                self.assertLessEqual(len(label), 14, label)
+        # 右侧提示随选择切换为该选项的详细说明
+        self.app.notebook.select(3)
+        self.app.vars["terr_method"].set(self.gui.TERRAIN_METHODS[3][0])  # min
+        self.app._sync_terr_hints()
+        hints = self.app._hints["terr_method"]
+        self.assertTrue(hints)
+        for hl in hints:
+            self.assertEqual(hl.cget("text"), self.gui.TERRAIN_DETAILS["terr_method"]["min"])
+        self.app.vars["terr_nodata"].set(self.gui.TERRAIN_NODATA[2][0])  # value
+        self.app._sync_terr_hints()
+        for hl in self.app._hints["terr_nodata"]:
+            self.assertEqual(hl.cget("text"), self.gui.TERRAIN_DETAILS["terr_nodata"]["value"])
+        # 复原默认值，别影响后续用例（同一 app 实例跨用例共享变量）
+        self.app.vars["terr_method"].set(self.gui.TERRAIN_METHODS[0][0])
+        self.app.vars["terr_nodata"].set(self.gui.TERRAIN_NODATA[0][0])
+        self.app._sync_terr_hints()
+
     def test_form_locked_while_running(self):
         self.app._set_form_locked(True)
         self.assertEqual(str(self.app.widgets["shp"][0].cget("state")), "disabled")
@@ -243,7 +268,8 @@ class DesktopGuiTests(unittest.TestCase):
     def test_tab_order_and_mode_sync(self):
         nb = self.app.notebook
         self.assertEqual([nb.tab(i, "text") for i in range(nb.index("end"))],
-                         ["建筑轮廓 SHP", "倾斜摄影 OSGB", "GCJ-02 影像纠偏", "DEM 转 Cesium 地形"])
+                         ["1 建筑轮廓 SHP", "2 倾斜摄影 OSGB", "3 GCJ-02 影像纠偏",
+                          "4 DEM 转 Cesium 地形"])
         for idx, mode in ((3, "terrain"), (2, "gcj"), (1, "osgb"), (0, "shp")):
             nb.select(idx)
             self.app.root.update()
