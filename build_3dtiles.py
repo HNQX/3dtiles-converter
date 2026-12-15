@@ -325,6 +325,8 @@ def _link_dir(src, link):
     """给目录建 junction：输工具一个纯 ASCII 的别名，数据不拷、位置不变。
 
     Windows 上 mklink /J 不需要管理员权限；非 NTFS 或已存在则返回 None。
+    只用于输出目录：新版 _3dtile.exe 会把输入 junction 规范化成真实路径，
+    含中文时 osgDB 全部「file not found」（详见 _mirror_tree），输入不再走 junction。
     """
     if os.name != "nt" or os.path.exists(link):
         return None
@@ -336,14 +338,46 @@ def _link_dir(src, link):
     return link if os.path.isdir(link) else None
 
 
-def _ascii_scratch(out_dir):
-    """找一个可写且全 ASCII 的临时目录，优先同盘（后续产物搬运就不跨盘拷）"""
+def _mirror_tree(src, dst):
+    """把 src 整棵镜像成一份纯 ASCII 路径的副本：目录真实创建，文件优先硬链接。
+
+    为什么输入不用 junction：现役 _3dtile.exe 会把传入路径规范化成“真实路径”
+    再交给 osgDB（带长路径前缀的中文原路径），中文经 ANSI 转码后打不开，
+    每个瓦片都报「Error reading file: file not found」但退出码仍是 0——
+    目录能枚举（所以骨架照建），42k 个 osgb 一个都读不进去。
+    硬链接路径本身就是最终路径，不会被解析穿透；链接不占额外空间，
+    删镜像不碰原文件。跨盘或文件系统不支持时逐文件退化为复制。
+    """
+    n_link, n_copy = 0, 0
+    for dirpath, _, filenames in os.walk(src):
+        rel = os.path.relpath(dirpath, src)
+        target = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(target, exist_ok=True)
+        for name in filenames:
+            s, d = os.path.join(dirpath, name), os.path.join(target, name)
+            try:
+                os.link(s, d)           # 同盘：零拷贝，工具读它就是读原文件
+                n_link += 1
+            except OSError:
+                shutil.copy2(s, d)      # 跨盘 / 链接不支持：老实复制
+                n_copy += 1
+    return n_link, n_copy
+
+
+def _ascii_scratch(out_dir, extra_drives=()):
+    """找一个可写且全 ASCII 的临时目录。extra_drives 里的盘优先——
+    OSGB 镜像要同盘才硬链接得成，输入所在盘排在输出盘前面。
+    顺序上优先系统 TEMP（一般在用户目录里），输盘/出盘卷根只做兜底，
+    避免随便往盘根写目录。"""
     out_abs = os.path.abspath(out_dir)
     drive = os.path.splitdrive(out_abs)[0]
-    cands = [os.path.join(os.path.dirname(out_abs), "_3dtiles_tmp")]
-    if drive:
+    cands = [os.path.join(tempfile.gettempdir(), "_3dtiles_tmp")]
+    for d in extra_drives:
+        if d and d != os.path.splitdrive(cands[0])[0]:
+            cands.append(os.path.join(d + os.sep, "_3dtiles_tmp"))
+    cands.append(os.path.join(os.path.dirname(out_abs), "_3dtiles_tmp"))
+    if drive and drive not in extra_drives:
         cands.append(os.path.join(drive + os.sep, "_3dtiles_tmp"))
-    cands.append(os.path.join(tempfile.gettempdir(), "_3dtiles_tmp"))
     for base in cands:
         if not _is_ascii(base):
             continue
@@ -375,21 +409,32 @@ def _merge_tree(src, dst):
 def _run_tool(bat, fmt, in_path, out_dir, extra_args):
     cmd = [bat, "-f", fmt, "-i", in_path, "-o", out_dir] + extra_args
     print("运行:", " ".join(cmd))
-    r = subprocess.run(cmd, shell=False)
-    if r.returncode != 0:
-        if r.returncode in (3221225786, -1073741510):  # 0xC000013A STATUS_CONTROL_C_EXIT
+    # _3dtile.exe 由 GUI/pythonw 无控制台拉起时，直接往 CON 设备写日志，
+    # 继承的管道里什么都看不到——用户在界面日志里只看到“假成功”。
+    # 这里把输出接到自己的管道再逐行转发，GUI / CLI / Web 都能看到它的报错。
+    # 它按 ANSI(GBK) 控制台写字节流，按本机代码页解码。
+    enc = "mbcs" if os.name == "nt" else "utf-8"
+    p = subprocess.Popen(cmd, shell=False, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
+    if p.stdout is not None:
+        for raw in p.stdout:
+            print("  " + raw.decode(enc, "replace").rstrip(), flush=True)
+    rc = p.wait()
+    if rc != 0:
+        if rc in (3221225786, -1073741510):  # 0xC000013A STATUS_CONTROL_C_EXIT
             print("[失败] 转换器被 Ctrl+C 或关闭其控制台窗口中断（退出码 3221225786）。"
                   "请重新运行，转换期间不要关闭命令行窗口或按 Ctrl+C。", flush=True)
-        raise SystemExit(f"转换失败，退出码 {r.returncode}")
+        raise SystemExit(f"转换失败，退出码 {rc}")
 
 
 def convert(bat, fmt, in_path, out_dir, extra_args):
     """调用转换工具。
 
-    工具内部用 SQLite 写 attributes.db、用 GDAL 读 SHP，走的是 ANSI 路径：
-    输入/输出目录里有中文时，它会建不出属性库，日志里骂一句**退出码仍是 0**，
-    产物没有根节点 transform（引用纠偏最后一步就 KeyError: 'transform'）。
-    所以路径带非 ASCII 字符时，先换成 ASCII 别名（junction）再让它干活。
+    工具内部用 SQLite 写 attributes.db、用 GDAL 读 SHP、用 osgDB 读 OSGB，走的是
+    ANSI 路径：输入/输出目录里有中文时：SHP 是属性库建不出（日志骂一句退出码仍
+    0），OSGB 是每个 osgb 都 file not found（同样退出码 0、只留一堆空目录骨架）。
+    所以路径带非 ASCII 字符时：输入镜像成同盘硬链接（_mirror_tree），输出在
+    ASCII 时直接写实目录，输出也只有非 ASCII 时才走 junction。
     """
     os.makedirs(out_dir, exist_ok=True)
     in_abs, out_abs = os.path.abspath(in_path), os.path.abspath(out_dir)
@@ -398,8 +443,9 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
         return
 
     kind, sample = _non_ascii_desc([in_abs, out_abs, bat]) or ("非 ASCII 字符", "")
-    print(f"检测到路径含{kind}（如「{sample}」），已自动转换为工具内部可用的 ASCII 临时路径运行（工具只认 ANSI 路径）…")
-    stage = _ascii_scratch(out_dir)
+    print(f"检测到路径含{kind}（如「{sample}」），已自动转换为工具可用的 ASCII 路径运行（工具只认 ANSI 路径）…")
+    in_drive = os.path.splitdrive(in_abs)[0]
+    stage = _ascii_scratch(out_abs, extra_drives=(in_drive,))
     if stage is None:
         raise SystemExit("找不到可写的 ASCII 临时目录；请把输入和输出都放到纯英文路径下重跑")
     links = []
@@ -416,28 +462,33 @@ def convert(bat, fmt, in_path, out_dir, extra_args):
                         shutil.copy2(p, os.path.join(src_dir, "input." + ext))
                 src = os.path.join(src_dir, "input.shp")
             else:
-                src = _link_dir(in_abs, os.path.join(stage, "in"))
-                if src is None:
-                    raise SystemExit(f"{in_abs} 含非 ASCII 字符且建不了 ASCII 目录链接；"
-                                     "请把 OSGB 成果目录改成纯英文路径")
-                links.append(src)
+                mirror = os.path.join(stage, "in")
+                print("OSGB 输入镜像到 ASCII 临时目录（硬链接，不复制数据，不影响原文件）…")
+                n_link, n_copy = _mirror_tree(in_abs, mirror)
+                tail = f"，跨盘复制 {n_copy} 个" if n_copy else ""
+                print(f"镜像完成：硬链接 {n_link} 个文件{tail}")
+                src = mirror
 
-        stage_out = _link_dir(out_abs, os.path.join(stage, "out"))
-        if stage_out is not None:
-            links.append(stage_out)
-            _run_tool(bat, fmt, src, stage_out, extra_args)
+        if _is_ascii(out_abs):
+            # 输出路径本身是 ASCII：直接写真实输出目录，不绕道
+            _run_tool(bat, fmt, src, out_abs, extra_args)
         else:
-            stage_out = os.path.join(stage, "out")
-            os.makedirs(stage_out, exist_ok=True)
-            _run_tool(bat, fmt, src, stage_out, extra_args)
-            _merge_tree(stage_out, out_dir)
+            stage_out = _link_dir(out_abs, os.path.join(stage, "out"))
+            if stage_out is not None:
+                links.append(stage_out)
+                _run_tool(bat, fmt, src, stage_out, extra_args)
+            else:
+                stage_out = os.path.join(stage, "out")
+                os.makedirs(stage_out, exist_ok=True)
+                _run_tool(bat, fmt, src, stage_out, extra_args)
+                _merge_tree(stage_out, out_dir)
     finally:
         for link in links:
             try:
                 os.rmdir(link)      # junction 只删链接，不碰真实目录
             except OSError:
                 pass
-        shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)   # 硬链接树只删链接，原数据不动
 
 
 def _bv_diag(bv):
@@ -721,11 +772,17 @@ def _bv_center(bv):
 
 
 def _bv_corners(bv):
+    """包围盒 8 个角点。工具的空产物会写半轴 1e+38 的“无界”占位盒，
+    角点送进 pyproj 会变 inf，必须排除。"""
     box = bv.get("box")
-    if not box:
+    if not box or len(box) != 12:
         return []
     c = np.array(box[:3], dtype=float)
     axis = np.array(box[3:12], dtype=float).reshape(3, 3)
+    if not (np.all(np.isfinite(c)) and np.all(np.isfinite(axis))):
+        return []
+    if np.abs(box[3:12]).max() > 1.0e9:   # 半轴超过一千公里：占位/无界盒，没有物理意义
+        return []
     return [c + s[0] * axis[0] + s[1] * axis[1] + s[2] * axis[2]
             for s in itertools.product((1.0, -1.0), repeat=3)]
 
@@ -780,18 +837,26 @@ def patch_osgb(out_dir, meta, geoid_offset=0.0, sample=400):
             nonlocal nodes, region_only
             bv = node.get("boundingVolume") or {}
             center = _bv_center(bv)
-            if center is None:
+            bad = (center is None
+                   or not np.all(np.isfinite(center))
+                   or np.abs(center).max() > 1.0e9)
+            if bad:
+                # region / 异常中心 / 占位盒：没有可用锚点，沿用父级变换
                 region_only += 1
                 mat = abs_parent
             else:
                 nodes += 1
                 mat = anchor(center)
-                rel = np.linalg.inv(abs_parent) @ mat
-                if not np.allclose(rel, np.eye(4), atol=1e-10):
-                    node["transform"] = _mat_json(rel)
-                    touched[0] = True
-                if len(corners) < sample:
-                    corners.extend((p, mat) for p in _bv_corners(bv))
+                if not np.all(np.isfinite(mat)):
+                    region_only += 1
+                    mat = abs_parent
+                else:
+                    rel = np.linalg.inv(abs_parent) @ mat
+                    if not np.allclose(rel, np.eye(4), atol=1e-10):
+                        node["transform"] = _mat_json(rel)
+                        touched[0] = True
+                    if len(corners) < sample:
+                        corners.extend((p, mat) for p in _bv_corners(bv))
             for child in node.get("children") or []:
                 visit(child, mat)
             uri = str((node.get("content") or {}).get("uri") or "")
@@ -808,6 +873,8 @@ def patch_osgb(out_dir, meta, geoid_offset=0.0, sample=400):
     before_h, before_v, after_h, after_v = [], [], [], []
     for p, mat in corners:
         lon, lat, h = geo(p)
+        if not (math.isfinite(lon) and math.isfinite(lat) and math.isfinite(h)):
+            continue
         truth = ecef(lon, lat, h)
         east, north, up = enu_basis(lon, lat)
         for m, hs, vs in ((tool_mat, before_h, before_v), (mat, after_h, after_v)):
@@ -868,6 +935,39 @@ def _self_check(out_dir):
     return not uniq
 
 
+def _assert_tool_output(out_dir):
+    """工具「退出码 0 但一个瓦片都没转出来」的兜底自检。
+
+    _3dtile.exe 读不了输入时不报错也不给非零码：建一堆空目录骨架、写一个
+    半轴 1e+38 的占位根节点就收工。放任下去，纠偏阶段会在 enu_basis() 炸出
+    math domain error，报错位置与真实原因隔着一整层。这里提前把话说清楚。
+    """
+    problems = []
+    root_json = os.path.join(out_dir, "tileset.json")
+    if not os.path.isfile(root_json):
+        problems.append(f"缺 {root_json}")
+    else:
+        try:
+            with open(root_json, "r", encoding="utf-8") as fh:
+                root = json.load(fh).get("root") or {}
+        except ValueError as exc:
+            problems.append(f"tileset.json 解析失败：{exc}")
+        else:
+            if not (root.get("children") or (root.get("content") or {}).get("uri")):
+                problems.append("根节点既没有 children 也没有 content")
+    tiles = [f for _, _, fs in os.walk(out_dir) for f in fs
+             if f.lower().endswith((".b3dm", ".glb"))]
+    if problems or not tiles:
+        detail = "；".join(problems) or f"只找到 {len(tiles)} 个瓦片内容文件"
+        raise SystemExit(
+            f"转换器返回了 0（没报错），但一个瓦片都没写出来（{detail}）。\n"
+            "往上翻日志找它的实际输出，按行内关键词判断：\n"
+            "  - 大量「Error reading file …: file not found」= 输入文件没读成\n"
+            "    （路径含中文时本脚本已自动做硬链接镜像规避；仍出现请回贴日志）\n"
+            "  - 「Failed to open attribute database」= 输出路径含中文致 SQLite 建库失败\n"
+            "  - 其他报错按具体内容排查")
+
+
 def main_osgb(args):
     if not os.path.isdir(args.osgb):
         raise SystemExit(f"找不到 OSGB 目录 {args.osgb}")
@@ -879,6 +979,7 @@ def main_osgb(args):
                          "容器镜像只做 SHP 白模，OSGB 请在 Windows 便携包里转")
     meta = read_osgb_metadata(args.osgb, args.srs, _nums(args.origin) if args.origin else None)
     convert(args.bat, "osgb", args.osgb, args.out, (args.tool_args or OSGB_TOOL_ARGS).split())
+    _assert_tool_output(args.out)
     if args.no_geo_fix:
         print("--no-geo-fix：跳过瓦片锚点纠偏")
     elif meta["kind"] != "projected":

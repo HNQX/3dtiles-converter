@@ -278,29 +278,43 @@ class CommandTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_RASTERIO, "需要 rasterio/pyproj")
 class ToolInterruptTests(unittest.TestCase):
-    """0xC000013A（Ctrl+C/关控制台窗）要给可操作提示，而不是裸退出码。"""
+    """0xC000013A（Ctrl+C/关控制台窗）要给可操作提示，而不是裸退出码。
+
+    _run_tool 现在用 Popen 流式转发工具输出（GUI/pythonw 宿主里 _3dtile.exe
+    会直接写 CON 设备，继承的管道收不到），这里一并验证转发行为。
+    """
+
+    @staticmethod
+    def _fake_popen(rc, out=b""):
+        import io
+
+        proc = mock.Mock()
+        proc.stdout = io.BytesIO(out)     # 逐行 bytes，与真实管道一致
+        proc.wait.return_value = rc
+        return proc
 
     def test_ctrl_c_exit_code_gets_actionable_hint(self):
         import contextlib
         import io
 
         buf = io.StringIO()
-        with mock.patch.object(core.subprocess, "run",
-                               return_value=mock.Mock(returncode=3221225786)), \
+        with mock.patch.object(core.subprocess, "Popen",
+                               return_value=self._fake_popen(3221225786, b"INFO: line1\r\n")), \
                 contextlib.redirect_stdout(buf):
             with self.assertRaises(SystemExit) as cm:
                 core._run_tool("x.bat", "b3dm", "in.shp", "out", [])
         self.assertIn("3221225786", str(cm.exception))
         self.assertIn("Ctrl+C", buf.getvalue())
         self.assertIn("重新运行", buf.getvalue())
+        self.assertIn("INFO: line1", buf.getvalue())     # 工具输出被转发进日志
 
     def test_other_failure_keeps_plain_message(self):
         import contextlib
         import io
 
         buf = io.StringIO()
-        with mock.patch.object(core.subprocess, "run",
-                               return_value=mock.Mock(returncode=3)), \
+        with mock.patch.object(core.subprocess, "Popen",
+                               return_value=self._fake_popen(3)), \
                 contextlib.redirect_stdout(buf):
             with self.assertRaises(SystemExit):
                 core._run_tool("x.bat", "b3dm", "in.shp", "out", [])
