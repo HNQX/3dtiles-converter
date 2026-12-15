@@ -9,6 +9,9 @@
 
 精度说明：与原工具一致，残差为米级（GDAL TPS 在规则控制点网格上的数值行为，
 加密网格改善有限）；gcj2wgs 本身是一次迭代近似，境外坐标原样返回。
+
+性能说明：与原工具一致，使用 GDAL 默认的近似变换（0.125 源像素容差）和
+双线程；多波段并成一次 warp 调用，避免整幅变换按波段重复计算。
 """
 
 import argparse
@@ -173,16 +176,17 @@ def convert_tif(input_tif, output_tif, target_epsg=4326, grid_size=12, log=print
         os.makedirs(out_dir, exist_ok=True)
         log("运行: TPS 薄板样条 warp + 双线性重采样")
         vrt_xml = _gcp_vrt_xml(src, gcps, dst_crs).encode("utf-8")
+        bands = list(range(1, src.count + 1))
+        # 与原工具一致：使用 GDAL 默认近似容差（0.125 源像素），保留双线程；
+        # 多波段一次 warp 只消除逐波段重复计算，不改变转换参数。
         with MemoryFile(vrt_xml) as mf:
             with mf.open() as vrt:
                 with rasterio.open(output_tif, "w", **meta) as dst:
-                    for i in range(1, src.count + 1):
-                        reproject(rasterio.band(vrt, i), rasterio.band(dst, i),
-                                  dst_crs=dst_crs, dst_transform=dst_transform,
-                                  src_nodata=src.nodata, dst_nodata=src.nodata,
-                                  resampling=Resampling.bilinear, num_threads=2,
-                                  tolerance=0.0,  # 精确变换：默认 0.125 像素近似会引入米级误差
-                                  **{"SRC_METHOD": "GCP_TPS"})
+                    reproject(rasterio.band(vrt, bands), rasterio.band(dst, bands),
+                              dst_crs=dst_crs, dst_transform=dst_transform,
+                              src_nodata=src.nodata, dst_nodata=src.nodata,
+                              resampling=Resampling.bilinear, num_threads=2,
+                              **{"SRC_METHOD": "GCP_TPS"})
     log(f"完成: {output_tif}（{dst_w}x{dst_h}，EPSG:{target_epsg}）")
     return output_tif
 

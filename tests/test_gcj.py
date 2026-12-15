@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import task_spec
 
@@ -218,6 +219,20 @@ class ConvertTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             g.convert_tif(self.src, os.path.join(self.tmp.name, "o.tif"),
                           grid_size=1, log=lambda s: None)
+
+    def test_multiband_original_warp_defaults(self):
+        """多波段一次转换，保持原工具默认近似容差与双线程。"""
+        make_gcj_tif(self.src, bands=4)
+        out = os.path.join(self.tmp.name, "out_speed.tif")
+        with mock.patch.object(g, "reproject", wraps=g.reproject) as warp:
+            g.convert_tif(self.src, out, 4326, log=lambda s: None)
+        self.assertEqual(warp.call_count, 1)
+        kwargs = warp.call_args.kwargs
+        self.assertNotIn("tolerance", kwargs)
+        self.assertEqual(kwargs["num_threads"], 2)
+        with rasterio.open(out) as ds:
+            self.assertEqual(ds.count, 4)
+        self.assertLess(value_error_deg(out), 1e-4)
 
     def test_no_georef_rejected(self):
         p = os.path.join(self.tmp.name, "plain.tif")
