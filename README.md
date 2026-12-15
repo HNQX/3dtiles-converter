@@ -128,10 +128,18 @@ SHP 白模默认走 `bin\_3dtile.exe`（`--enable-lod --enable-simplify`）。`-
 
 ## 来源说明
 
+四条链路逐功能标注上游来源：
+
+| # | 功能 | 上游来源 | 本包自研部分 |
+| --- | --- | --- | --- |
+| 1 | 建筑轮廓 SHP → 3D Tiles | 转换引擎 [fanvanzh/3dtiles](https://github.com/fanvanzh/3dtiles)（MIT，`bin\_3dtile.exe`） | 水平偏移 / 悬空 / 高斯投影畸变自动纠偏；`native` 纯 Python 引擎（shp_tiles.py，可出 glb） |
+| 2 | 倾斜摄影 OSGB → 3D Tiles | 同上，转换引擎 [fanvanzh/3dtiles](https://github.com/fanvanzh/3dtiles)（MIT，`bin\_3dtile.exe`） | metadata.xml 原点读取、逐瓦片锚点 transform 纠偏、EGM2008 偏移查询 |
+| 3 | GCJ-02 影像纠偏 | 无上游，本项目自研（算法移植自自家旧版 osgeo 版 gcj_tool.py） | 全部：grid×grid 控制点 + TPS 薄板样条 warp，改用 rasterio 不新增依赖 |
+| 4 | DEM 转 Cesium 地形 | [ZhuXiaojian-hun/TerrainTool](https://github.com/ZhuXiaojian-hun/TerrainTool/)（思路参考；其无 LICENSE，故未复制代码，按公开 quantized-mesh-1.0 规范自研重写） | dem_terrain.py 全部实现：rasterio 重投影采样、33/65/129 三档网格、NoData 处理、mbtiles、z0-z3 全球根级填充、测试页 |
+
 `bin\` 内的 `_3dtile.exe` 与依赖 DLL 为 [fanvanzh/3dtiles](https://github.com/fanvanzh/3dtiles)（MIT）
 及 GDAL、PROJ、OpenSceneGraph 等开源组件的编译产物，版权归原作者所有；
-纠偏脚本、图形界面、Web 界面、纯 Python 写出引擎、geoid_offset.py 与 gcj_raster.py
-（GCJ-02 影像纠偏，算法移植自 osgeo 版 gcj_tool.py）为本包新增。
+纠偏脚本、图形界面、Web 界面、geoid_offset.py 为本包新增。
 
 ## 更新发布
 
