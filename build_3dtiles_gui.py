@@ -161,6 +161,10 @@ class App:
         root.minsize(960, 600)
 
         self._build_ui()
+        # 偏移只在用到 DEM 的链路上有意义：没选 DEM 就把「自动计算」禁掉，防误用
+        self.vars["dem"].trace_add("write", self._sync_calc_btns)
+        self.vars["terrain_dem"].trace_add("write", self._sync_calc_btns)
+        self._sync_calc_btns()
         self._poll_log()
         self._tick()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -278,7 +282,8 @@ class App:
         self._row(basic, 1, "out", "输出目录", browse=self._pick_out)
         self._row(basic, 2, "height_field", "高度字段", values=[], editable=True)
         self._row(basic, 3, "dem", "DEM（可选）", browse=self._pick_dem)
-        self._row(basic, 4, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算")
+        self._row(basic, 4, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算",
+                  btn_key="geoid_shp")
         self._row(basic, 5, "margin", "安全余量(m)", hint="最低点抬到 0 以上的余量，默认 5")
         self._lbl(basic, 6, self.hint_var, wrap=580)
 
@@ -320,7 +325,8 @@ class App:
         basic.pack(fill="x")
         self._row(basic, 0, "osgb", "OSGB 目录", browse=self._pick_osgb)
         self._row(basic, 1, "out", "输出目录", browse=self._pick_out)
-        self._row(basic, 2, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算")
+        self._row(basic, 2, "geoid", "高程基准偏移", browse=self._calc_geoid, btn_text="自动计算",
+                  btn_key="geoid_osgb")
         self._lbl(basic, 3, self.meta_var, wrap=580)
         self._lbl(basic, 4, self.hint_var, wrap=580)
 
@@ -371,9 +377,9 @@ class App:
         self._row(basic, 2, "terr_name", "图层名",
                   hint="layer.json 名称与 mbtiles 文件名")
         self._row(basic, 3, "terr_geoid", "高程基准偏移(m)",
-                  browse=self._calc_geoid, btn_text="自动计算",
+                  browse=self._calc_geoid, btn_text="自动计算", btn_key="geoid_terr",
                   hint="1985 高程基准 DEM 填 EGM2008 高程异常（按 DEM 中心查询），"
-                       "与白膜贴地的偏移同值楼与地形才对齐；椭球高 DEM 留空")
+                       "选了 DEM 才可自动计算；与白膜贴地的偏移同值楼与地形才对齐；椭球高 DEM 留空")
         hint = tk.StringVar(value="把 DEM GeoTIFF 切成 Cesium 可直接加载的 .terrain 地形瓦片；"
                                   "输出 layer.json + {z}/{x}/{y}.terrain，用 CesiumTerrainProvider 加载。"
                                   "任意坐标系自动重投影，无需预先转 4326。")
@@ -569,9 +575,10 @@ class App:
         if not locked:
             self._sync_engine_state()
             self._on_terr_format()
+            self._sync_calc_btns()
 
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…",
-             values=None, editable=False, combo_width=26):
+             values=None, editable=False, combo_width=26, btn_key=None):
         pad = dict(padx=4, pady=3)
         lab = ttk.Label(parent, text=label, width=12, anchor="e")
         lab.grid(row=r, column=0, sticky="e", **pad)
@@ -588,7 +595,8 @@ class App:
         if browse:
             btn = ttk.Button(parent, text=btn_text, width=8, command=browse)
             btn.grid(row=r, column=2, **pad)
-            self._btns.setdefault(key, []).append(btn)
+            # 默认按钮与字段同名；「自动计算」这类要在不同页签独立启停的按钮用 btn_key 分开注册
+            self._btns.setdefault(btn_key or key, []).append(btn)
         elif hint:
             hl = ttk.Label(parent, text=hint, foreground="#888")
             hl.grid(row=r, column=2, sticky="w", **pad)
@@ -605,7 +613,7 @@ class App:
 
     HINTS = {
         "shp": "偏移=EGM2008 高程异常（1985 高程基准 DEM 必填，椭球高 DEM 留空）；"
-               "「自动计算」按 SHP 中心位置查询",
+               "选了 DEM 才能点「自动计算」（按 SHP 中心位置查询），没配 DEM 偏移不参与计算",
         "osgb": "OSGB 的 z 多为 1985 正常高：偏移填 EGM2008 高程异常"
                 "（「自动计算」按 metadata.xml 原点查询），已是椭球高的成果留空",
     }
@@ -806,13 +814,13 @@ class App:
     def _calc_geoid(self):
         mode = self.var_mode.get()
         if mode == "terrain":
-            key, flag = "terr_geoid", "--tif"
+            btn_key, flag = "geoid_terr", "--tif"
             src = self.vars["terrain_dem"].get().strip()
         elif mode == "osgb":
-            key, flag = "geoid", "--osgb"
+            btn_key, flag = "geoid_osgb", "--osgb"
             src = self.vars["osgb"].get().strip()
         else:
-            key, flag = "geoid", "--shp"
+            btn_key, flag = "geoid_shp", "--shp"
             src = self.vars["shp"].get().strip()
         if not src or not os.path.exists(src):
             messagebox.showinfo("自动计算", "请先选择输入数据，再点「自动计算」", parent=self.root)
@@ -821,12 +829,25 @@ class App:
             messagebox.showerror("自动计算", f"找不到 {GEOID_TOOL}", parent=self.root)
             return
         self.status_var.set("正在查 EGM2008 高程异常…")
-        for btn in self._btns.get(key, []):
+        for btn in self._btns.get(btn_key, []):
             btn.configure(state="disabled")
         # 查询可能要几十秒，放进工作线程，结果经日志队列回 Tk 主线程，不阻塞窗口
-        threading.Thread(target=self._geoid_worker, args=(key, flag, src, mode), daemon=True).start()
+        threading.Thread(target=self._geoid_worker, args=(btn_key, flag, src, mode), daemon=True).start()
 
-    def _geoid_worker(self, key, flag, src, mode):
+    def _sync_calc_btns(self, *_a):
+        """「自动计算」按钮启停：偏移只在用到 DEM 的链路上才参与计算。
+
+        SHP 页签没选 DEM、地形页签没选 DEM 时按钮禁用（这时偏移是死参数，查了也白查）；
+        OSGB 页签的偏移用于模型原点纠偏，不经过 DEM，始终可用。
+        """
+        if not self.done:  # 运行中表单整体已锁，别抢状态
+            return
+        for btn in self._btns.get("geoid_shp", []):
+            btn.configure(state="normal" if self.vars["dem"].get().strip() else "disabled")
+        for btn in self._btns.get("geoid_terr", []):
+            btn.configure(state="normal" if self.vars["terrain_dem"].get().strip() else "disabled")
+
+    def _geoid_worker(self, btn_key, flag, src, mode):
         try:
             r = subprocess.run([sys.executable, "-u", GEOID_TOOL, flag, src],
                                capture_output=True, timeout=120, cwd=BASE,
@@ -837,19 +858,18 @@ class App:
             for line in out.splitlines():
                 if line.startswith("OFFSET="):
                     value = line.split("=", 1)[1].strip()
-            self.log_q.put(("geoid", value, out, (key, mode)))
+            self.log_q.put(("geoid", value, out, (btn_key, mode)))
         except subprocess.TimeoutExpired:
-            self.log_q.put(("geoid", None, "查询超时（120 秒）", (key, mode)))
+            self.log_q.put(("geoid", None, "查询超时（120 秒）", (btn_key, mode)))
         except Exception as exc:
-            self.log_q.put(("geoid", None, f"{type(exc).__name__}: {exc}", (key, mode)))
+            self.log_q.put(("geoid", None, f"{type(exc).__name__}: {exc}", (btn_key, mode)))
 
     def _geoid_done(self, value, out, payload):
-        key, mode = payload
-        if self.done:
-            for btn in self._btns.get(key, []):
-                btn.configure(state="normal")
+        btn_key, mode = payload
+        # 查询期间用户可能清掉了 DEM：交回统一裁决，别盲目恢复可用
+        self._sync_calc_btns()
         if value is not None:
-            self.vars[key].set(value)
+            self.vars["terr_geoid" if mode == "terrain" else "geoid"].set(value)
             where = {"osgb": "模型原点", "shp": "SHP 中心", "terrain": "DEM 中心"}.get(mode, mode)
             self.status_var.set(f"已按{where}查 EGM2008：建议偏移 {value}")
         else:

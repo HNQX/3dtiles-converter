@@ -160,6 +160,26 @@ class DesktopGuiTests(unittest.TestCase):
         if os.name == "nt":
             self.assertEqual(self.gui.CREATE_NO_WINDOW, 0x08000000)
 
+    def test_calc_geoid_btn_follows_dem(self):
+        """没选 DEM 时「自动计算」禁用，选了才可用（OSGB 页不依赖 DEM，始终可用）。"""
+        self.app.vars["dem"].set("")
+        self.app.root.update()
+        self.assertEqual(str(self.app._btns["geoid_shp"][0]["state"]), "disabled")
+        self.assertEqual(str(self.app._btns["geoid_terr"][0]["state"]), "disabled")
+        self.assertEqual(str(self.app._btns["geoid_osgb"][0]["state"]), "normal")
+        self.app.vars["dem"].set(self.dummy_dem)
+        self.app.root.update()
+        self.assertEqual(str(self.app._btns["geoid_shp"][0]["state"]), "normal")
+        self.app.vars["terrain_dem"].set(self.dummy_dem)
+        self.app.root.update()
+        self.assertEqual(str(self.app._btns["geoid_terr"][0]["state"]), "normal")
+        self.app.vars["dem"].set("")
+        self.app.root.update()
+        self.assertEqual(str(self.app._btns["geoid_shp"][0]["state"]), "disabled")
+        # 清理：不影响其他测试
+        self.app.vars["terrain_dem"].set("")
+        self.app.root.update()
+
     def test_geoid_and_web_children_hidden(self):
         run_kw = {}
 
@@ -168,7 +188,7 @@ class DesktopGuiTests(unittest.TestCase):
             return mock.Mock(stdout=b"OFFSET=8.9\n", stderr=b"")
 
         with mock.patch.object(self.gui.subprocess, "run", side_effect=fake_run):
-            self.app._geoid_worker("geoid", "--shp", self.shp, "shp")
+            self.app._geoid_worker("geoid_shp", "--shp", self.shp, "shp")
         self.assertEqual(run_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
         popen_kw = {}
 
