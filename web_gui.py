@@ -292,6 +292,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
     <div class="field shp-only"><label>中间目录</label><input type="text" id="work"></div>
     <div class="field terrain-only hidden"><label>输入 DEM（GeoTIFF 完整路径）</label><input type="text" id="terrain_dem"><div class="hint">任意坐标系自动重投影，无需预先转 4326</div></div>
     <div class="field terrain-only hidden"><label>图层名</label><input type="text" id="terr_name" value="terrain"><div class="hint">layer.json 名称与 mbtiles 文件名</div></div>
+    <div class="field terrain-only hidden"><label>高程基准偏移(m)</label><input type="text" id="terr_geoid" placeholder="1985 基准 DEM 填，椭球高留空"><div class="hint">1985 高程基准 DEM 填 EGM2008 高程异常（与白膜贴地的偏移同值，楼与地形才对齐）；椭球高 DEM 留空。参考值：苏州约 +8.9，可用 geoid_offset.py --tif 查询</div></div>
     <div class="field terrain-only hidden"><label>输出格式</label><select id="terr_format">
       <option value="quantized-mesh">quantized-mesh（推荐，Cesium 标准）</option>
       <option value="heightmap">heightmap（旧格式，固定 65×65）</option>
@@ -352,7 +353,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 let seq=0, polling=null, cfg={}, locked=false, autoOut="", autoTif="";
 const TOOL_ARGS={shp:"--enable-lod --enable-simplify",osgb:"--enable-simplify"};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_geoid","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");

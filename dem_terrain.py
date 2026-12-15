@@ -786,6 +786,16 @@ def generate(args):
     res_m = dem.ground_resolution_m()
     print(f"CRS：{dem.crs.to_string()}，分辨率≈{res_m:.2f} m，"
           f"范围=({bounds[0]:.5f}, {bounds[1]:.5f}, {bounds[2]:.5f}, {bounds[3]:.5f})")
+    # Cesium 地形同样是椭球高：1985 高程基准的 DEM 必须加高程异常，否则地形比
+    # 白膜整体低一个 ζ（苏州市区约 8~9 m），楼看起来悬空。
+    h_off = float(getattr(args, "height_offset", 0.0) or 0.0)
+    if h_off:
+        print(f"高程基准偏移 {h_off:+.2f} m（1985 高程基准 -> 椭球高，须与白膜贴地同值）")
+    # Cesium 地形同样是椭球高：1985 高程基准的 DEM 必须加高程异常，否则地形比
+    # 白膜／影像整体低一个 ζ（苏州市区约 8~9 m），楼看起来悬空。
+    h_off = float(getattr(args, "height_offset", 0.0) or 0.0)
+    if h_off:
+        print(f"高程基准偏移 {h_off:+.2f} m（1985 高程基准 -> 椭球高，须与白膜贴地同值）")
 
     lat_c = (bounds[1] + bounds[3]) / 2.0
     if args.max_zoom == "auto":
@@ -839,6 +849,8 @@ def generate(args):
         lons, lats = TilingScheme.grid_axes(rect, args.grid)
         ts = time.time()
         heights = sample(dem, lons, lats, method=args.method)
+        if h_off:
+            heights = heights + h_off  # NoData 填充已在原始值上做完，平移不影响填充逻辑
         t_read[0] += time.time() - ts
         if is_qm:
             data = encoder.tile_bytes(rect, heights)
@@ -874,7 +886,8 @@ def generate(args):
             json.dump(layer, f, indent=2, ensure_ascii=False)
         meta = {"format": args.format, "grid": args.grid, "method": args.method,
                 "gzip": bool(args.gzip), "maxzoom": max_zoom,
-                "bounds": list(bounds), "res_m": round(res_m, 3)}
+                "bounds": list(bounds), "res_m": round(res_m, 3),
+                "height_offset": h_off}
         with open(os.path.join(args.output, "meta.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2, ensure_ascii=False)
     if mb is not None:
@@ -940,6 +953,9 @@ def main():
                     help="NoData 处理，默认 smooth")
     ap.add_argument("--fill-value", type=float, default=0.0,
                     help="NoData=--nodata value 时的填充值")
+    ap.add_argument("--height-offset", type=float, default=0.0,
+                    help="高程整体平移(米)：1985 高程基准的 DEM 填 EGM2008 高程异常"
+                         "（与白膜贴地的 --geoid-offset 同值，楼与地形才对齐）；椭球高 DEM 留 0")
     ap.add_argument("--no-crop", action="store_true",
                     help="不裁剪到有效数据范围（默认裁掉四周 NoData）")
     ap.add_argument("--fill-base", type=int, default=3, metavar="N",

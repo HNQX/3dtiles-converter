@@ -273,6 +273,35 @@ class CliEndToEndTests(unittest.TestCase):
                                 str(rr["startX"]), f"{rr['startY']}.terrain"), "rb").read()
         self.assertEqual(len(buf), 65 * 65 * 2 + 1)
 
+    def test_height_offset_shifts_tiles(self):
+        """--height-offset：同名瓦片逐顶点比基准产物高一个常量（1985 基准 -> 椭球高）。"""
+        out0 = os.path.join(self.tmp.name, "off_base")
+        out8 = os.path.join(self.tmp.name, "off_893")
+        r0 = self._run(out0)
+        r8 = self._run(out8, "--height-offset", "8.93")
+        self.assertEqual(r0.returncode, 0)
+        self.assertEqual(r8.returncode, 0)
+        self.assertIn("高程基准偏移 +8.93".encode("utf-8"), r8.stdout)
+        meta = json.load(open(os.path.join(out8, "meta.json"), encoding="utf-8"))
+        self.assertAlmostEqual(meta["height_offset"], 8.93, places=3)
+        self.assertAlmostEqual(
+            json.load(open(os.path.join(out0, "meta.json"), encoding="utf-8"))["height_offset"],
+            0.0, places=3)
+        layer = json.load(open(os.path.join(out0, "layer.json"), encoding="utf-8"))
+        z = len(layer["available"]) - 1
+        rr = layer["available"][-1][0]
+        rel = os.path.join(str(z), str(rr["startX"]), f"{rr['startY']}.terrain")
+        d0 = decode_qm(open(os.path.join(out0, rel), "rb").read())
+        d8 = decode_qm(open(os.path.join(out8, rel), "rb").read())
+        # 量化网格不变，仅 min/max 平移：逐顶点高程差恒为偏移量
+        self.assertEqual(d8["nv"], d0["nv"])
+        self.assertAlmostEqual(d8["minh"], d0["minh"] + 8.93, places=2)
+        self.assertAlmostEqual(d8["maxh"], d0["maxh"] + 8.93, places=2)
+        hs0 = d0["minh"] + d0["h"] / 65535.0 * (d0["maxh"] - d0["minh"])
+        hs8 = d8["minh"] + d8["h"] / 65535.0 * (d8["maxh"] - d8["minh"])
+        self.assertTrue(np.allclose(hs8, hs0 + 8.93, atol=0.02),
+                        f"max diff={np.max(np.abs(hs8 - hs0 - 8.93))}")
+
     def test_mbtiles_cli(self):
         out = os.path.join(self.tmp.name, "out_mb")
         r = self._run(out, "--storage", "both")
@@ -351,6 +380,20 @@ class CommandBuildTests(unittest.TestCase):
         v6["terrain_dem"] = os.path.join(self.tmp.name, "nope.tif")
         _, err6 = task_spec.build_command(v6)
         self.assertIn("找不到输入 DEM", err6)
+
+    def test_geoid_offset_passthrough(self):
+        # 界面「高程基准偏移」-> --height-offset；非数字给出中文错误
+        args, err = task_spec.build_command(self._v(terr_geoid="8.93"))
+        self.assertIsNone(err)
+        self.assertIn("--height-offset", args)
+        self.assertEqual(args[args.index("--height-offset") + 1], "8.93")
+        self.assertIn("--height-offset", " ".join(args))
+        _, err8 = task_spec.build_command(self._v(terr_geoid="abc"))
+        self.assertIn("高程基准偏移", err8)
+        # 留空不传（默认 0，旧产物行为不变）
+        args0, err0 = task_spec.build_command(self._v())
+        self.assertIsNone(err0)
+        self.assertNotIn("--height-offset", args0)
 
     def test_count_terrain(self):
         self.assertEqual(task_spec.count_terrain(None), 0)

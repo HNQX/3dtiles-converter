@@ -81,6 +81,7 @@ FIELDS = {
     "grid": "12",
     # DEM → Cesium 地形（第四个页签）
     "terrain_dem": "",
+    "terr_geoid": "",
     "terr_name": "terrain",
     "terr_threads": "4",
     "terr_grid": "65",
@@ -416,6 +417,13 @@ def build_terrain_command(v, errors):
     nodata = text(v, "terr_nodata") or "smooth"
     if nodata not in ("smooth", "nearest", "value", "keep"):
         errors.append("NoData 处理只能是 smooth/nearest/value/keep")
+    h_off = None
+    geoid = text(v, "terr_geoid")
+    if geoid:
+        try:
+            h_off = float(geoid)
+        except ValueError:
+            errors.append("高程基准偏移必须是数字，例如 8.93")
     fill_base = text(v, "terr_fill_base") or "3"
     try:
         fill_base = int(fill_base)
@@ -438,6 +446,9 @@ def build_terrain_command(v, errors):
             "--grid", str(grid), "--format", fmt, "--storage", storage,
             "--method", method, "--max-zoom", maxzoom, "--threads", str(threads),
             "--nodata", nodata]
+    if h_off is not None:
+        # Cesium 地形是椭球高：1985 基准 DEM 必须加高程异常（与白膜贴地同值，楼与地形才对齐）
+        args += ["--height-offset", str(h_off)]
     if nodata == "value":
         args += ["--fill-value", fill]
     if fill_base != "3":

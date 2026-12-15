@@ -168,7 +168,7 @@ class DesktopGuiTests(unittest.TestCase):
             return mock.Mock(stdout=b"OFFSET=8.9\n", stderr=b"")
 
         with mock.patch.object(self.gui.subprocess, "run", side_effect=fake_run):
-            self.app._geoid_worker(False, self.shp)
+            self.app._geoid_worker("geoid", "--shp", self.shp, "shp")
         self.assertEqual(run_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
         popen_kw = {}
 

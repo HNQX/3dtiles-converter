@@ -128,6 +128,7 @@ class App:
             "tif_out": tk.StringVar(),
             "grid": tk.StringVar(value="12"),
             "terrain_dem": tk.StringVar(),
+            "terr_geoid": tk.StringVar(),
             "terr_name": tk.StringVar(value="terrain"),
             "terr_threads": tk.StringVar(value="4"),
             "terr_grid": tk.StringVar(value=TERRAIN_GRIDS[0][0]),
@@ -369,10 +370,14 @@ class App:
         self._row(basic, 1, "out", "输出目录", browse=self._pick_out)
         self._row(basic, 2, "terr_name", "图层名",
                   hint="layer.json 名称与 mbtiles 文件名")
+        self._row(basic, 3, "terr_geoid", "高程基准偏移(m)",
+                  browse=self._calc_geoid, btn_text="自动计算",
+                  hint="1985 高程基准 DEM 填 EGM2008 高程异常（按 DEM 中心查询），"
+                       "与白膜贴地的偏移同值楼与地形才对齐；椭球高 DEM 留空")
         hint = tk.StringVar(value="把 DEM GeoTIFF 切成 Cesium 可直接加载的 .terrain 地形瓦片；"
                                   "输出 layer.json + {z}/{x}/{y}.terrain，用 CesiumTerrainProvider 加载。"
                                   "任意坐标系自动重投影，无需预先转 4326。")
-        self._lbl(basic, 3, hint, wrap=580)
+        self._lbl(basic, 4, hint, wrap=580)
 
         adv = ttk.LabelFrame(page, text="生成参数（已选推荐值；右侧提示随 selections 显示当前项说明）",
                              padding=8)
@@ -799,8 +804,16 @@ class App:
             self.vars["bat"].set(p)
 
     def _calc_geoid(self):
-        osgb = self.var_mode.get() == "osgb"
-        src = self.vars["osgb" if osgb else "shp"].get().strip()
+        mode = self.var_mode.get()
+        if mode == "terrain":
+            key, flag = "terr_geoid", "--tif"
+            src = self.vars["terrain_dem"].get().strip()
+        elif mode == "osgb":
+            key, flag = "geoid", "--osgb"
+            src = self.vars["osgb"].get().strip()
+        else:
+            key, flag = "geoid", "--shp"
+            src = self.vars["shp"].get().strip()
         if not src or not os.path.exists(src):
             messagebox.showinfo("自动计算", "请先选择输入数据，再点「自动计算」", parent=self.root)
             return
@@ -808,15 +821,14 @@ class App:
             messagebox.showerror("自动计算", f"找不到 {GEOID_TOOL}", parent=self.root)
             return
         self.status_var.set("正在查 EGM2008 高程异常…")
-        for btn in self._btns.get("geoid", []):
+        for btn in self._btns.get(key, []):
             btn.configure(state="disabled")
         # 查询可能要几十秒，放进工作线程，结果经日志队列回 Tk 主线程，不阻塞窗口
-        threading.Thread(target=self._geoid_worker, args=(osgb, src), daemon=True).start()
+        threading.Thread(target=self._geoid_worker, args=(key, flag, src, mode), daemon=True).start()
 
-    def _geoid_worker(self, osgb, src):
+    def _geoid_worker(self, key, flag, src, mode):
         try:
-            r = subprocess.run([sys.executable, "-u", GEOID_TOOL,
-                                "--osgb" if osgb else "--shp", src],
+            r = subprocess.run([sys.executable, "-u", GEOID_TOOL, flag, src],
                                capture_output=True, timeout=120, cwd=BASE,
                                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                                creationflags=CREATE_NO_WINDOW)
@@ -825,20 +837,21 @@ class App:
             for line in out.splitlines():
                 if line.startswith("OFFSET="):
                     value = line.split("=", 1)[1].strip()
-            self.log_q.put(("geoid", value, out, osgb))
+            self.log_q.put(("geoid", value, out, (key, mode)))
         except subprocess.TimeoutExpired:
-            self.log_q.put(("geoid", None, "查询超时（120 秒）", osgb))
+            self.log_q.put(("geoid", None, "查询超时（120 秒）", (key, mode)))
         except Exception as exc:
-            self.log_q.put(("geoid", None, f"{type(exc).__name__}: {exc}", osgb))
+            self.log_q.put(("geoid", None, f"{type(exc).__name__}: {exc}", (key, mode)))
 
-    def _geoid_done(self, value, out, osgb):
+    def _geoid_done(self, value, out, payload):
+        key, mode = payload
         if self.done:
-            for btn in self._btns.get("geoid", []):
+            for btn in self._btns.get(key, []):
                 btn.configure(state="normal")
         if value is not None:
-            self.vars["geoid"].set(value)
-            self.status_var.set(f"已按{'模型原点' if osgb else 'SHP 中心'}查 EGM2008："
-                                f"建议偏移 {value}")
+            self.vars[key].set(value)
+            where = {"osgb": "模型原点", "shp": "SHP 中心", "terrain": "DEM 中心"}.get(mode, mode)
+            self.status_var.set(f"已按{where}查 EGM2008：建议偏移 {value}")
         else:
             self.status_var.set("就绪")
             messagebox.showerror("自动计算", "查询失败，输出：\n" + out[-800:], parent=self.root)
