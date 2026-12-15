@@ -516,8 +516,14 @@ def apply_ge_scale(out_dir, factor, quiet=False):
                 json.dump(ts, fh)
             n += 1
     if not quiet:
-        print(f"已把 {n} 个 tileset.json 的 geometricError 调整为原来的 {factor:.3g} 倍："
-              f"远处也能开始加载（可用 --ge-scale 1 关掉）")
+        # 应用后重新取「无 content 节点」的最小 GE，它决定了用户能感知的可见距离：
+        # 打印结果（多少公里开始出图）而不是 ×64 这种内部系数
+        mi = _min_empty_ge(out_dir)
+        if mi:
+            km = mi * M_PER_GE / 1000.0
+            print(f"显示距离已标定：相机进入数据约 {km:g} km 范围开始出现瓦片")
+        else:
+            print(f"已调整 {n} 个 tileset.json 的显示距离")
     return n
 
 
@@ -891,7 +897,6 @@ def _finish_ge(args, out_dir):
     """
     if getattr(args, "visible_km", 0) > 0:
         factor = ge_scale_for_distance(out_dir, args.visible_km * 1000.0)
-        print(f"目标：{args.visible_km:g} km 内开始出瓦片（geometricError ×{factor:.2f}）")
     else:
         factor = args.ge_scale if args.ge_scale > 0 else auto_ge_scale(out_dir)
     # factor 就是「乘到 geometricError 上的系数」，直接应用；
