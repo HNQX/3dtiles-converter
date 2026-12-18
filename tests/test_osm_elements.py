@@ -13,7 +13,7 @@ from pyproj import Transformer
 from shapely.geometry import LineString, Point, box, shape
 
 import osm_city_scene as scene
-from osm_scene_elements import COLORS, ROAD_COLORS, _append_facility, _append_road, _facility_radius, _height, build_elements
+from osm_scene_elements import COLORS, ROAD_COLORS, _append_facility, _append_profile_solid, _append_road, _road_junction_masks, _facility_radius, _height, build_elements
 
 
 def sample_pbf(path, elements=True, building=False):
@@ -93,17 +93,255 @@ def read_mesh(path):
     return document, positions, normals, accessor(primitive["indices"]).reshape(-1, 3), accessor(attributes["COLOR_0"])
 
 
+def read_road_surfaces(output, project, highway):
+    surfaces = []
+    expected_color = ((np.asarray(ROAD_COLORS[highway]) + .055) / 1.055) ** 2.4
+    geodetic = Transformer.from_crs(4978, 4979, always_xy=True)
+    for tile in output.glob("road_*.b3dm"):
+        _, positions, _, triangles, colors = read_mesh(tile)
+        face_normals = np.cross(positions[triangles[:, 1]] - positions[triangles[:, 0]],
+                                positions[triangles[:, 2]] - positions[triangles[:, 0]])
+        centers = positions[triangles].mean(axis=1)
+        upward = np.sum(face_normals * centers, axis=1) > (
+            0.5 * np.linalg.norm(face_normals, axis=1) * np.linalg.norm(centers, axis=1))
+        road = np.all(np.isclose(colors, expected_color, atol=1e-7), axis=1)
+        indices = np.unique(triangles[upward & road[triangles].all(axis=1)])
+        longitude, latitude, altitude = geodetic.transform(*positions[indices].T)
+        x, y = project.transform(longitude, latitude)
+        surfaces.extend(zip(x, y, altitude))
+    return np.asarray(surfaces)
+
+
 class OSMElementsTests(unittest.TestCase):
+    def test_junction_masks_clear_crossing_markings_and_keep_continuations(self):
+        horizontal = LineString([(-40, 0), (0, 0), (40, 0)])
+        vertical = LineString([(0, -40), (0, 0), (0, 40)])
+        tags = {"highway": "secondary", "lanes": "2", "width": "8"}
+
+        def feature(line, source, height=0.025, extra_tags=None):
+            return ("road", line.buffer(4), height, source, None,
+                    {**tags, **(extra_tags or {})}, line, None)
+
+        features = [feature(horizontal, "way/1"), feature(vertical, "way/2")]
+        records = {"way/1": ([1, 2, 3], [0, 40, 80], False),
+                   "way/2": ([4, 2, 5], [0, 40, 80], False)}
+        masks = _road_junction_masks(features, records)
+        self.assertEqual(set(masks), {0, 1})
+        vertices, triangles, colors = [], [], []
+        _append_road(vertices, triangles, horizontal, horizontal.buffer(4),
+                     0.025, tags, colors, marking_mask=masks[0])
+        marked = np.asarray(vertices)[np.all(np.isclose(colors, (0.91, 0.90, 0.78)), axis=1)]
+        self.assertGreater(len(marked), 0)
+        self.assertTrue(all(not masks[0].buffer(-0.001).contains(Point(x, y))
+                            for x, y, _ in marked))
+        self.assertEqual(len(vertices), len(colors))
+        self.assertTrue(np.isfinite(vertices).all())
+
+        # An elevated crossing and a pair of continuing ways keep their markings.
+        features[1] = feature(vertical, "way/2", 5.0, {"layer": "1", "bridge": "yes"})
+        self.assertEqual(_road_junction_masks(features, records), {})
+        left = LineString([(-40, 0), (0, 0)])
+        right = LineString([(0, 0), (40, 0)])
+        continuation = [feature(left, "way/1"), feature(right, "way/2")]
+        records = {"way/1": ([1, 2], [0, 40], False),
+                   "way/2": ([2, 3], [0, 40], False)}
+        self.assertEqual(_road_junction_masks(continuation, records), {})
+
+    def test_bridge_profile_segments_smoothly_across_deck(self):
+        from osm_scene_elements import _profile_segments, _profile_value
+
+        centerline = LineString([(0, 0), (100, 0)])
+        profile = (True, True, 35.0, 0.15, 8.0)
+        polygon = box(-8, -4, 108, 4)
+        vertices, triangles, colors = [], [], []
+        _append_profile_solid(vertices, triangles, polygon, centerline, profile, colors, (0.3, 0.3, 0.3))
+
+        self.assertGreater(len(triangles), 20)
+        self.assertEqual(len(vertices), len(colors))
+        ramp_samples = [_profile_value(centerline, (x, 0), profile) for x in (0, 5, 15, 25, 35, 50, 65, 75, 85, 95, 100)]
+        self.assertAlmostEqual(ramp_samples[0], 0.15)
+        self.assertAlmostEqual(ramp_samples[4], 8.0)
+        self.assertGreater(ramp_samples[2], ramp_samples[1])
+        self.assertGreater(ramp_samples[3], ramp_samples[2])
+        self.assertAlmostEqual(ramp_samples[5], 8.0)
+        self.assertGreater(ramp_samples[8], ramp_samples[9])
+        self.assertAlmostEqual(ramp_samples[-1], 0.15)
+        segments = _profile_segments(polygon, centerline, profile)
+        self.assertGreater(len(segments), 10)
+
+    def test_profile_subdivision_preserves_curves_holes_and_disconnected_parts(self):
+        from shapely.geometry import MultiPolygon, Polygon
+        from shapely.ops import unary_union
+        from osm_scene_elements import _profile_segments
+
+        centerline = LineString([(0, 0), (40, 0), (40, 45), (10, 45)])
+        curved = centerline.buffer(4)
+        with_hole = box(-8, -6, 108, 6).difference(box(20, -2, 30, 2))
+        disconnected = MultiPolygon([box(-8, -4, 25, 4), box(55, -4, 108, 4)])
+        for footprint, line in ((curved, centerline),
+                                (with_hole, LineString([(0, 0), (100, 0)])),
+                                (disconnected, LineString([(0, 0), (100, 0)]))):
+            with self.subTest(geometry=footprint.geom_type, holes=footprint.area):
+                profile = (True, True, 35.0, 0.15, 8.0)
+                parts = _profile_segments(footprint, line, profile)
+                self.assertTrue(all(isinstance(part, Polygon) and part.is_valid for part in parts))
+                self.assertAlmostEqual(sum(part.area for part in parts), footprint.area, places=6)
+                self.assertLess(unary_union(parts).symmetric_difference(footprint).area, 1e-7)
+                vertices, triangles, colors = [], [], []
+                _append_profile_solid(vertices, triangles, footprint, line, profile,
+                                      colors, (0.3, 0.3, 0.3))
+                self.assertEqual(len(vertices), len(colors))
+                self.assertTrue(np.isfinite(vertices).all())
+                surface_area = 0.0
+                for triangle in triangles:
+                    projected = Polygon([(vertices[index][0], vertices[index][1]) for index in triangle])
+                    self.assertLess(projected.difference(footprint).area, 1e-7)
+                    surface_area += projected.area
+                self.assertAlmostEqual(surface_area, footprint.area, places=6)
+
+    def test_bridge_profile_branch_targets_preserve_endpoint_in_any_order(self):
+        from osm_scene_elements import _profile_value
+
+        centerline = LineString([(0, 0), (50, 0)])
+        high_bridge = ((0.0, 50.0), (0.0, math.inf), 10.0, 250.0,
+                       ((5.0, 50.0), (2.0, 20.0)))
+        low_bridge = ((0.0, 50.0), (math.inf, 0.0), 5.0, 125.0,
+                      ((10.0, 50.0),))
+        for ramps in ([high_bridge, low_bridge], [low_bridge, high_bridge]):
+            profile = {"ground": 0.145, "ramps": ramps}
+            self.assertAlmostEqual(_profile_value(centerline, (0, 0), profile), 10.0)
+            self.assertAlmostEqual(_profile_value(centerline, (50, 0), profile), 5.0)
+
     def test_subway_station_depth_and_surface_entrance(self):
         for tags in ({"railway": "station", "station": "subway"},
-                     {"railway": "station", "layer": "-1"},
-                     {"building": "underground"}):
+                     {"railway": "station", "layer": "-1"}):
             with self.subTest(tags=tags):
-                self.assertIsNone(_height(tags, Counter()))
+                self.assertEqual(_height(tags, Counter()), -0.45)
+        self.assertIsNone(_height({"building": "underground"}, Counter()))
         self.assertIsNotNone(_height({"railway": "subway_entrance", "layer": "-1"},
                                     Counter()))
+        subway_stats = Counter()
+        self.assertEqual(_height({"railway": "subway", "tunnel": "yes", "layer": "-2"},
+                                 subway_stats), 0.15)
+        self.assertEqual(subway_stats["underground_subway_surface_projections"], 1)
         self.assertIsNotNone(_height({"railway": "station", "station": "subway",
                                       "location": "overground"}, Counter()))
+
+    def test_subway_route_relations_identify_station_interchanges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            pbf = base / "subway_stations.osm.pbf"
+            nodes = [
+                osmium.osm.mutable.Node(id=1, location=(120, 31),
+                    tags={"railway": "station", "station": "subway", "name": "Interchange"}),
+                osmium.osm.mutable.Node(id=2, location=(120.001, 31),
+                    tags={"railway": "station", "subway": "yes", "name": "Single route"}),
+                osmium.osm.mutable.Node(id=3, location=(120, 31.001),
+                    tags={"railway": "station", "name": "Railway station"}),
+                osmium.osm.mutable.Node(id=4, location=(119.9998, 31)),
+                osmium.osm.mutable.Node(id=5, location=(120.0002, 31)),
+                osmium.osm.mutable.Node(id=6, location=(120.0014, 31.0008)),
+                osmium.osm.mutable.Node(id=7, location=(120.0016, 31.0008)),
+                osmium.osm.mutable.Node(id=8, location=(120.0016, 31.001)),
+                osmium.osm.mutable.Node(id=9, location=(120.0014, 31.001)),
+            ]
+            ways = [
+                osmium.osm.mutable.Way(id=1, nodes=[4, 5],
+                    tags={"railway": "subway", "tunnel": "yes"}),
+                osmium.osm.mutable.Way(id=2, nodes=[6, 7, 8, 9, 6],
+                    tags={"railway": "station", "station": "subway", "area": "yes"}),
+            ]
+            relations = [
+                osmium.osm.mutable.Relation(id=1,
+                    tags={"type": "route", "route": "subway", "ref": "1"},
+                    members=[("n", 1, "stop"), ("n", 2, "stop")]),
+                osmium.osm.mutable.Relation(id=2,
+                    tags={"type": "route", "route": "subway", "ref": "2"},
+                    members=[("w", 1, "")]),
+                osmium.osm.mutable.Relation(id=3,
+                    tags={"type": "route", "route": "train", "ref": "Regional"},
+                    members=[("n", 2, "stop"), ("n", 3, "stop")]),
+            ]
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                for item in nodes:
+                    writer.add_node(item)
+                for item in ways:
+                    writer.add_way(item)
+                for item in relations:
+                    writer.add_relation(item)
+            output = base / "output"
+            build_elements(pbf, output, out_format="glb")
+            metadata = json.loads((output / "element_metadata.geojson").read_text(encoding="utf-8"))
+            properties = {item["properties"]["source"]: item["properties"]
+                          for item in metadata["features"]}
+            for source, center, interchange in (("node/1", (120, 31), True),
+                                                ("node/2", (120.001, 31), False)):
+                with self.subTest(source=source):
+                    self.assertIs(properties[source]["subway_station"], True)
+                    self.assertIs(properties[source]["interchange"], interchange)
+                    np.testing.assert_allclose(properties[source]["station_center"], center,
+                                               rtol=0, atol=1e-8)
+            self.assertNotIn("subway_station", properties["node/3"])
+            self.assertNotIn("interchange", properties["node/3"])
+            materials = [material for tile in output.glob("transit_*.glb")
+                         for material in read_mesh(tile)[0]["materials"]]
+            transparent = [material for material in materials
+                           if material.get("alphaMode", "OPAQUE") == "BLEND"]
+            alphas = {material.get("pbrMetallicRoughness", {}).get(
+                "baseColorFactor", [1, 1, 1, 1])[3] for material in transparent}
+            self.assertIn(0.38, alphas)
+            self.assertIn(0.9, alphas)
+
+    def test_subway_station_area_inherits_linked_node_classification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            pbf = base / "leqiao_station.osm.pbf"
+            nodes = [
+                osmium.osm.mutable.Node(id=1, location=(120.6181, 31.3085),
+                    tags={"railway": "station", "station": "subway", "subway": "yes",
+                          "name": "乐桥", "wikidata": "Q4391757"}),
+                osmium.osm.mutable.Node(id=2, location=(120.6179, 31.3084)),
+                osmium.osm.mutable.Node(id=3, location=(120.6183, 31.3084)),
+                osmium.osm.mutable.Node(id=4, location=(120.6183, 31.3086)),
+                osmium.osm.mutable.Node(id=5, location=(120.6179, 31.3086)),
+                osmium.osm.mutable.Node(id=6, location=(120.6190, 31.3085),
+                    tags={"railway": "station", "name": "Generic station"}),
+                osmium.osm.mutable.Node(id=7, location=(120.6191, 31.3084)),
+                osmium.osm.mutable.Node(id=8, location=(120.6193, 31.3084)),
+                osmium.osm.mutable.Node(id=9, location=(120.6193, 31.3086)),
+                osmium.osm.mutable.Node(id=10, location=(120.6191, 31.3086)),
+            ]
+            ways = [
+                osmium.osm.mutable.Way(id=541644147, nodes=[2, 3, 4, 5, 2],
+                    tags={"area": "yes", "name": "乐桥", "railway": "station",
+                          "public_transport": "station", "wikidata": "Q4391757"}),
+                osmium.osm.mutable.Way(id=541644148, nodes=[7, 8, 9, 10, 7],
+                    tags={"area": "yes", "name": "Generic station", "railway": "station",
+                          "public_transport": "station"}),
+            ]
+            for offset, surface_tags in enumerate((
+                    {"location": "surface"}, {"location": "overground"},
+                    {"location": "elevated"}, {"layer": "0"}, {"layer": "1"}), start=2):
+                ways.append(osmium.osm.mutable.Way(
+                    id=541644147 + offset, nodes=[2, 3, 4, 5, 2],
+                    tags={**dict(ways[0].tags), **surface_tags}))
+            ways.append(osmium.osm.mutable.Way(
+                id=541644154, nodes=[7, 8, 9, 10, 7], tags=dict(ways[0].tags)))
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                for item in nodes:
+                    writer.add_node(item)
+                for item in ways:
+                    writer.add_way(item)
+            output = base / "output"
+            build_elements(pbf, output, out_format="glb")
+            metadata = json.loads((output / "element_metadata.geojson").read_text(encoding="utf-8"))
+            properties = {item["properties"]["source"]: item["properties"]
+                          for item in metadata["features"]}
+            self.assertTrue(properties["way/541644147"]["subway_station"])
+            self.assertEqual(properties["way/541644147"]["height_m"], -0.45)
+            self.assertNotIn("subway_station", properties["way/541644148"])
+            for source_id in range(541644149, 541644155):
+                self.assertNotIn("subway_station", properties[f"way/{source_id}"])
 
     def test_road_markings_with_split_offset_lines(self):
         centerline = LineString([(0, 0), (80, 0)])
@@ -127,6 +365,41 @@ class OSMElementsTests(unittest.TestCase):
                     for start, end in ((3, 6), (48, 51)):
                         self.assertTrue(any(start <= x <= end and 2.8 < y < 3.2
                                             for x, y, z in markings))
+
+    def test_road_marking_width_matches_lane_derived_footprint(self):
+        centerline = LineString([(0, 0), (80, 0)])
+        vertices, triangles, colors = [], [], []
+        top = _append_road(vertices, triangles, centerline, box(0, -6.4, 80, 6.4),
+                           0.15, {"highway": "primary", "lanes": "4"}, colors)
+        marking_y = [y for x, y, z in vertices if z > top]
+        self.assertAlmostEqual(max(marking_y), 6.25)
+        self.assertAlmostEqual(min(marking_y), -6.25)
+        self.assertTrue(any(3.1 < y < 3.3 for y in marking_y))
+
+    def test_oneway_lane_dividers_have_gaps(self):
+        from shapely.geometry import Polygon
+        from shapely.ops import unary_union
+
+        centerline = LineString([(0, 0), (80, 0)])
+        for tags, dashed in (
+            ({"highway": "primary", "oneway": "yes"}, True),
+            ({"highway": "primary", "oneway": "-1"}, True),
+            ({"highway": "motorway"}, True),
+            ({"highway": "primary", "junction": "roundabout"}, True),
+            ({"highway": "primary_link", "oneway": "no"}, False),
+        ):
+            with self.subTest(tags=tags):
+                vertices, triangles, colors = [], [], []
+                top = _append_road(vertices, triangles, centerline, box(0, -3.2, 80, 3.2),
+                                   0.15, dict(tags, lanes="2"), colors)
+                markings = unary_union([
+                    Polygon([vertices[index][:2] for index in triangle])
+                    for triangle in triangles
+                    if all(vertices[index][2] > top for index in triangle)
+                ])
+                sample_y = 0 if dashed else 0.09
+                self.assertTrue(markings.covers(Point(4, sample_y)))
+                self.assertEqual(markings.covers(Point(10, sample_y)), not dashed)
 
     def test_positive_layer_requires_explicit_elevation(self):
         stats = {}
@@ -278,12 +551,13 @@ class OSMElementsTests(unittest.TestCase):
                     self.assertEqual(clipped["boundary_points_omitted"], 1)
                     west, _ = inverse.transform(radius * 0.9, 0)
                     building = box(west, 30.9999, 120.0001, 31.0001)
-                    occluded = build_elements(pbf, base / f"occluded_{index}", building_footprints=[building])
+                    occluded = build_elements(pbf, base / f"occluded_{index}", building_footprints=[box(119.9992, 30.9992, 119.9993, 30.9993), building])
                     self.assertEqual(occluded["features"], 0)
                     self.assertEqual(occluded["building_occluded_points"], 1)
                     west, _ = inverse.transform(radius * 1.1, 0)
                     clear = build_elements(pbf, base / f"clear_{index}",
-                                           building_footprints=[box(west, 30.9999, 120.0001, 31.0001)])
+                                           building_footprints=[box(west, 30.9999, 120.0001, 31.0001),
+                                                                box(119.9992, 30.9992, 119.9993, 30.9993)])
                     self.assertEqual(clear["category_counts"], {"facility": 1})
 
     def test_rail_and_extended_categories_clipping_and_metadata(self):
@@ -326,29 +600,188 @@ class OSMElementsTests(unittest.TestCase):
                 with self.subTest(out_format=out_format):
                     output = base / out_format
                     report = build_elements(pbf, output, clip, out_format=out_format,
-                                            building_footprints=[building])
-                    self.assertEqual(report["category_counts"], {"transit": 3, "sport": 2, "rail": 1, "parking": 1})
-                    self.assertEqual(report["underground_segments_omitted"], 2)
+                                            building_footprints=[box(119.9992, 30.9992, 119.9993, 30.9993), building])
+                    self.assertEqual(report["category_counts"], {"transit": 3, "sport": 2, "rail": 2, "parking": 1})
+                    self.assertEqual(report["underground_segments_omitted"], 1)
                     self.assertEqual(report["point_sport_models_estimated"], 1)
                     metadata = json.loads((output / "element_metadata.geojson").read_text())["features"]
-                    rail = next(item for item in metadata if item["properties"]["category"] == "rail")
+                    rail = next(item for item in metadata if item["properties"]["category"] == "rail"
+                                and item["properties"].get("bridge") == "yes")
                     self.assertEqual(rail["properties"]["railway"], "rail")
                     self.assertEqual(rail["properties"]["bridge"], "yes")
                     self.assertGreater(rail["properties"]["height_m"], 8.5)
+                    subway = next(item for item in metadata
+                                  if item["properties"]["category"] == "rail"
+                                  and item["properties"].get("railway") == "subway")
+                    self.assertLess(subway["properties"]["height_m"], 1.0)
                     for item in metadata:
                         self.assertTrue(clip.buffer(1e-8).covers(shape(item["geometry"])))
                         self.assertLess(shape(item["geometry"]).intersection(building).area, 1e-15)
+                    elevated_vertices = 0
+                    subway_vertices = 0
                     for tile in output.glob("rail_*." + out_format):
-                        _, positions, _, triangles, colors = read_mesh(tile)
-                        self.assertGreater(len(triangles), 100)
-                        self.assertGreater(len(np.unique(colors, axis=0)), 3)
+                        document, positions, _, triangles, colors = read_mesh(tile)
                         longitude, latitude, altitude = Transformer.from_crs(4978, 4979, always_xy=True).transform(*positions.T)
-                        self.assertGreater(altitude.max(), 8.5)
-                        self.assertLess(altitude.min(), 0.3)
+                        elevated_vertices += int(np.count_nonzero((altitude > 8.5) &
+                            (np.abs(latitude - 31) < 0.00005)))
+                        subway_vertices += int(np.count_nonzero((altitude < 1.0) &
+                            (np.abs(latitude - 30.9998) < 0.00005)))
+                        if altitude.max() > 8.5:
+                            self.assertGreater(len(triangles), 100)
+                            self.assertGreater(len(np.unique(colors, axis=0)), 3)
+                            self.assertLess(altitude.min(), 0.3)
+                            sleeper_color = ((np.array((0.29, 0.21, 0.15)) + 0.055) / 1.055) ** 2.4
+                            self.assertTrue(np.any(np.all(np.isclose(colors[:, :3], sleeper_color, atol=1e-7), axis=1)))
+                        else:
+                            self.assertGreater(len(triangles), 0)
+                            self.assertLess(altitude.max(), 1.0)
+                            self.assertEqual(len(np.unique(colors, axis=0)), 2)
+                            expected_colors = [((np.array(color) + 0.055) / 1.055) ** 2.4
+                                               for color in ((85 / 255, 85 / 255, 1.0),
+                                                             (0.48, 0.72, 1.0))]
+                            for expected_color in expected_colors:
+                                self.assertTrue(np.any(np.all(np.isclose(
+                                    colors[:, :3], expected_color, atol=1e-7), axis=1)))
+                            if out_format == "glb":
+                                alphas = sorted(material.get("pbrMetallicRoughness", {}).get(
+                                    "baseColorFactor", [1, 1, 1, 1])[3]
+                                                for material in document["materials"])
+                                self.assertIn(0.16, alphas)
+                                self.assertIn("BLEND", {material.get("alphaMode", "OPAQUE")
+                                                         for material in document["materials"]})
                         self.assertTrue(np.all((longitude >= 119.999 - 1e-8) & (longitude <= 120.001 + 1e-8)))
                         self.assertTrue(np.all((latitude >= 30.999 - 1e-8) & (latitude <= 31.001 + 1e-8)))
                         self.assertFalse(any(building.buffer(-1e-8).contains(shape({"type": "Point", "coordinates": [x, y]}))
                                              for x, y in zip(longitude, latitude)))
+                    self.assertGreater(elevated_vertices, 20)
+                    self.assertGreater(subway_vertices, 20)
+
+    def test_bridge_approaches_propagate_across_short_road_segments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            pbf = base / "bridge_approaches.osm.pbf"
+            nodes = []
+            ways = []
+            project = Transformer.from_crs(4326,
+                "+proj=aeqd +lat_0=31 +lon_0=120 +datum=WGS84 +units=m", always_xy=True)
+            inverse = Transformer.from_crs(project.target_crs, 4326, always_xy=True)
+            node_ids = {}
+
+            def node(x, y):
+                key = (x, y)
+                if key not in node_ids:
+                    lon, lat = inverse.transform(x, y)
+                    ident = len(nodes) + 1
+                    nodes.append(osmium.osm.mutable.Node(id=ident, location=(lon, lat)))
+                    node_ids[key] = ident
+                return node_ids[key]
+
+            def way(points, tags):
+                ways.append(osmium.osm.mutable.Way(
+                    id=len(ways) + 1, nodes=[node(*point) for point in points], tags=tags))
+
+            bridge = {"highway": "primary", "bridge": "yes", "layer": "2"}
+            ground = {"highway": "residential"}
+            way([(-20, 0), (0, 0)], bridge)
+            way([(0, 0), (20, 0)], bridge)
+            for side in (-1, 1):
+                for distance in range(20, 260, 15):
+                    way([(side * distance, 0), (side * (distance + 15), 0)], ground)
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                for item in nodes:
+                    writer.add_node(item)
+                for item in ways:
+                    writer.add_way(item)
+
+            output = base / "elements"
+            report = build_elements(pbf, output, box(119.99, 30.99, 120.01, 31.01))
+            self.assertEqual(report["category_counts"]["road"], 34)
+            metadata = json.loads((output / "element_metadata.geojson").read_text())["features"]
+            bridge_metadata = [item for item in metadata
+                               if item["properties"].get("bridge") == "yes"]
+            self.assertEqual(len(bridge_metadata), 2)
+            bridge_heights = [item["properties"]["height_m"] for item in bridge_metadata]
+            self.assertAlmostEqual(bridge_heights[0], bridge_heights[1], delta=0.01)
+
+            deck = read_road_surfaces(output, project, "primary")
+            approaches = read_road_surfaces(output, project, "residential")
+            self.assertGreater(len(deck), 0)
+            self.assertGreater(len(approaches), 100)
+            self.assertLess(float(np.ptp(deck[:, 2])), 0.005)
+            deck_height = float(np.mean(deck[:, 2]))
+            self.assertGreater(deck_height, 8.0)
+            for side in (-1, 1):
+                previous_height = deck_height
+                for distance in range(20, 261, 15):
+                    nearby = approaches[np.abs(approaches[:, 0] - side * distance) < 0.02, 2]
+                    self.assertGreater(len(nearby), 0)
+                    self.assertLess(float(np.ptp(nearby)), 0.005)
+                    height = float(np.mean(nearby))
+                    self.assertLessEqual(height, previous_height + 0.005)
+                    if distance == 20:
+                        self.assertAlmostEqual(height, deck_height, delta=0.005)
+                    previous_height = height
+                self.assertLess(previous_height, 0.2)
+
+    def test_two_bridges_with_different_heights_joined_by_short_road(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            pbf = base / "unequal_bridges.osm.pbf"
+            nodes = []
+            ways = []
+            project = Transformer.from_crs(4326,
+                "+proj=aeqd +lat_0=31 +lon_0=120 +datum=WGS84 +units=m", always_xy=True)
+            inverse = Transformer.from_crs(project.target_crs, 4326, always_xy=True)
+            node_ids = {}
+
+            def node(x):
+                if x not in node_ids:
+                    lon, lat = inverse.transform(x, 0)
+                    ident = len(nodes) + 1
+                    nodes.append(osmium.osm.mutable.Node(id=ident, location=(lon, lat)))
+                    node_ids[x] = ident
+                return node_ids[x]
+
+            def way(points, tags):
+                ways.append(osmium.osm.mutable.Way(
+                    id=len(ways) + 1, nodes=[node(point) for point in points], tags=tags))
+
+            way([-30, -10], {"highway": "primary", "bridge": "yes", "layer": "1"})
+            way([10, 30], {"highway": "primary", "bridge": "yes", "layer": "2"})
+            way([-10, 0], {"highway": "residential"})
+            way([0, 10], {"highway": "residential"})
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                for item in nodes:
+                    writer.add_node(item)
+                for item in ways:
+                    writer.add_way(item)
+
+            output = base / "elements"
+            report = build_elements(pbf, output, box(119.99, 30.99, 120.01, 31.01))
+            self.assertEqual(report["category_counts"]["road"], 4)
+            metadata = json.loads((output / "element_metadata.geojson").read_text())["features"]
+            bridges = sorted((item for item in metadata if item["properties"].get("bridge") == "yes"),
+                             key=lambda item: item["properties"]["layer"])
+            self.assertEqual(len(bridges), 2)
+            self.assertLess(bridges[0]["properties"]["height_m"],
+                            bridges[1]["properties"]["height_m"])
+            deck = read_road_surfaces(output, project, "primary")
+            approaches = read_road_surfaces(output, project, "residential")
+            endpoint_heights = []
+            for endpoint in (-10, 10):
+                bridge_end = deck[np.abs(deck[:, 0] - endpoint) < 0.02, 2]
+                approach_end = approaches[np.abs(approaches[:, 0] - endpoint) < 0.02, 2]
+                self.assertGreater(len(bridge_end), 0)
+                self.assertGreater(len(approach_end), 0)
+                self.assertLess(float(np.ptp(approach_end)), 0.005)
+                self.assertAlmostEqual(float(np.mean(approach_end)),
+                                       float(np.mean(bridge_end)), delta=0.005)
+                endpoint_heights.append(float(np.mean(bridge_end)))
+            shared_end = approaches[np.abs(approaches[:, 0]) < 0.02, 2]
+            self.assertGreaterEqual(len(shared_end), 4)
+            self.assertLess(float(np.ptp(shared_end)), 0.005)
+            self.assertGreater(float(np.mean(shared_end)), endpoint_heights[0])
+            self.assertLess(float(np.mean(shared_end)), endpoint_heights[1])
 
     def test_no_clip_and_empty_input(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -377,6 +810,65 @@ class OSMElementsTests(unittest.TestCase):
                     self.assertEqual((output / "elements" / "tileset.json").is_file(), elements)
                     manifest = json.loads((output / "osm_scene_manifest.json").read_text())
                     self.assertTrue(manifest)
+
+
+    def test_subway_symbols_preserve_rail_sleepers_and_entrance_colors(self):
+        from osm_scene_elements import _append_rail
+
+        line = LineString([(0, 0), (10, 0), (20, 5)])
+        footprint = line.buffer(2, cap_style="flat")
+        meshes = {}
+        for railway in ("subway", "rail"):
+            vertices, triangles, colors = [], [], []
+            top = _append_rail(vertices, triangles, line, footprint, 0.16,
+                               {"railway": railway}, colors)
+            self.assertEqual(len(vertices), len(colors))
+            self.assertGreater(len(triangles), 0)
+            self.assertAlmostEqual(np.asarray(vertices)[:, 2].max(), top)
+            meshes[railway] = (vertices, triangles, colors)
+        subway_vertices, subway_triangles, subway_colors = meshes["subway"]
+        self.assertEqual(set(subway_colors), {(85 / 255, 85 / 255, 1.0), (0.48, 0.72, 1.0)})
+        road_vertices, road_triangles, road_colors = [], [], []
+        _append_road(road_vertices, road_triangles, line, footprint, 0.025,
+                     {"highway": "residential"}, road_colors)
+        road_top = max(vertex[2] for vertex in road_vertices)
+        self.assertGreater(min(vertex[2] for vertex in subway_vertices), 0)
+        self.assertLess(max(vertex[2] for vertex in subway_vertices), road_top)
+        from osm_scene_elements import _append_subway_station
+        station_vertices, station_triangles, station_colors = [], [], []
+        point_station = Point(0, 0)
+        _append_subway_station(station_vertices, station_triangles, point_station,
+                               station_colors)
+        self.assertEqual(station_vertices, [])
+        self.assertEqual(station_triangles, [])
+        self.assertEqual(station_colors, [])
+
+        footprint = box(-20, -8, 20, 8)
+        road = box(-2, -10, 2, 10)
+        station_vertices, station_triangles, station_colors = [], [], []
+        _append_subway_station(station_vertices, station_triangles, footprint,
+                               station_colors, [road])
+        self.assertLess(max(vertex[2] for vertex in station_vertices), 0)
+        self.assertEqual(len(station_vertices), len(station_colors))
+        self.assertGreater(len(station_triangles), 0)
+        self.assertAlmostEqual(max(vertex[2] for vertex in station_vertices), -0.44)
+        from shapely.ops import unary_union
+        clipped_station = footprint.difference(road)
+        self.assertEqual(clipped_station.intersection(road).area, 0)
+        self.assertEqual(footprint.area, 640)
+        self.assertLess(len(subway_triangles), len(meshes["rail"][1]))
+        self.assertIn((0.29, 0.21, 0.15), meshes["rail"][2])
+        self.assertIn((0.73, 0.77, 0.80), meshes["rail"][2])
+
+        for facility_type in ("subway_entrance", "station", "platform", "parking"):
+            vertices, triangles, colors = [], [], []
+            _append_facility(vertices, triangles, 0, 0, facility_type, colors)
+            if facility_type == "subway_entrance":
+                self.assertIn((0.95, 0.48, 0.08), colors)
+                self.assertNotIn((0.02, 0.35, 0.92), colors)
+                self.assertNotIn((0.30, 0.72, 0.80), colors)
+            else:
+                self.assertIn((0.02, 0.35, 0.92), colors)
 
 
 if __name__ == "__main__":

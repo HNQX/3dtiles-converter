@@ -149,7 +149,10 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
                 const label = document.createElement('label');
                 const toggle = document.createElement('input');
                 toggle.type = 'checkbox'; toggle.checked = true;
-                toggle.onchange = () => { item.show = toggle.checked; viewer.scene.requestRender(); };
+                toggle.onchange = () => {
+                    item.show = toggle.checked;
+                    viewer.scene.requestRender();
+                };
                 label.append(toggle, document.createTextNode(`${layer.name} (${layer.count})`));
                 const locate = document.createElement('button');
                 locate.textContent = '定位';
@@ -217,7 +220,10 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
             } catch (error) {
                 metadataError += ` · 属性文件 ${file} 加载失败 (${error.message})`;
             }
-        })).finally(() => { metadataLoaded = true; refreshLoading(); });
+        })).finally(() => {
+            metadataLoaded = true;
+            refreshLoading();
+        });
         function focusFeature(feature) {
             const points = [];
             const height = Number(feature.properties?.height_m || 0);
@@ -282,7 +288,7 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
                     const cartographic = Cesium.Cartographic.fromCartesian(position);
                     const x = Cesium.Math.toDegrees(cartographic.longitude), y = Cesium.Math.toDegrees(cartographic.latitude);
                     await metadataReady;
-                    const pickedPrimitive = picked?.primitive || picked;
+                    const pickedPrimitive = picked?.id?.properties ? null : (picked?.primitive || picked);
                     const pickedTileset = pickedPrimitive?.tileset || pickedPrimitive?._tileset;
                     const pickedLayer = layerTilesets.find(entry => entry.tileset === pickedTileset || entry.tileset === pickedPrimitive);
                     const visibleLayers = layers.filter(layer => layer.id !== 'scene' &&

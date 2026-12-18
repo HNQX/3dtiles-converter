@@ -1,6 +1,8 @@
 ﻿"""Build clipped non-building OSM geometry as per-category 3D Tiles."""
 from collections import Counter, defaultdict
+from functools import lru_cache
 import json
+import heapq
 import math
 import struct
 from pathlib import Path
@@ -8,9 +10,9 @@ from pathlib import Path
 import numpy as np
 import osmium
 from pyproj import CRS, Transformer
-from shapely import constrained_delaunay_triangles, from_wkb, get_parts, transform as transform_geometry
+from shapely import intersects, constrained_delaunay_triangles, from_wkb, get_parts, transform as transform_geometry, STRtree
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon, mapping, box
-from shapely.ops import substring, unary_union
+from shapely.ops import split, substring, unary_union
 
 from build_3dtiles import ecef
 from shp_tiles import _vertex_normals, write_b3dm, write_glb
@@ -23,6 +25,23 @@ COLORS = {
     "parking": (0.36, 0.38, 0.41),
     "tree": (0.17, 0.42, 0.18), "facility": (0.76, 0.62, 0.34),
 }
+SUBWAY_LINE = (85 / 255, 85 / 255, 1.0)
+SUBWAY_GLOW = (0.48, 0.72, 1.0)
+SUBWAY_BODY = (0.52, 0.86, 1.0)
+SUBWAY_OUTLINE = (0.0, 221 / 255, 1.0)
+SUBWAY_LEVEL = (0.55, 0.78, 1.0)
+SUBWAY_WHITE = (0.97, 0.99, 1.0)
+SUBWAY_MATERIALS = {SUBWAY_LINE: 1.0, SUBWAY_GLOW: 0.16,
+                    SUBWAY_BODY: 0.38, SUBWAY_OUTLINE: 0.9,
+                    SUBWAY_LEVEL: 0.22, SUBWAY_WHITE: 1.0}
+
+
+def _subway_station(tags):
+    return (_transit_type(tags) in {"station", "platform"}
+            and (tags.get("station") == "subway" or tags.get("subway") == "yes"
+                 or is_underground(tags)))
+
+
 ROAD_WIDTH = {"motorway": 12, "trunk": 9, "primary": 7, "secondary": 6,
               "tertiary": 5, "residential": 4, "service": 3, "footway": 1.5,
               "path": 1.2, "cycleway": 2.0, "track": 2.5}
@@ -143,6 +162,11 @@ def _height(tags, stats):
     layer = _number(tags.get("layer"))
     stats["bridge_height_estimates"] = stats.get("bridge_height_estimates", 0)
     if is_underground(tags):
+        if tags.get("railway") == "subway":
+            stats["underground_subway_surface_projections"] += 1
+            return 0.15
+        if _subway_station(tags):
+            return -0.45
         counter = ("below_ground_layer_segments_omitted" if layer is not None and layer < 0
                    else "underground_segments_omitted")
         stats[counter] += 1
@@ -244,6 +268,45 @@ def _attach_vertex_colors(path, colors):
     for primitive in document["meshes"][0]["primitives"]:
         primitive["attributes"]["COLOR_0"] = accessor
     blob.extend(color_data)
+    # Separate transparent subway surfaces from opaque geometry in mixed tiles.
+    styles = np.full(len(colors), -1, dtype=int)
+    palette = list(SUBWAY_MATERIALS)
+    for style, color in enumerate(palette):
+        styles[np.all(np.isclose(srgb, color, atol=1e-7), axis=1)] = style
+    primitives = []
+    for primitive in document["meshes"][0]["primitives"]:
+        index_accessor = document["accessors"][primitive["indices"]]
+        index_view = document["bufferViews"][index_accessor["bufferView"]]
+        index_offset = index_view.get("byteOffset", 0) + index_accessor.get("byteOffset", 0)
+        dtype = {5125: "<u4", 5123: "<u2", 5121: "u1"}[index_accessor["componentType"]]
+        faces = np.frombuffer(blob, dtype=dtype, count=index_accessor["count"],
+                              offset=index_offset).reshape(-1, 3).copy()
+        face_styles = styles[faces[:, 0]]
+        for style in np.unique(face_styles):
+            selected = faces[face_styles == style].astype("<u4").ravel()
+            blob.extend(b"\0" * (-len(blob) % 4))
+            index_view_id = len(document["bufferViews"])
+            document["bufferViews"].append({"buffer": 0, "byteOffset": len(blob),
+                                           "byteLength": selected.nbytes, "target": 34963})
+            blob.extend(selected.tobytes())
+            index_id = len(document["accessors"])
+            document["accessors"].append({"bufferView": index_view_id, "componentType": 5125,
+                                          "count": len(selected), "type": "SCALAR",
+                                          "min": [int(selected.min())], "max": [int(selected.max())]})
+            material_id = primitive.get("material", 0)
+            if style >= 0:
+                alpha = SUBWAY_MATERIALS[palette[style]]
+                material_id = len(document["materials"])
+                document["materials"].append({"name": "subway_" + str(style),
+                    "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, alpha],
+                                             "metallicFactor": 0, "roughnessFactor": 1},
+                    "alphaMode": "BLEND" if alpha < 1 else "OPAQUE", "doubleSided": True,
+                    "extensions": {"KHR_materials_unlit": {}}})
+                document.setdefault("extensionsUsed", [])
+                if "KHR_materials_unlit" not in document["extensionsUsed"]:
+                    document["extensionsUsed"].append("KHR_materials_unlit")
+            primitives.append({**primitive, "indices": index_id, "material": material_id})
+    document["meshes"][0]["primitives"] = primitives
     document["buffers"][0]["byteLength"] = len(blob)
     encoded = json.dumps(document, separators=(",", ":")).encode("utf-8")
     encoded += b" " * (-len(encoded) % 4)
@@ -284,43 +347,245 @@ def _append_solid(vertices, triangles, polygon, bottom, top, colors, color):
     colors.extend([color] * (len(vertices) - start))
 
 
-def _append_road(vertices, triangles, centerline, footprint, height, tags, colors):
+def _profile_value(centerline, point, profile):
+    distance = centerline.project(Point(point[0], point[1]))
+    if isinstance(profile, dict):
+        elevation = profile["ground"]
+        for offsets, node_distances, deck, ramp_length, targets in profile["ramps"]:
+            along = min(node_distance + abs(distance - offset)
+                        for offset, node_distance in zip(offsets, node_distances))
+            fraction = max(0.0, min(1.0, along / ramp_length))
+            smooth = fraction * fraction * (3.0 - 2.0 * fraction)
+            contribution = deck + (profile["ground"] - deck) * smooth
+            for target_deck, target_distance in targets:
+                fraction = max(0.0, min(1.0, along / target_distance))
+                smooth = fraction * fraction * (3.0 - 2.0 * fraction)
+                cap = deck + (target_deck - deck) * smooth
+                contribution = min(contribution, cap)
+            elevation = max(elevation, contribution)
+        return elevation
+    start_ramp, end_ramp, ramp_length, ground_height, deck_height = profile[:5]
+    approach = len(profile) > 5 and profile[5]
+    elevation = ground_height if approach else deck_height
+    if start_ramp and distance < ramp_length:
+        fraction = distance / ramp_length
+        smooth = fraction * fraction * (3.0 - 2.0 * fraction)
+        ramp_value = ground_height + (deck_height - ground_height) * smooth
+        elevation = (deck_height - (ramp_value - ground_height)) if approach else ramp_value
+    from_end = centerline.length - distance
+    if end_ramp and from_end < ramp_length:
+        fraction = from_end / ramp_length
+        smooth = fraction * fraction * (3.0 - 2.0 * fraction)
+        ramp_value = ground_height + (deck_height - ground_height) * smooth
+        end_elevation = (deck_height - (ramp_value - ground_height)) if approach else ramp_value
+        elevation = max(elevation, end_elevation) if approach else min(elevation, end_elevation)
+    return elevation
+
+
+def _profile_segments(polygon, centerline, profile, max_segment=2.0):
+    """Split changing ramps using balanced cuts and prune disjoint pieces."""
+    polygon = _polygonal(polygon)
+    pieces = [polygon] if isinstance(polygon, Polygon) else list(polygon.geoms)
+    length = centerline.length
+    intervals = []
+    if isinstance(profile, dict):
+        for offsets, node_distances, _deck, ramp_length, targets in profile["ramps"]:
+            for offset, node_distance in zip(offsets, node_distances):
+                if not math.isfinite(node_distance):
+                    continue
+                radius = max(0.0, ramp_length - node_distance)
+                intervals.append((max(0.0, offset - radius), min(length, offset + radius)))
+                for _target_deck, target_distance in targets:
+                    radius = max(0.0, target_distance - node_distance)
+                    intervals.append((max(0.0, offset - radius), min(length, offset + radius)))
+    else:
+        start_ramp, end_ramp, ramp_length, _, _ = profile[:5]
+        if start_ramp:
+            intervals.append((0.0, min(length, ramp_length)))
+        if end_ramp:
+            intervals.append((max(0.0, length - ramp_length), length))
+
+    if not intervals:
+        return pieces
+
+    merged_intervals = []
+    for start, end in sorted(intervals):
+        if merged_intervals and start <= merged_intervals[-1][1]:
+            merged_intervals[-1] = (merged_intervals[-1][0], max(end, merged_intervals[-1][1]))
+        else:
+            merged_intervals.append((start, end))
+
+    distances = sorted({value for start, end in merged_intervals
+                        for value in (start, end, *np.arange(start + max_segment, end, max_segment))
+                        if 0 < value < length})
+    cuts = []
+    cut_bounds = []
+    for distance in distances:
+        point = centerline.interpolate(distance)
+        before = centerline.interpolate(max(0.0, distance - 0.1))
+        after = centerline.interpolate(min(length, distance + 0.1))
+        dx, dy = after.x - before.x, after.y - before.y
+        tangent_length = math.hypot(dx, dy) or 1.0
+        normal_x, normal_y = -dy / tangent_length, dx / tangent_length
+        cut = LineString([(point.x - normal_x * 100000, point.y - normal_y * 100000),
+                          (point.x + normal_x * 100000, point.y + normal_y * 100000)])
+        cuts.append(cut)
+        cut_bounds.append(cut.bounds)
+
+    cut_bounds = np.asarray(cut_bounds, dtype=float).reshape(-1, 4)
+    cuts = np.asarray(cuts, dtype=object)
+    result = []
+    for part in pieces:
+        min_x, min_y, max_x, max_y = part.bounds
+        relevant = [index for index, bounds in enumerate(cut_bounds)
+                    if bounds[2] >= min_x and bounds[0] <= max_x
+                    and bounds[3] >= min_y and bounds[1] <= max_y]
+        pending = [(part, np.asarray(relevant, dtype=np.intp))]
+        while pending:
+            section, candidates = pending.pop()
+            if not len(candidates):
+                result.append(section)
+                continue
+            min_x, min_y, max_x, max_y = section.bounds
+            candidate_bounds = cut_bounds[candidates]
+            overlaps = ((candidate_bounds[:, 2] >= min_x) & (candidate_bounds[:, 0] <= max_x)
+                        & (candidate_bounds[:, 3] >= min_y) & (candidate_bounds[:, 1] <= max_y))
+            candidates = candidates[overlaps]
+            if not len(candidates):
+                result.append(section)
+                continue
+            candidate_cuts = cuts[candidates]
+            candidates = candidates[intersects(candidate_cuts, section)]
+            if not len(candidates):
+                result.append(section)
+                continue
+            middle = len(candidates) // 2
+            cut_index = candidates[middle]
+            remaining = np.delete(candidates, middle)
+            for fragment in split(section, cuts[cut_index]).geoms:
+                if isinstance(fragment, Polygon) and not fragment.is_empty:
+                    pending.append((fragment, remaining))
+    return result
+
+
+def _append_profile_solid(vertices, triangles, polygon, centerline, profile, colors, color, thickness=0.45):
+    """Triangulate ramp sections and extrude only their exterior boundary."""
+    polygon = _polygonal(polygon)
+    boundary = polygon.boundary
+
+    @lru_cache(maxsize=None)
+    def elevation(x, y):
+        return _profile_value(centerline, (x, y), profile)
+
+    start = len(vertices)
+    for part in _profile_segments(polygon, centerline, profile):
+        for coords in _triangles(part):
+            base = len(vertices)
+            vertices.extend((x, y, elevation(x, y)) for x, y in coords)
+            triangles.append((base, base + 1, base + 2))
+        for ring in (part.exterior, *part.interiors):
+            coords = list(ring.coords)
+            for a, b in zip(coords, coords[1:]):
+                if not boundary.covers(LineString([a, b])):
+                    continue
+                top_a = elevation(a[0], a[1])
+                top_b = elevation(b[0], b[1])
+                base = len(vertices)
+                vertices.extend([(a[0], a[1], max(0.0, top_a - thickness)),
+                                 (b[0], b[1], max(0.0, top_b - thickness)),
+                                 (b[0], b[1], top_b), (a[0], a[1], top_a)])
+                triangles.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
+    colors.extend([color] * (len(vertices) - start))
+
+
+
+def _road_junction_masks(features, road_records):
+    """Clear markings at shared-node junctions on the same road level."""
+    nodes = defaultdict(list)
+    for index, feature in enumerate(features):
+        kind, geometry, height, source, _, tags, centerline, profile = feature
+        if kind != "road" or source not in road_records:
+            continue
+        refs, offsets, _ = road_records[source]
+        lanes = _positive(tags.get("lanes"))
+        width = _positive(tags.get("width")) or (
+            lanes * 3.2 if lanes else ROAD_WIDTH.get(tags.get("highway"), 3.5))
+        for position, (ref, offset) in enumerate(zip(refs, offsets)):
+            point = centerline.interpolate(offset)
+            deck = (_profile_value(profile["line"], (point.x, point.y), profile["ends"])
+                    if profile else height + (0.28 if height > 1 else 0.12))
+            neighbors = set(refs[max(0, position - 1):position])
+            neighbors.update(refs[position + 1:position + 2])
+            nodes[(ref, tags.get("layer", "0"), round(deck * 2))].append(
+                (index, neighbors, point, width))
+    masks = defaultdict(list)
+    for entries in nodes.values():
+        neighbors = set().union(*(entry[1] for entry in entries))
+        if len(neighbors) < 3:
+            continue
+        radius = max(entry[3] for entry in entries) / math.sqrt(2) + 0.5
+        junction = entries[0][2].buffer(radius)
+        for index, _, _, _ in entries:
+            masks[index].append(junction)
+    return {index: unary_union(parts) for index, parts in masks.items()}
+
+
+def _append_road(vertices, triangles, centerline, footprint, height, tags, colors,
+                 profile=None, marking_mask=None):
     """Build a clipped road deck with metric lane markings and bridge supports."""
+    vertex_start = len(vertices)
     centerline = centerline.intersection(footprint.buffer(1.0))
     if centerline.geom_type != "LineString":
         tops = [_append_road(vertices, triangles, part,
                              footprint.intersection(part.buffer(ROAD_WIDTH.get(tags.get("highway"), 3.5))),
-                             height, tags, colors)
+                             height, tags, colors, profile, marking_mask)
                 for part in getattr(centerline, "geoms", ()) if part.geom_type == "LineString"]
         return max(tops, default=height)
 
     road_type = tags.get("highway", "road")
     surface = ROAD_COLORS.get(road_type, COLORS["road"])
     deck_top = height + (0.28 if height > 1 else 0.12)
-    _append_solid(vertices, triangles, footprint, 0.0,
-                  deck_top, colors, surface)
+    is_bridge = tags.get("bridge") not in (None, "no", "false", "0") or tags.get("location") in {"overground", "elevated"}
+    if profile:
+        _append_profile_solid(vertices, triangles, footprint, profile["line"], profile["ends"],
+                              colors, surface)
+    elif is_bridge:
+        _append_solid(vertices, triangles, footprint, max(0.0, deck_top - 0.45), deck_top,
+                      colors, surface)
+    else:
+        _append_solid(vertices, triangles, footprint, 0.0, deck_top, colors, surface)
 
+    if profile and len(vertices) > vertex_start:
+        deck_top = max(vertex[2] for vertex in vertices[vertex_start:])
     if road_type in {"footway", "path", "cycleway", "track", "pedestrian", "steps"}:
         return deck_top
 
-    lane_count = _positive(tags.get("lanes")) or (2 if road_type in {
+    tagged_lanes = _positive(tags.get("lanes"))
+    lane_count = tagged_lanes or (2 if road_type in {
         "motorway", "trunk", "primary", "secondary", "tertiary", "residential", "unclassified"
     } else 1)
-    width = _positive(tags.get("width")) or ROAD_WIDTH.get(road_type, 3.5)
+    width = _positive(tags.get("width")) or (
+        tagged_lanes * 3.2 if tagged_lanes else ROAD_WIDTH.get(road_type, 3.5))
     marking_color = (0.91, 0.90, 0.78)
     line_width = 0.12
     markings = []
-    single_direction = tags.get("oneway") in {"yes", "1", "true"} or road_type.endswith("_link")
+    oneway = tags.get("oneway")
+    single_direction = oneway in {"yes", "1", "true", "-1"} or (
+        oneway not in {"no", "0", "false"}
+        and (road_type == "motorway" or tags.get("junction") == "roundabout"))
     if lane_count >= 2 and width >= 5:
-        if not single_direction and road_type in {"motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link"}:
-            for offset in (-0.09, 0.09):
-                markings.append(centerline.offset_curve(offset).buffer(0.055, cap_style="flat"))
-        else:
-            markings.append(centerline.buffer(line_width, cap_style="flat"))
+        if not single_direction:
+            if road_type in {"motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link"}:
+                for offset in (-0.09, 0.09):
+                    markings.append(centerline.offset_curve(offset).buffer(0.055, cap_style="flat"))
+            else:
+                markings.append(centerline.buffer(line_width, cap_style="flat"))
 
-        if lane_count > 2 or road_type in {"motorway", "motorway_link", "trunk", "trunk_link"}:
+        if single_direction or lane_count > 2:
             for lane_index in range(1, int(lane_count)):
                 offset = -width / 2 + width * lane_index / lane_count
+                if not single_direction and abs(offset) < line_width:
+                    continue
                 lane_line = centerline.offset_curve(offset).intersection(footprint)
                 for part in get_parts(lane_line):
                     if not isinstance(part, LineString) or part.is_empty:
@@ -329,16 +594,30 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
                         dash = substring(part, distance, min(distance + 3.0, part.length))
                         markings.append(dash.buffer(0.075, cap_style="flat").intersection(footprint))
 
-
     edge_offset = max(0.15, width / 2 - 0.22)
     for offset in (-edge_offset, edge_offset):
         edge = centerline.offset_curve(offset).buffer(0.07, cap_style="flat").intersection(footprint)
         if not edge.is_empty:
             markings.append(edge)
     if markings:
-        marking_geometry = _polygonal(unary_union(markings).intersection(footprint))
+        marking_geometry = unary_union(markings).intersection(footprint)
+        if marking_mask is not None:
+            marking_geometry = marking_geometry.difference(marking_mask)
+        marking_geometry = _polygonal(marking_geometry)
         start = len(vertices)
-        _append_polygon(vertices, triangles, marking_geometry, deck_top + 0.012)
+        if profile:
+            @lru_cache(maxsize=None)
+            def marking_elevation(x, y):
+                return _profile_value(profile["line"], (x, y), profile["ends"]) + 0.012
+
+            for part in _profile_segments(marking_geometry, profile["line"], profile["ends"]):
+                for coords in _triangles(part):
+                    base = len(vertices)
+                    vertices.extend((x, y, marking_elevation(x, y))
+                                    for x, y in coords)
+                    triangles.append((base, base + 1, base + 2))
+        else:
+            _append_polygon(vertices, triangles, marking_geometry, deck_top + 0.012)
         colors.extend([marking_color] * (len(vertices) - start))
 
     if height > 1:
@@ -346,8 +625,11 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
             point = centerline.interpolate(distance)
             pier = point.buffer(0.65, quad_segs=5).intersection(footprint)
             if not pier.is_empty:
-                _append_solid(vertices, triangles, pier, 0.0, height - 0.28,
-                              colors, (0.57, 0.58, 0.56))
+                pier_top = (_profile_value(profile["line"], point.coords[0], profile["ends"]) - 0.28
+                            if profile else height - 0.28)
+                if pier_top > 0.15:
+                    _append_solid(vertices, triangles, pier, 0.0, pier_top,
+                                  colors, (0.57, 0.58, 0.56))
     return deck_top
 
 
@@ -358,13 +640,24 @@ def _append_rail(vertices, triangles, centerline, footprint, height, tags, color
                                 height, tags, colors)
                    for part in getattr(centerline, "geoms", ()) if part.geom_type == "LineString"]
         return max(heights, default=height)
+    if tags.get("railway") == "subway":
+        # Keep the schematic visible above the map surface and below road decks.
+        line_top = 0.09
+        ribbon = centerline.buffer(0.45, cap_style="flat", join_style="round").intersection(footprint)
+        glow = centerline.buffer(0.8, cap_style="flat", join_style="round").intersection(footprint).difference(ribbon)
+        start = len(vertices)
+        _append_polygon(vertices, triangles, glow, line_top - 0.02)
+        colors.extend([SUBWAY_GLOW] * (len(vertices) - start))
+        _append_solid(vertices, triangles, ribbon, line_top - 0.08, line_top, colors, SUBWAY_LINE)
+        return line_top
     bed_top = height + 0.25
     _append_solid(vertices, triangles, footprint, height, bed_top, colors, (0.43, 0.42, 0.39))
     gauge = (_positive(tags.get("gauge")) or 1435) / 1000
     gauge = min(2.5, max(0.5, gauge))
+    rail_color = (0.73, 0.77, 0.80)
     for offset in (-gauge / 2, gauge / 2):
         rail = centerline.offset_curve(offset).buffer(0.09, cap_style="flat").intersection(footprint)
-        _append_solid(vertices, triangles, rail, bed_top + 0.14, bed_top + 0.31, colors, (0.73, 0.77, 0.80))
+        _append_solid(vertices, triangles, rail, bed_top + 0.14, bed_top + 0.31, colors, rail_color)
     for distance in np.arange(0.5, centerline.length, 1.2):
         point = centerline.interpolate(distance)
         before = centerline.interpolate(max(0, distance - 0.1))
@@ -382,6 +675,27 @@ def _append_rail(vertices, triangles, centerline, footprint, height, tags, color
             pier = point.buffer(0.6, quad_segs=4).intersection(footprint)
             _append_solid(vertices, triangles, pier, 0.15, height - 0.65, colors, (0.62, 0.63, 0.61))
     return bed_top + 0.31
+
+
+def _append_subway_station(vertices, triangles, geometry, colors, surface_roads=()):
+    """Draw station geometry below ground, clipped away from surface roads."""
+    if isinstance(geometry, Point):
+        return -0.45
+
+    road_cover = unary_union(surface_roads) if surface_roads else None
+    footprint = geometry.difference(road_cover) if road_cover is not None else geometry
+    if footprint.is_empty:
+        return -0.45
+
+    _append_solid(vertices, triangles, footprint, -1.20, -0.45, colors, SUBWAY_BODY)
+    for elevation, width, color in ((-0.44, 0.12, SUBWAY_OUTLINE),
+                                     (-0.88, 0.05, SUBWAY_LEVEL),
+                                     (-0.66, 0.05, SUBWAY_LEVEL)):
+        border = footprint.boundary.buffer(width).intersection(footprint)
+        start = len(vertices)
+        _append_polygon(vertices, triangles, border, elevation)
+        colors.extend([color] * (len(vertices) - start))
+    return -0.45
 
 
 def _append_sport(vertices, triangles, geometry, height, colors):
@@ -508,7 +822,8 @@ def _append_facility(vertices, triangles, x, y, facility_type, colors=None, spor
         return 3.75
     if facility_type in {"station", "platform", "subway_entrance", "parking"}:
         box(0, 0, 0.15, 0.18, 0.18, 3.10, steel)
-        box(0, 0, 2.45, 1.35, 0.24, 0.85, blue)
+        sign_color = (0.95, 0.48, 0.08) if facility_type == "subway_entrance" else blue
+        box(0, 0, 2.45, 1.35, 0.24, 0.85, sign_color)
         # Raised white bars form a transport emblem or parking P.
         box(-0.35, 0, 2.56, 0.16, 0.28, 0.60, white)
         box(0, 0, 3.00, 0.68, 0.28, 0.16, white)
@@ -516,7 +831,7 @@ def _append_facility(vertices, triangles, x, y, facility_type, colors=None, spor
         box(0, 0, 2.73, 0.60, 0.28, 0.13, white)
         if facility_type == "subway_entrance":
             box(0, 1.1, 0.15, 3.8, 2.0, 0.18, steel)
-            box(0, 1.1, 2.40, 3.8, 2.0, 0.18, glass)
+            box(0, 1.1, 2.40, 3.8, 2.0, 0.18, sign_color)
             for dx in (-1.65, 1.65):
                 box(dx, 1.85, 0.15, 0.15, 0.15, 2.25, steel)
             for step in range(5):
@@ -576,14 +891,16 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     project = Transformer.from_crs(4326, crs, always_xy=True)
     inverse = Transformer.from_crs(crs, 4326, always_xy=True)
     metric_clip = _metric_geometry(clip_geometry, project)
-    if building_footprints:
-        buildings = unary_union([_polygonal(_metric_geometry(g, project)) for g in building_footprints])
-    else:
-        buildings = GeometryCollection()
+    building_geometries = [_polygonal(_metric_geometry(g, project)) for g in building_footprints or ()]
+    building_geometries = [geometry for geometry in building_geometries if not geometry.is_empty]
+    building_tree = STRtree(building_geometries) if building_geometries else None
     stats = Counter()
     features = []
+    road_records = {}
     factory = osmium.geom.WKBFactory()
     relation_ids = set()
+    subway_routes = defaultdict(set)
+    subway_station_nodes = {}
 
     class Handler(osmium.SimpleHandler):
         def _add(self, tags, geometry, source):
@@ -601,26 +918,43 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 geom = _feature_geometry(kind, geometry, tags, project, metric_clip, stats)
             if geom is None or geom.is_empty:
                 return
-            if buildings and not point_model:
-                geom = _polygonal(geom.difference(buildings))
-                if geom.is_empty:
-                    return
+            if building_tree is not None and not point_model and not _subway_station(tags) and (
+                    kind in {"green", "paved", "sport", "parking", "transit"}
+                    or (kind == "rail" and tags.get("railway") != "subway")):
+                nearby_buildings = building_tree.query(geom)
+                if len(nearby_buildings):
+                    local_buildings = unary_union([building_geometries[index] for index in nearby_buildings])
+                    geom = _polygonal(geom.difference(local_buildings))
+                    if geom.is_empty:
+                        return
             facility_type = (_facility_type(tags) if kind == "facility" else
                              _transit_type(tags) if kind == "transit" else kind if kind in {"parking", "sport"} else None)
             facility_buffer = _facility_radius(facility_type) if point_model and facility_type else 0
             if point_model and not metric_clip.covers(geom.buffer(1.4 if kind == "tree" else facility_buffer)):
                 stats["boundary_points_omitted"] += 1
                 return
-            if buildings and point_model and buildings.intersects(
-                    geom.buffer(1.4 if kind == "tree" else facility_buffer)):
-                stats["building_occluded_points"] += 1
-                return
+            if building_tree is not None and point_model and not _subway_station(tags):
+                point_footprint = geom.buffer(1.4 if kind == "tree" else facility_buffer)
+                nearby_buildings = building_tree.query(point_footprint)
+                if any(building_geometries[index].intersects(point_footprint)
+                       for index in nearby_buildings):
+                    stats["building_occluded_points"] += 1
+                    return
             if height == 0.15:
                 height = {"green": 0.04, "water": 0.06, "waterway": 0.06, "paved": 0.08, "road": 0.025, "rail": 0.16, "sport": 0.09, "parking": 0.10, "transit": 0.35}.get(kind, height)
+            if kind == "transit" and _subway_station(tags):
+                height = -0.45
             if point_model and kind == "sport":
                 stats["point_sport_models_estimated"] += 1
-            features.append((kind, geom, height, source, facility_type, tags, centerline))
+            features.append((kind, geom, height, source, facility_type, tags, centerline, None))
             stats[kind] += 1
+
+        def relation(self, relation):
+            tags = dict(relation.tags)
+            if tags.get("type") == "route" and tags.get("route") == "subway":
+                route = tags.get("ref") or tags.get("name") or str(relation.id)
+                for member in relation.members:
+                    subway_routes[f"{ {'n': 'node', 'w': 'way', 'r': 'relation'}.get(member.type, member.type)}/{member.ref}"].add(route)
 
         def way(self, way):
             if not all(node.location.valid() for node in way.nodes):
@@ -640,12 +974,27 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 return
             try:
                 geometry = from_wkb(factory.create_linestring(way))
-                self._add(tags, geometry, f"way/{way.id}")
+                source = f"way/{way.id}"
+                previous_count = len(features)
+                self._add(tags, geometry, source)
+                if kind == "road" and len(features) > previous_count:
+                    refs = [node.ref for node in way.nodes]
+                    centerline = features[-1][6]
+                    offsets = []
+                    for node in way.nodes:
+                        x, y = project.transform(node.location.lon, node.location.lat)
+                        offsets.append(centerline.project(Point(x, y)))
+                    bridge = tags.get("bridge") not in (None, "no", "false", "0") or tags.get("location") in {"overground", "elevated"}
+                    road_records[source] = (refs, offsets, bridge)
             except (RuntimeError, ValueError, TypeError):
                 stats["geometry_assembly_failures"] += 1
 
         def node(self, node):
             tags = dict(node.tags)
+            if (_subway_station(tags) and tags.get("wikidata")
+                    and node.location.valid()):
+                subway_station_nodes[tags["wikidata"]] = (
+                    tags.get("name"), Point(node.location.lon, node.location.lat))
             if not node.location.valid() or _kind(tags) not in {"tree", "facility", "transit", "sport", "parking"}:
                 return
             try:
@@ -667,6 +1016,14 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 if is_relation and source_id in relation_ids:
                     return
                 geometry = from_wkb(factory.create_multipolygon(area))
+                if (kind == "transit" and _transit_type(tags) == "station"
+                        and not _subway_station(tags)
+                        and tags.get("location") not in {"surface", "aboveground", "overground", "elevated"}
+                        and (_number(tags.get("layer")) is None or _number(tags.get("layer")) < 0)
+                        and tags.get("wikidata") in subway_station_nodes):
+                    linked_name, linked_point = subway_station_nodes[tags["wikidata"]]
+                    if tags.get("name") == linked_name and geometry.covers(linked_point):
+                        tags = {**tags, "station": "subway", "subway": "yes"}
                 if is_relation:
                     relation_ids.add(source_id)
                 self._add(tags, geometry, f"{'relation' if is_relation else 'way'}/{source_id}")
@@ -674,6 +1031,66 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 stats["geometry_assembly_failures"] += 1
 
     Handler().apply_file(str(pbf_path), locations=True, idx="flex_mem")
+    # Carry bridge approaches over the complete OSM road-node graph.
+    road_graph = defaultdict(list)
+    bridge_nodes = {}
+    road_features = {}
+    for index, feature in enumerate(features):
+        kind, geometry, height, source, facility_type, tags, centerline, _ = feature
+        if kind != "road" or source not in road_records:
+            continue
+        refs, offsets, bridge = road_records[source]
+        if bridge:
+            deck = height + (0.28 if height > 1 else 0.12)
+            for ref in refs:
+                bridge_nodes[ref] = max(bridge_nodes.get(ref, 0.0), deck)
+        else:
+            road_features[index] = (refs, offsets)
+            for start_ref, end_ref, start_offset, end_offset in zip(
+                    refs, refs[1:], offsets, offsets[1:]):
+                length = abs(end_offset - start_offset)
+                if length <= 0:
+                    continue
+                road_graph[start_ref].append((end_ref, length, index))
+                road_graph[end_ref].append((start_ref, length, index))
+    ramps = defaultdict(list)
+    for origin, deck in bridge_nodes.items():
+        ramp_length = max(35.0, (deck - 0.145) * 25.0)
+        distances = {origin: 0.0}
+        targets = {}
+        queue = [(0.0, origin)]
+        touched = set()
+        while queue:
+            distance, ref = heapq.heappop(queue)
+            if distance != distances[ref] or distance >= ramp_length:
+                continue
+            for other, length, index in road_graph[ref]:
+                touched.add(index)
+                candidate = distance + length
+                if other in bridge_nodes and other != origin:
+                    if candidate < ramp_length:
+                        targets[other] = min(targets.get(other, math.inf), candidate)
+                    continue
+                if candidate < distances.get(other, math.inf) and candidate < ramp_length:
+                    distances[other] = candidate
+                    heapq.heappush(queue, (candidate, other))
+        target_heights = tuple((bridge_nodes[ref], distance)
+                               for ref, distance in targets.items()
+                               if bridge_nodes[ref] != deck and distance > 0)
+        for index in touched:
+            refs, offsets = road_features[index]
+            reachable = [(offset, distances[ref]) for ref, offset in zip(refs, offsets)
+                         if ref in distances]
+            reachable_offsets, node_distances = zip(*reachable)
+            ramps[index].append((reachable_offsets, node_distances, deck,
+                                 ramp_length, target_heights))
+    for index, contributions in ramps.items():
+        feature = features[index]
+        features[index] = (*feature[:7], {
+            "line": feature[6],
+            "ends": {"ground": 0.145, "ramps": contributions},
+        })
+    junction_masks = _road_junction_masks(features, road_records)
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
     if not features:
@@ -683,11 +1100,15 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 "estimated_bridge_heights": stats["bridge_height_estimates"]}
 
     grouped = defaultdict(list)
-    for feature_index, (kind, geometry, _height_value, _source, _facility_type_value, _tags, _centerline) in enumerate(features):
+    for feature_index, (kind, geometry, _height_value, _source, _facility_type_value, _tags, _centerline, _profile) in enumerate(features):
         bounds = geometry.bounds
         key = (kind, math.floor(((bounds[0] + bounds[2]) / 2) / tile_size),
                math.floor(((bounds[1] + bounds[3]) / 2) / tile_size))
         grouped[key].append(feature_index)
+
+    road_features = [feature for feature in features if feature[0] == "road"]
+    road_geometries = [feature[1] for feature in road_features]
+    road_tree = STRtree(road_geometries) if road_geometries else None
 
     children = []
     category_children = defaultdict(list)
@@ -696,8 +1117,23 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     for (kind, _cell_x, _cell_y), indexes in sorted(grouped.items()):
         vertices, triangles, vertex_colors = [], [], []
         for feature_index in indexes:
-            feature_kind, geometry, height, source, facility_type, tags, centerline = features[feature_index]
-            if isinstance(geometry, Point):
+            feature_kind, geometry, height, source, facility_type, tags, centerline, profile = features[feature_index]
+            subway_station = feature_kind == "transit" and _subway_station(tags)
+            routes = set(subway_routes.get(source, ()))
+            if subway_station:
+                for candidate in features:
+                    if candidate[0] == "rail" and candidate[5].get("railway") == "subway" and candidate[1].distance(geometry) <= 12:
+                        routes.update(subway_routes.get(candidate[3], ()))
+            interchange = len(routes) > 1
+            if subway_station:
+                nearby_roads = []
+                if road_tree is not None and not isinstance(geometry, Point):
+                    road_indexes = road_tree.query(geometry, predicate="intersects")
+                    nearby_roads = [road_geometries[int(index)] for index in road_indexes]
+                rendered_geometry = (geometry.difference(unary_union(nearby_roads))
+                                     if nearby_roads else geometry)
+                height = _append_subway_station(vertices, triangles, rendered_geometry, vertex_colors)
+            elif isinstance(geometry, Point):
                 point = geometry.representative_point()
                 x, y = point.x, point.y
                 if feature_kind == "tree":
@@ -711,7 +1147,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             else:
                 rendered_geometry = geometry
                 if feature_kind == "road":
-                    height = _append_road(vertices, triangles, centerline, geometry, height, tags, vertex_colors)
+                    height = _append_road(vertices, triangles, centerline, geometry, height, tags,
+                                          vertex_colors, profile, junction_masks.get(feature_index))
                 elif feature_kind == "rail":
                     height = _append_rail(vertices, triangles, centerline, geometry, height, tags, vertex_colors)
                 elif feature_kind == "sport":
@@ -719,15 +1156,30 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 elif feature_kind == "parking":
                     _append_polygon(vertices, triangles, geometry, height)
                     vertex_colors.extend([COLORS["parking"]] * (len(vertices) - len(vertex_colors)))
-                    west, south, east, north = geometry.bounds
-                    lines = []
+                    rectangle = geometry.minimum_rotated_rectangle
+                    corners = list(rectangle.exterior.coords)[:4]
+                    edge_lengths = [math.hypot(corners[(i + 1) % 4][0] - corners[i][0],
+                                               corners[(i + 1) % 4][1] - corners[i][1])
+                                    for i in range(4)]
+                    axis_index = max(range(4), key=lambda i: edge_lengths[i])
+                    origin = corners[axis_index]
+                    next_corner = corners[(axis_index + 1) % 4]
+                    angle = math.atan2(next_corner[1] - origin[1], next_corner[0] - origin[0])
+                    cosine, sine = math.cos(angle), math.sin(angle)
+                    local = transform_geometry(geometry, lambda x, y: (
+                        x * cosine + y * sine, -x * sine + y * cosine), interleaved=False)
+                    west, south, east, north = local.bounds
                     for row in np.arange(south + 1, north, 11):
                         for column in np.arange(west + 1, east, 2.5):
-                            lines.append(LineString([(column, row), (column, row + 5)]).buffer(0.06))
-                    if lines:
-                        start = len(vertices)
-                        _append_polygon(vertices, triangles, unary_union(lines).intersection(geometry), height + 0.015)
-                        vertex_colors.extend([(0.93, 0.93, 0.86)] * (len(vertices) - start))
+                            marking = LineString([(column, row), (column, row + 5)]).buffer(0.06)
+                            marking = transform_geometry(marking, lambda x, y: (
+                                x * cosine - y * sine, x * sine + y * cosine), interleaved=False)
+                            marking = marking.intersection(geometry)
+                            if marking.is_empty:
+                                continue
+                            start = len(vertices)
+                            _append_polygon(vertices, triangles, marking, height + 0.015)
+                            vertex_colors.extend([(0.93, 0.93, 0.86)] * (len(vertices) - start))
                 elif feature_kind == "transit":
                     _append_solid(vertices, triangles, geometry, max(0.05, height - 0.3), height,
                                   vertex_colors, COLORS["transit"])
@@ -736,13 +1188,19 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             vertex_colors.extend([COLORS[kind]] * (len(vertices) - len(vertex_colors)))
             metadata_geom = _metric_geometry(rendered_geometry, inverse)
             source_type, source_id = source.split("/", 1)
+            properties = {"source": source, "source_type": source_type,
+                          "source_id": source_id, "category": feature_kind,
+                          **{key: tags[key] for key in ("name", "ref", "railway", "sport", "parking", "bridge", "layer", "gauge", "highway", "lanes", "width", "surface", "oneway", "maxspeed") if key in tags},
+                          **({"geometry_estimated": True} if feature_kind == "sport" and source.startswith("node/") else {}),
+                          **({"facility_type": facility_type} if facility_type else {}),
+                          "height_m": float(height)}
+            if subway_station:
+                station_point = geometry.representative_point()
+                station_lon, station_lat = inverse.transform(station_point.x, station_point.y)
+                properties.update({"subway_station": True, "interchange": interchange,
+                                   "station_center": [float(station_lon), float(station_lat)]})
             metadata_features.append({"type": "Feature", "geometry": mapping(metadata_geom),
-                                     "properties": {"source": source, "source_type": source_type,
-                                                    "source_id": source_id, "category": feature_kind,
-                                                     **{key: tags[key] for key in ("name", "ref", "railway", "sport", "parking", "bridge", "layer", "gauge", "highway", "lanes", "width", "surface", "oneway", "maxspeed") if key in tags},
-                                                     **({"geometry_estimated": True} if feature_kind == "sport" and source.startswith("node/") else {}),
-                                                    **({"facility_type": facility_type} if facility_type else {}),
-                                                    "height_m": float(height)}})
+                                      "properties": properties})
         if not triangles:
             continue
         positions_metric = np.asarray(vertices, dtype=np.float64)
