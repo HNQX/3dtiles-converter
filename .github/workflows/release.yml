@@ -31,7 +31,7 @@ jobs:
           Remove-Item -Recurse -Force "$target\Lib\idlelib" -ErrorAction SilentlyContinue
           & "$target\python.exe" -c "import tkinter, numpy, rasterio, shapefile, pyproj, osmium, shapely; from shapely import make_valid; print('bundle imports OK')"
           if ($LASTEXITCODE -ne 0) { throw 'bundle import self-check failed' }
-          & "$target\python.exe" -c "import app_version; assert app_version.VERSION == '${{ github.ref_name }}'.TrimStart('v'); print('version', app_version.VERSION)"
+          & "$target\python.exe" -c "import app_version; assert app_version.VERSION == '${{ github.ref_name }}'.removeprefix('v'); print('version', app_version.VERSION)"
           if ($LASTEXITCODE -ne 0) { throw 'source version does not match release tag' }
           & "$target\python.exe" -c "import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update(); root.destroy(); print('tk OK')"
           if ($LASTEXITCODE -ne 0) { throw 'tk self-check failed' }
