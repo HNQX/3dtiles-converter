@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import osmium
 from pyproj import CRS, Transformer
-from shapely import constrained_delaunay_triangles, from_wkb, transform as transform_geometry
+from shapely import constrained_delaunay_triangles, from_wkb, get_parts, transform as transform_geometry
 from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon, mapping, box
 from shapely.ops import substring, unary_union
 
@@ -122,17 +122,30 @@ def _positive(value):
     return parsed if parsed is not None and parsed > 0 else None
 
 
+def is_underground(tags):
+    """Identify buried features while keeping mapped surface subway entrances."""
+    if tags.get("railway") == "subway_entrance":
+        return False
+    layer = _number(tags.get("layer"))
+    if layer is not None and layer < 0:
+        return True
+    if (tags.get("location") == "underground" or tags.get("building") == "underground"
+            or tags.get("parking") == "underground" or tags.get("underground") == "yes"):
+        return True
+    if tags.get("tunnel") not in (None, "no", "false", "0"):
+        return True
+    surface_station = tags.get("location") in {"aboveground", "overground", "surface", "elevated"}
+    return (_transit_type(tags) == "station" and tags.get("station") == "subway"
+            and not surface_station)
+
+
 def _height(tags, stats):
     layer = _number(tags.get("layer"))
     stats["bridge_height_estimates"] = stats.get("bridge_height_estimates", 0)
-    if layer is not None and layer < 0:
-        stats["below_ground_layer_segments_omitted"] += 1
-        return None
-    if tags.get("location") == "underground" or tags.get("parking") == "underground":
-        stats["underground_segments_omitted"] += 1
-        return None
-    if tags.get("tunnel") not in (None, "no", "false", "0"):
-        stats["underground_segments_omitted"] += 1
+    if is_underground(tags):
+        counter = ("below_ground_layer_segments_omitted" if layer is not None and layer < 0
+                   else "underground_segments_omitted")
+        stats[counter] += 1
         return None
     if tags.get("bridge") == "boardwalk":
         stats["bridge_height_estimates"] += 1
@@ -309,9 +322,11 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
             for lane_index in range(1, int(lane_count)):
                 offset = -width / 2 + width * lane_index / lane_count
                 lane_line = centerline.offset_curve(offset).intersection(footprint)
-                for distance in np.arange(3.0, lane_line.length, 12.0):
-                    dash = substring(lane_line, distance, min(distance + 3.0, lane_line.length))
-                    if dash.geom_type in {"LineString", "MultiLineString"}:
+                for part in get_parts(lane_line):
+                    if not isinstance(part, LineString) or part.is_empty:
+                        continue
+                    for distance in np.arange(3.0, part.length, 12.0):
+                        dash = substring(part, distance, min(distance + 3.0, part.length))
                         markings.append(dash.buffer(0.075, cap_style="flat").intersection(footprint))
 
 

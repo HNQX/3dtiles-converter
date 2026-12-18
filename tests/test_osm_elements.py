@@ -1,4 +1,5 @@
 """Real PBF regressions for non-building geometry and the scene entry point."""
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -9,10 +10,10 @@ import unittest
 import numpy as np
 import osmium
 from pyproj import Transformer
-from shapely.geometry import box, shape
+from shapely.geometry import LineString, Point, box, shape
 
 import osm_city_scene as scene
-from osm_scene_elements import COLORS, ROAD_COLORS, _append_facility, _facility_radius, _height, build_elements
+from osm_scene_elements import COLORS, ROAD_COLORS, _append_facility, _append_road, _facility_radius, _height, build_elements
 
 
 def sample_pbf(path, elements=True, building=False):
@@ -93,6 +94,40 @@ def read_mesh(path):
 
 
 class OSMElementsTests(unittest.TestCase):
+    def test_subway_station_depth_and_surface_entrance(self):
+        for tags in ({"railway": "station", "station": "subway"},
+                     {"railway": "station", "layer": "-1"},
+                     {"building": "underground"}):
+            with self.subTest(tags=tags):
+                self.assertIsNone(_height(tags, Counter()))
+        self.assertIsNotNone(_height({"railway": "subway_entrance", "layer": "-1"},
+                                    Counter()))
+        self.assertIsNotNone(_height({"railway": "station", "station": "subway",
+                                      "location": "overground"}, Counter()))
+
+    def test_road_markings_with_split_offset_lines(self):
+        centerline = LineString([(0, 0), (80, 0)])
+        footprint = box(0, -6, 80, 6).difference(box(30, 1, 45, 4))
+        self.assertEqual(centerline.offset_curve(3).intersection(footprint).geom_type,
+                         "MultiLineString")
+        for width in (12, 60):
+            with self.subTest(width=width):
+                vertices, triangles, colors = [], [], []
+                top = _append_road(vertices, triangles, centerline, footprint, 0.15,
+                                   {"highway": "motorway", "lanes": "4", "width": str(width)},
+                                   colors)
+                self.assertGreater(len(triangles), 0)
+                self.assertEqual(len(vertices), len(colors))
+                self.assertTrue(np.isfinite(vertices).all())
+                markings = [point for point in vertices if point[2] > top]
+                self.assertGreater(len(markings), 0)
+                self.assertTrue(all(footprint.covers(Point(point[:2]))
+                                    for point in markings))
+                if width == 12:
+                    for start, end in ((3, 6), (48, 51)):
+                        self.assertTrue(any(start <= x <= end and 2.8 < y < 3.2
+                                            for x, y, z in markings))
+
     def test_positive_layer_requires_explicit_elevation(self):
         stats = {}
         self.assertEqual(_height({"landuse": "grass", "layer": "2"}, stats), 0.15)

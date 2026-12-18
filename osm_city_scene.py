@@ -20,7 +20,7 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from shp_tiles import build_features, _futuristic_morphology
-from osm_scene_elements import build_elements
+from osm_scene_elements import build_elements, is_underground
 
 
 def transform(function, geometry):
@@ -218,7 +218,8 @@ def fuse_buildings(osm_features, shp_features, project, stats):
     osm_buildings = [f for f in osm_features if f["is_building"]]
     osm_geometries = [transform(project.transform, f["geometry"]) for f in osm_buildings]
     osm_tree = STRtree(osm_geometries)
-    contexts = [f for f in osm_features if classify_function(f["tags"]) != "unknown"]
+    contexts = [f for f in osm_features
+                if classify_function(f["tags"]) != "unknown" and not is_underground(f["tags"])]
     context_geometries = [transform(project.transform, f["geometry"]) for f in contexts]
     context_tree = STRtree(context_geometries)
     shp_geometries = [transform(project.transform, f["geometry"]) for f in shp_features]
@@ -241,6 +242,9 @@ def fuse_buildings(osm_features, shp_features, project, stats):
         return tags
 
     def append_feature(metric, tags, properties):
+        if is_underground(tags):
+            stats["underground_buildings_omitted"] += 1
+            return
         if metric.is_empty or (metric.area < 1.0 and properties["source"] != "shp"):
             stats["subsquare_metre_fragments_skipped"] += 1
             return
@@ -281,7 +285,8 @@ def fuse_buildings(osm_features, shp_features, project, stats):
                        "matched_osm_ids": [osm_buildings[i]["osm_id"] for _, i in matches],
                        "match_overlap": matches[0][0] if matches else 0.0})
     stats["osm_matching_multiple_shp"] = sum(count > 1 for count in matched_counts.values())
-    part_geometries = [g for f, g in zip(osm_buildings, osm_geometries) if f["is_part"]]
+    part_geometries = [g for f, g in zip(osm_buildings, osm_geometries)
+                       if f["is_part"] and not is_underground(f["tags"])]
     part_tree = STRtree(part_geometries)
     for feature, metric in zip(osm_buildings, osm_geometries):
         cuts = [shp_geometries[int(i)] for i in shp_tree.query(metric) if metric.intersects(shp_geometries[int(i)])]

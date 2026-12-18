@@ -32,6 +32,29 @@ class OsmSceneTests(unittest.TestCase):
     def fuse(self, buildings, surveyed=()):
         return scene.fuse_buildings(buildings, surveyed, self.project, self.stats)
 
+    def test_underground_station_is_omitted_with_or_without_surveyed_footprint(self):
+        station = osm(self.footprint, {"building": "yes", "railway": "station",
+                                      "station": "subway", "layer": "-1"})
+        for surveyed in ([], [{"geometry": self.footprint, "height": 12,
+                               "source_id": "shp/0"}]):
+            with self.subTest(surveyed=bool(surveyed)):
+                self.assertEqual(self.fuse([station], surveyed), [])
+
+    def test_surface_station_and_subway_entrance_remain_buildings(self):
+        for tags in ({"building": "train_station", "railway": "station"},
+                     {"building": "yes", "railway": "station", "station": "subway",
+                      "location": "overground"},
+                     {"building": "yes", "railway": "subway_entrance", "layer": "-1"}):
+            with self.subTest(tags=tags):
+                self.assertEqual(len(self.fuse([osm(self.footprint, tags)])), 1)
+
+    def test_underground_part_does_not_cut_surface_building(self):
+        underground = osm(self.footprint, {"building:part": "yes", "location": "underground"},
+                          source_id="way/2", part=True)
+        result = self.fuse([osm(self.footprint), underground])
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["geometry"].equals_exact(self.footprint, 1e-8))
+
     def test_height_units_invalid_values_and_estimation(self):
         for value, expected in (("20 m", 20), ("10 ft", 3.048), ("12,5", 12.5), ("8'", 2.4384)):
             with self.subTest(value=value):
