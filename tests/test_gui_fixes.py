@@ -67,17 +67,51 @@ class DesktopGuiTests(unittest.TestCase):
         self.app.root.update()
 
     def test_visible_km_and_tool_args_no_overlap(self):
-        # 旧 bug：两者都在 row=7,column=1，控件重叠。列表化后同一字段在多个页签
-        # 各有一个实例，只有同父容器（同一页签）的实例才可能真正重叠。
-        pairs = 0
-        for a in self.app.widgets["visible_km"]:
-            for b in self.app.widgets["tool_args"]:
-                if a.master is not b.master:
-                    continue
-                pairs += 1
-                ga, gb = a.grid_info(), b.grid_info()
-                self.assertNotEqual((ga["row"], ga["column"]), (gb["row"], gb["column"]))
-        self.assertGreaterEqual(pairs, 2)  # SHP 与 OSGB 页签各有一对
+        # 每个字段放在独立行容器内，SHP 可视距离在常用输出组中，
+        # 转换器参数在默认折叠的高级组中。
+        visible = self.app.widgets["visible_km"]
+        tool_args = self.app.widgets["tool_args"]
+        self.assertEqual(len(visible), 2)
+        self.assertEqual(len(tool_args), 2)
+        self.assertTrue(all(w.winfo_manager() == "pack" for w in visible))
+        self.assertTrue(all(w.winfo_manager() == "pack" for w in tool_args))
+        for widget in visible + tool_args:
+            self.assertGreater(widget.winfo_width(), 1)
+
+    def test_osm_page_fields_and_dispatch(self):
+        self.app.notebook.select(1)
+        self.root.update()
+        self.assertEqual(self.app.var_mode.get(), "osm_city_scene")
+        for key in ("osm_pbf", "osm_shp", "osm_height_field", "osm_clip",
+                    "osm_bbox", "osm_building_style", "osm_tile_size", "osm_workers"):
+            self.assertIn(key, self.app.widgets)
+        self.assertEqual(self.app.vars["osm_bbox"].get(), "120.62,31.29,120.63,31.30")
+        self.app.vars["osm_pbf"].set(self.dummy_tif)
+        self.app.vars["osm_shp"].set(self.shp)
+        self.app.vars["out"].set(os.path.join(self.tmp.name, "city"))
+        args, err = task_spec.build_command(self.app._values())
+        self.assertIsNone(err)
+        self.assertEqual(args[2], task_spec.OSM_CITY_SCRIPT)
+        self.assertEqual(args[args.index("--height-field") + 1], "Height")
+        self.assertEqual(args[args.index("--building-style") + 1], "futuristic")
+        self.assertNotIn("--engine", args)
+        self.assertNotIn("--tool-args", " ".join(args))
+        self.app._refresh_fields(self.shp)
+        self.assertIn("Height", self.app.widgets["osm_height_field"][0].cget("values"))
+        captured = {}
+
+        def fail_start(command, **kwargs):
+            captured["args"] = command
+            raise OSError("模拟启动失败")
+
+        with mock.patch.object(self.gui.os.path, "exists", return_value=True), \
+                mock.patch.object(self.gui.process_tree, "popen", side_effect=fail_start), \
+                mock.patch.object(self.gui.messagebox, "showerror"):
+            self.app._start()
+        self.assertEqual(captured["args"][2], task_spec.OSM_CITY_SCRIPT)
+        self.assertTrue(self.app.done)
+        self.app.vars["osm_pbf"].set("")
+        self.app.vars["osm_shp"].set("")
 
     def test_osgb_mode_resets_native_engine(self):
         self.app.vars["engine"].set(self.gui.ENGINES[2][0])  # native
@@ -127,6 +161,15 @@ class DesktopGuiTests(unittest.TestCase):
         self.app.vars["out_format"].set(self.gui.FORMATS[1][0])
         self.app._on_format()
         self.assertEqual(self.app.vars["engine"].get(), self.gui.ENGINES[2][0])
+
+    def test_style_change_selects_native_engine(self):
+        labels = {value: label for label, value in self.gui.BUILDING_STYLES}
+        for style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+            with self.subTest(style=style):
+                self.app.vars["building_style"].set(labels[style])
+                self.app._on_building_style()
+                self.assertEqual(self.app.vars["engine"].get(), self.gui.ENGINES[2][0])
+
 
     def test_start_failure_recovers_state(self):
         self.app.vars["shp"].set(self.shp)
@@ -203,7 +246,7 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertEqual(popen_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
 
     def test_terrain_tab_defaults_and_format_lock(self):
-        self.app.notebook.select(3)
+        self.app.notebook.select(4)
         self.root.update()
         self.assertEqual(self.app.var_mode.get(), "terrain")
         # 默认全选推荐项：quantized-mesh / 65 / bilinear / dir / smooth / 裁剪 / 测试页，gzip 关
@@ -252,7 +295,7 @@ class DesktopGuiTests(unittest.TestCase):
             for label, _v in pairs:
                 self.assertLessEqual(len(label), 14, label)
         # 右侧提示随选择切换为该选项的详细说明
-        self.app.notebook.select(3)
+        self.app.notebook.select(4)
         self.app.vars["terr_method"].set(self.gui.TERRAIN_METHODS[3][0])  # min
         self.app._sync_terr_hints()
         hints = self.app._hints["terr_method"]
@@ -296,9 +339,8 @@ class DesktopGuiTests(unittest.TestCase):
     def test_tab_order_and_mode_sync(self):
         nb = self.app.notebook
         self.assertEqual([nb.tab(i, "text") for i in range(nb.index("end"))],
-                         ["1 建筑轮廓 SHP", "2 倾斜摄影 OSGB", "3 GCJ-02 影像纠偏",
-                          "4 DEM 转 Cesium 地形"])
-        for idx, mode in ((3, "terrain"), (2, "gcj"), (1, "osgb"), (0, "shp")):
+                         ["建筑 SHP", "OSM 城市场景", "倾斜摄影 OSGB", "影像纠偏", "DEM 地形"])
+        for idx, mode in ((4, "terrain"), (3, "gcj"), (2, "osgb"), (1, "osm_city_scene"), (0, "shp")):
             nb.select(idx)
             self.app.root.update()
             self.assertEqual(self.app.var_mode.get(), mode)
@@ -308,7 +350,7 @@ class DesktopGuiTests(unittest.TestCase):
         # 输出目录在第四页签（地形）也有一份，共 3 个实例
         for key in ("out", "geoid", "bat", "tool_args", "visible_km"):
             ws = self.app.widgets[key]
-            self.assertEqual(len(ws), 3 if key == "out" else 2, key)
+            self.assertEqual(len(ws), 4 if key == "out" else 2, key)
             for w in ws:
                 self.assertEqual(w.cget("textvariable"), str(self.app.vars[key]), key)
         shared = os.path.join(self.tmp.name, "shared_out")
@@ -366,6 +408,30 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertNotIn("tileset.json", text)
 
 
+class OsmCityCommandTests(unittest.TestCase):
+    def test_optional_inputs_and_range_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pbf = os.path.join(directory, "test.osm.pbf")
+            with open(pbf, "wb") as stream:
+                stream.write(b"stub")
+            values = task_spec.spec(mode="osm_city_scene", osm_pbf=pbf,
+                                    out=os.path.join(directory, "out"), osm_bbox="")
+            command, error = task_spec.build_command(values)
+            self.assertIsNone(error)
+            self.assertNotIn("--shp", command)
+            self.assertNotIn("--clip", command)
+            self.assertFalse(any(arg.startswith("--bbox") for arg in command))
+            for key, invalid in (("osm_bbox", "120,31,119,32"),
+                                 ("osm_bbox", "nan,31,121,32"),
+                                 ("osm_tile_size", "nan"),
+                                 ("osm_workers", "-1"),
+                                 ("osm_clip", os.path.join(directory, "missing.geojson"))):
+                with self.subTest(key=key, invalid=invalid):
+                    command, error = task_spec.build_command(dict(values, **{key: invalid}))
+                    self.assertIsNone(command)
+                    self.assertTrue(error)
+
+
 class WebGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -398,6 +464,9 @@ class WebGuiTests(unittest.TestCase):
 
     def test_page_has_terrain_tab_and_fields(self):
         page = self.web.PAGE
+        for style in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
+            self.assertIn(f'value="{style}"', page)
+        self.assertIn('["textured","civic","fresh","neon","ice","futuristic"]', page)
         # 第四个模式页签与全部参数控件
         self.assertIn('value="terrain"', page)
         self.assertIn('id="terrain_dem"', page)
@@ -407,8 +476,10 @@ class WebGuiTests(unittest.TestCase):
             self.assertIn(f'id="{fid}"', page)
         for chk in ("terr_crop", "terr_gzip", "terr_testpage", "terr_fillbase"):
             self.assertIn(f'id="{chk}"', page)
-        # 输出目录在 terrain 模式也要可见（tiles-only 之外加了 terrain-out）
-        self.assertIn("field tiles-only terrain-out", page)
+        # 输出目录统一由一条规则控制，避免模式切换时被重复隐藏。
+        self.assertIn('class="field terrain-out"', page)
+        self.assertNotIn("field tiles-only terrain-out", page)
+        self.assertIn('document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m==="gcj"));', page)
         # 每项默认推荐值直接写在 HTML 里
         self.assertIn('<option value="quantized-mesh"', page)
         self.assertIn('id="terr_maxzoom" value="auto"', page)

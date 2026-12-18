@@ -1,17 +1,21 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 rem SHP -> 3D Tiles GUI launcher
-rem Ò»ÂÉÓÃÍêÕûÂ·¾¶Æô¶¯£ºÂãÃûÒÀÀµ Windows µÄ PATH ËÑË÷£¬Èô PATH ÀïÓĞ»ûĞÎÌõÄ¿
-rem £¨ÀıÈçÄ©Î²¶àÒ»¸öÒıºÅ£©£¬ÅÅÔÚËüºóÃæµÄ½âÊÍÆ÷»áËÑ²»µ½£¬¼´Ê¹ where ÄÜÕÒµ½¡£
+rem ä¸€å¾‹ç”¨å®Œæ•´è·¯å¾„å¯åŠ¨ï¼šè£¸åä¾èµ– Windows çš„ PATH æœç´¢ï¼Œè‹¥ PATH é‡Œæœ‰ç•¸å½¢æ¡ç›®
+rem ï¼ˆä¾‹å¦‚æœ«å°¾å¤šä¸€ä¸ªå¼•å·ï¼‰ï¼Œæ’åœ¨å®ƒåé¢çš„è§£é‡Šå™¨ä¼šæœä¸åˆ°ï¼Œå³ä½¿ where èƒ½æ‰¾åˆ°ã€‚
 
 set "PYW="
 set "PY="
 
-rem 1) °üÄÚ±ãĞ¯ Python£¨ÈçÓĞ£©
+rem 1) é¡¹ç›®è™šæ‹Ÿç¯å¢ƒï¼ˆä¾èµ–éšé¡¹ç›®ç®¡ç†ï¼Œä¼˜å…ˆäºç³»ç»Ÿ Pythonï¼‰
+if exist "%~dp0.temp\venv\Scripts\pythonw.exe" set "PYW=%~dp0.temp\venv\Scripts\pythonw.exe"
+if exist "%~dp0.temp\venv\Scripts\python.exe" set "PY=%~dp0.temp\venv\Scripts\python.exe"
+
+rem 2) åŒ…å†…ä¾¿æº Pythonï¼ˆå¦‚æœ‰ï¼‰
 if exist "%~dp0python\pythonw.exe" set "PYW=%~dp0python\pythonw.exe"
 if exist "%~dp0python\python.exe" set "PY=%~dp0python\python.exe"
 
-rem 2) where ËÑË÷ PATH£¨Ìø¹ı WindowsApps µÄÉÌµêÕ¼Î»³ÌĞò£©
+rem 3) where æœç´¢ PATHï¼ˆè·³è¿‡ WindowsApps çš„å•†åº—å ä½ç¨‹åºï¼‰
 if not defined PYW for /f "delims=" %%i in ('where pythonw 2^>nul') do (
     if not defined PYW (
         set "CAND=%%i"
@@ -25,36 +29,36 @@ if not defined PY for /f "delims=" %%i in ('where python 2^>nul') do (
     )
 )
 
-rem 3) py Æô¶¯Æ÷£¨¹Ù·½°²×°°ü×Ô´ø£¬×°ÔÚ Windows Ä¿Â¼£©
+rem 4) py å¯åŠ¨å™¨ï¼ˆå®˜æ–¹å®‰è£…åŒ…è‡ªå¸¦ï¼Œè£…åœ¨ Windows ç›®å½•ï¼‰
 if not defined PY if exist "%SystemRoot%\py.exe" for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do if not defined PY set "PY=%%i"
 
-rem 4) ³£¼û°²×°Î»ÖÃ
+rem 5) å¸¸è§å®‰è£…ä½ç½®
 if not defined PY for /d %%d in ("%LocalAppData%\Programs\Python\Python3*") do if not defined PY if exist "%%d\python.exe" set "PY=%%d\python.exe"
 if not defined PY for /d %%d in ("C:\Python3*") do if not defined PY if exist "%%d\python.exe" set "PY=%%d\python.exe"
 
-rem ÓÉ python.exe ÍÆ³öÍ¬Ä¿Â¼µÄ pythonw.exe£¨ÎŞ¿ØÖÆÌ¨´°¿Ú£©
+rem ç”± python.exe æ¨å‡ºåŒç›®å½•çš„ pythonw.exeï¼ˆæ— æ§åˆ¶å°çª—å£ï¼‰
 if not defined PYW if defined PY set "PYW=%PY:python.exe=pythonw.exe%"
 if defined PYW if not exist "%PYW%" set "PYW="
 
 if defined PYW (
     start "" "%PYW%" "%~dp0build_3dtiles_gui.py"
     if not errorlevel 1 goto :done
-    echo pythonw Æô¶¯Ê§°Ü£¬¸ÄÓÃ¿ØÖÆÌ¨·½Ê½ÖØÊÔÒÔÏÔÊ¾´íÎóĞÅÏ¢...
+    echo pythonw å¯åŠ¨å¤±è´¥ï¼Œæ”¹ç”¨æ§åˆ¶å°æ–¹å¼é‡è¯•ä»¥æ˜¾ç¤ºé”™è¯¯ä¿¡æ¯...
 )
 if defined PY (
     "%PY%" "%~dp0build_3dtiles_gui.py"
     if errorlevel 1 (
         echo.
-        echo ½çÃæÒì³£ÍË³ö£¬Çë²é¿´ÉÏÃæµÄ´íÎóĞÅÏ¢¡£
+        echo ç•Œé¢å¼‚å¸¸é€€å‡ºï¼Œè¯·æŸ¥çœ‹ä¸Šé¢çš„é”™è¯¯ä¿¡æ¯ã€‚
         pause
     )
     goto :done
 )
 
 echo.
-echo Î´ÕÒµ½ Python 3¡£Çë°²×° Python 3.10 ¼°ÒÔÉÏ£¨°²×°Ê±¹´Ñ¡ Add to PATH£©£¬
-echo ÏÂÔØµØÖ·: https://www.python.org/downloads/
-echo Ò²¿É½«±ãĞ¯°æ Python ·ÅÈë±¾Ä¿Â¼µÄ python\ ×ÓÎÄ¼ş¼ĞºóÖØÊÔ¡£
+echo æœªæ‰¾åˆ° Python 3ã€‚è¯·å®‰è£… Python 3.10 åŠä»¥ä¸Šï¼ˆå®‰è£…æ—¶å‹¾é€‰ Add to PATHï¼‰ï¼Œ
+echo ä¸‹è½½åœ°å€: https://www.python.org/downloads/
+echo ä¹Ÿå¯å°†ä¾¿æºç‰ˆ Python æ”¾å…¥æœ¬ç›®å½•çš„ python\ å­æ–‡ä»¶å¤¹åé‡è¯•ã€‚
 pause
 :done
 endlocal

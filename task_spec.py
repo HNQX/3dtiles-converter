@@ -4,14 +4,31 @@ tkinter GUI 与 web_gui 都用这里，所以本模块只依赖标准库：容�
 也不该因为要拼一条命令行而把 GUI 拖进来。
 """
 
+import math
 import os
 import sys
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+
+
+def project_python():
+    """Return the project interpreter when its managed virtual environment exists."""
+    candidates = [
+        os.path.join(BASE, ".temp", "venv", "Scripts", "python.exe"),
+        os.path.join(BASE, ".temp", "venv", "bin", "python"),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return sys.executable
+
+
+PYTHON = project_python()
 SCRIPT = os.path.join(BASE, "build_3dtiles.py")
 GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
 GCJ_SCRIPT = os.path.join(BASE, "gcj_raster.py")
 TERRAIN_SCRIPT = os.path.join(BASE, "dem_terrain.py")
+OSM_CITY_SCRIPT = os.path.join(BASE, "osm_city_scene.py")
 TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
 
@@ -42,12 +59,12 @@ def tool_ready(bat=None):
     return os.path.exists(os.path.join(os.path.dirname(os.path.abspath(bat)), "_3dtile.exe"))
 
 
-def resolve_engine(engine, out_format="b3dm", bat=None):
-    """把 auto 解析成实际引擎；glb 只能由 native 写出。"""
+def resolve_engine(engine, out_format="b3dm", bat=None, building_style="white"):
+    """把 auto 解析成实际引擎，glb 和建筑贴图由 native 写出。"""
     engine = engine or "auto"
     if engine != "auto":
         return engine
-    if out_format == "glb":
+    if out_format == "glb" or building_style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
         return "native"
     return "tool" if tool_ready(bat) else "native"
 
@@ -56,6 +73,14 @@ FIELDS = {
     "mode": "shp",
     "shp": "",
     "osgb": "",
+    "osm_pbf": "",
+    "osm_shp": "",
+    "osm_height_field": "Height",
+    "osm_clip": "",
+    "osm_bbox": "120.62,31.29,120.63,31.30",
+    "osm_tile_size": "256",
+    "osm_workers": "0",
+    "osm_building_style": "futuristic",
     "out": "",
     "height_field": "Height",
     "dem": "",
@@ -69,7 +94,9 @@ FIELDS = {
     "tool_args": TOOL_ARGS["shp"],
     "engine": "auto",
     "tile_size": "256",
+    "workers": "0",
     "out_format": "b3dm",
+    "building_style": "white",
     "visible_km": "",
     "draco": False,
     "no_convert": False,
@@ -223,6 +250,59 @@ def append_common(args, v, errors, height_field=None):
         args += [f"--tool-args={tool_args}"]
 
 
+def build_osm_city_command(v, errors):
+    """OSM 城市场景参数校验与独立生成器命令。"""
+    pbf = text(v, "osm_pbf")
+    out = text(v, "out")
+    if not pbf:
+        errors.append("请选择 OSM PBF 文件")
+    elif not os.path.isfile(pbf):
+        errors.append(f"找不到 OSM PBF 文件：{pbf}")
+    if not out:
+        errors.append("请填写输出目录")
+    args = [PYTHON, "-u", OSM_CITY_SCRIPT, "--pbf", pbf, "--out", out,
+            "--height-field", text(v, "osm_height_field") or "Height",
+            "--building-style", "futuristic", "--out-format", "b3dm"]
+    if v.get("osm_buildings_only"):
+        args.append("--buildings-only")
+    for key, flag, label in (("osm_shp", "--shp", "建筑 SHP"),
+                             ("osm_clip", "--clip", "裁剪 GeoJSON")):
+        path = text(v, key)
+        if path:
+            if not os.path.isfile(path):
+                errors.append(f"找不到{label}：{path}")
+            args += [flag, path]
+    bbox = text(v, "osm_bbox")
+    if bbox:
+        try:
+            bounds = [float(value) for value in bbox.replace(",", " ").split()]
+            if len(bounds) != 4 or not all(math.isfinite(value) for value in bounds):
+                raise ValueError
+            west, south, east, north = bounds
+            if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+                raise ValueError
+            args += ["--bbox=" + ",".join(str(value) for value in bounds)]
+        except ValueError:
+            errors.append("OSM bbox 须为 WGS84 经度最小值,纬度最小值,经度最大值,纬度最大值")
+    try:
+        tile_size = float(text(v, "osm_tile_size") or "256")
+        if not math.isfinite(tile_size) or tile_size <= 0:
+            raise ValueError
+        args += ["--tile-size", str(tile_size)]
+    except ValueError:
+        errors.append("OSM 瓦片边长必须是正数（米）")
+    try:
+        workers = int(text(v, "osm_workers") or "0")
+        if workers < 0:
+            raise ValueError
+        args += ["--workers", str(workers)]
+    except ValueError:
+        errors.append("OSM 瓦片进程数必须是非负整数，0 表示自动")
+    if errors:
+        return None, "\n".join(errors)
+    return args, None
+
+
 def build_command(v):
     """界面字段 -> 子进程命令行；返回 (args, 错误信息)，出错时 args 为 None。"""
     errors = []
@@ -231,6 +311,8 @@ def build_command(v):
         return build_gcj_command(v, errors)
     if mode == "terrain":
         return build_terrain_command(v, errors)
+    if mode == "osm_city_scene":
+        return build_osm_city_command(v, errors)
     out = text(v, "out")
     if not out:
         errors.append("请填写输出目录")
@@ -246,7 +328,7 @@ def build_command(v):
         return None, "\n".join(errors)
 
     hf = text(v, "height_field") or "Height"
-    args = [sys.executable, "-u", SCRIPT,
+    args = [PYTHON, "-u", SCRIPT,
             "--shp", shp, "--out", out, "--height-field", hf]
 
     dem = text(v, "dem")
@@ -266,7 +348,15 @@ def build_command(v):
     fmt = text(v, "out_format") or "b3dm"
     # 先把 auto 解析成实际引擎再校验/拼参数：glb 只能由 native 写，
     # 回写 v["engine"] 让 append_common 与界面运行态快照拿到一致的结果
-    engine = resolve_engine(text(v, "engine") or "auto", fmt, text(v, "bat") or None)
+    style = text(v, "building_style") or "white"
+    if style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        errors.append("建筑外观只能是 white、textured、civic、fresh、neon、ice 或 futuristic")
+    engine = resolve_engine(text(v, "engine") or "auto", fmt, text(v, "bat") or None,
+                            building_style=style)
+    if style in ("textured", "civic", "fresh", "neon", "ice", "futuristic") and engine == "tool":
+        errors.append("建筑外观需要纯 Python 引擎，请选择「自动」或「纯 Python」")
+    if style != "white":
+        args += ["--building-style", style]
     v["engine"] = engine
     args += ["--engine", engine]
     if engine == "native":
@@ -277,6 +367,13 @@ def build_command(v):
             args += ["--tile-size", str(tsz)]
         except ValueError:
             errors.append("瓦片边长必须是正数（米）")
+        try:
+            worker_count = int(text(v, "workers") or "0")
+            if worker_count < 0:
+                raise ValueError
+            args += ["--workers", str(worker_count)]
+        except ValueError:
+            errors.append("瓦片进程数必须是非负整数，0 表示自动")
     vis = text(v, "visible_km")
     if vis:
         try:
@@ -364,7 +461,7 @@ def build_gcj_command(v, errors):
         n = 12
     if errors:
         return None, "\n".join(errors)
-    args = [sys.executable, "-u", GCJ_SCRIPT,
+    args = [PYTHON, "-u", GCJ_SCRIPT,
             "--input", src, "--output", dst, "--epsg", epsg, "--grid", str(n)]
     return args, None
 
@@ -441,7 +538,7 @@ def build_terrain_command(v, errors):
     name = text(v, "terr_name") or "terrain"
     if errors:
         return None, "\n".join(errors)
-    args = [sys.executable, "-u", TERRAIN_SCRIPT,
+    args = [PYTHON, "-u", TERRAIN_SCRIPT,
             "--input", src, "--output", out, "--name", name,
             "--grid", str(grid), "--format", fmt, "--storage", storage,
             "--method", method, "--max-zoom", maxzoom, "--threads", str(threads),
@@ -480,7 +577,7 @@ def build_osgb_command(v, out, errors):
         errors.append("OSGB 是实景网格，纯 Python 引擎做不了，请用 Windows 转换器")
     v["engine"] = resolve_engine(text(v, "engine") or "auto", "b3dm", text(v, "bat") or None)
 
-    args = [sys.executable, "-u", SCRIPT, "--osgb", src, "--out", out]
+    args = [PYTHON, "-u", SCRIPT, "--osgb", src, "--out", out]
     geoid = text(v, "geoid")
     if geoid:
         try:

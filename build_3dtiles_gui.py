@@ -1,7 +1,6 @@
-"""3D Tiles 纠偏转换 / GCJ-02 影像纠偏 GUI（三个页签）。
+"""3D Tiles 转换、OSM 城市场景、影像纠偏及 DEM 地形桌面 GUI。
 
-页签 1/2 包装同目录的 build_3dtiles.py（SHP / OSGB → 3D Tiles），页签 3 包装
-gcj_raster.py（GCJ-02 影像 → WGS84 / Web 墨卡托）。只用标准库 tkinter，不新增依赖；
+各模式包装同目录的生成脚本，界面使用标准库 tkinter；
 任务跑在子进程里，日志实时回显、可随时取消。双击 启动界面.bat 或运行
 `python build_3dtiles_gui.py` 打开；命令行拼装与 web_gui.py 共用 task_spec.py。
 """
@@ -19,10 +18,13 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 import process_tree
+from app_version import VERSION
 from task_spec import (
     BASE,
     GCJ_SCRIPT,
     GEOID_TOOL,
+    OSM_CITY_SCRIPT,
+    PYTHON,
     SCRIPT,
     TERRAIN_SCRIPT,
     TOOL_ARGS,
@@ -42,6 +44,10 @@ ENGINE_NAME = {label: value for label, value in ENGINES}
 WEB_PORT = 8765
 FORMATS = [("b3dm（3D Tiles 1.0）", "b3dm"), ("glb（3D Tiles 1.1）", "glb")]
 FORMAT_NAME = {label: value for label, value in FORMATS}
+BUILDING_STYLES = [("白模", "white"), ("随机贴图（窗户立面、屋顶）", "textured"),
+                   ("政务科技风", "civic"), ("清新配色", "fresh"), ("霓虹夜景（自发光）", "neon"), ("冷白科技（半透明）", "ice"),
+                   ("未来科技（冷白楼板线）", "futuristic")]
+BUILDING_STYLE_NAME = {label: value for label, value in BUILDING_STYLES}
 # GUI 经 pythonw 启动、自身没有控制台：不加 CREATE_NO_WINDOW 时 Windows 会给每个
 # 任务子进程新分配一个黑色控制台窗口，用户关掉它或按 Ctrl+C 就会以 0xC000013A
 # （退出码 3221225786）中断整棵进程树。隐藏窗口从根上断掉这条误触路径。
@@ -109,6 +115,15 @@ class App:
         self.vars = {
             "shp": tk.StringVar(),
             "osgb": tk.StringVar(),
+            "osm_pbf": tk.StringVar(),
+            "osm_shp": tk.StringVar(),
+            "osm_height_field": tk.StringVar(value="Height"),
+            "osm_clip": tk.StringVar(),
+            "osm_bbox": tk.StringVar(value="120.62,31.29,120.63,31.30"),
+            "osm_tile_size": tk.StringVar(value="256"),
+            "osm_workers": tk.StringVar(value="0"),
+            "osm_buildings_only": tk.BooleanVar(value=False),
+            "osm_building_style": tk.StringVar(value="冷白科技（半透明玻璃与楼板轮廓）"),
             "out": tk.StringVar(),
             "height_field": tk.StringVar(value="Height"),
             "dem": tk.StringVar(),
@@ -123,6 +138,7 @@ class App:
             "engine": tk.StringVar(value=ENGINES[0][0]),
             "tile_size": tk.StringVar(value="256"),
             "out_format": tk.StringVar(value=FORMATS[0][0]),
+            "building_style": tk.StringVar(value=BUILDING_STYLES[0][0]),
             "visible_km": tk.StringVar(),
             "tif_in": tk.StringVar(),
             "tif_out": tk.StringVar(),
@@ -156,9 +172,10 @@ class App:
         self._epsg_radios = []
         self._gcj_auto = ""
 
-        root.title("3D Tiles 转换 / GCJ-02 影像纠偏")
-        root.geometry("1200x880")
-        root.minsize(960, 600)
+        root.title(f"3D Tiles 转换工具 v{VERSION}")
+        root.geometry("1280x860")
+        root.minsize(1000, 650)
+        self._configure_style()
 
         self._build_ui()
         # 偏移只在用到 DEM 的链路上有意义：没选 DEM 就把「自动计算」禁掉，防误用
@@ -171,15 +188,70 @@ class App:
 
     # ---------- 界面 ----------
 
+    def _configure_style(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
+            tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+        background = "#f3f5f9"
+        self.root.configure(background=background)
+        style.configure(".", background=background, foreground="#25334a")
+        style.configure("TFrame", background=background)
+        style.configure("TLabel", background=background)
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 19, "bold"))
+        style.configure("Version.TLabel", foreground="#51627a", font=("Segoe UI", 11))
+        style.configure("TLabelframe", background=background, bordercolor="#d7dfea",
+                        relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TEntry", padding=(8, 6), fieldbackground="#ffffff")
+        style.configure("TCombobox", padding=(8, 6), fieldbackground="#ffffff")
+        style.map("TCombobox", fieldbackground=[("readonly", "#ffffff"),
+                                               ("disabled", "#edf0f5")])
+        style.configure("TButton", padding=(12, 7), background="#ffffff",
+                        bordercolor="#d4dce8")
+        style.map("TButton", background=[("active", "#e9eef7")])
+        style.configure("Primary.TButton", background="#2563eb", foreground="#ffffff",
+                        font=("Microsoft YaHei UI", 10, "bold"))
+        style.map("Primary.TButton", background=[("disabled", "#d4dce8"),
+                                                ("active", "#1d4ed8")],
+                  foreground=[("disabled", "#7d8aa0")])
+        style.configure("TNotebook", background=background, borderwidth=0)
+        style.configure("TNotebook.Tab", background="#e8edf5", foreground="#59677c",
+                        padding=(12, 8), borderwidth=0)
+        style.map("TNotebook.Tab", background=[("selected", "#e2e8f2"),
+                                                ("active", "#edf1f7")],
+                  foreground=[("selected", "#25334a")])
+        style.configure("Horizontal.TProgressbar", background="#2563eb",
+                        troughcolor="#e2e8f0", borderwidth=0, thickness=6)
+
+    def _advanced_section(self, page):
+        toggle = tk.BooleanVar(value=False)
+        section = ttk.Frame(page)
+        section.pack(fill="x", pady=(12, 0))
+        content = ttk.LabelFrame(section, text="高级参数", padding=12)
+
+        def toggle_content():
+            if toggle.get():
+                content.pack(fill="x", pady=(8, 0))
+            else:
+                content.pack_forget()
+
+        button = ttk.Checkbutton(section, text="展开高级参数", variable=toggle,
+                                 command=toggle_content)
+        button.pack(anchor="w")
+        self._advanced_sections.append((toggle, content, button))
+        return content
+
     def _build_ui(self):
-        main = ttk.Frame(self.root, padding=10)
+        main = ttk.Frame(self.root, padding=(18, 14))
         main.pack(fill="both", expand=True)
 
-        # 页签拉开内边距：四个页签不再挤作一团，编号一眼定位
-        try:
-            ttk.Style().configure("TNotebook.Tab", padding=(18, 9))
-        except tk.TclError:
-            pass
+        header = ttk.Frame(main)
+        header.pack(fill="x", pady=(0, 14))
+        ttk.Label(header, text="3D Tiles 转换工具", style="Title.TLabel").pack(side="left")
+        self.version_label = ttk.Label(header, text=f"v{VERSION}", style="Version.TLabel")
+        self.version_label.pack(side="left", padx=(12, 0), anchor="s", pady=(0, 4))
+        self._advanced_sections = []
 
         # 左表单 / 右日志：日志占满整列高度，分隔条可拖动调宽
         pane = ttk.PanedWindow(main, orient="horizontal")
@@ -189,7 +261,7 @@ class App:
         left_wrap.rowconfigure(0, weight=1)
         self._form_scrolling = False
         self._form_canvas = tk.Canvas(left_wrap, highlightthickness=0, borderwidth=0,
-                                      width=640, height=600)
+                                      width=760, height=600)
         self._form_canvas.grid(row=0, column=0, sticky="nsew")
         self._form_vsb = ttk.Scrollbar(left_wrap, orient="vertical",
                                        command=self._form_canvas.yview)
@@ -204,40 +276,49 @@ class App:
                 background=ttk.Style().lookup("TFrame", "background"))
         except tk.TclError:
             pass
-        pane.add(left_wrap, weight=0)
+        pane.add(left_wrap, weight=3)
 
-        # 四个页签：SHP / OSGB / GCJ 影像纠偏 / DEM 地形。共享字段（输出目录、高程偏移、转换器
+        # 共享字段（输出目录、高程偏移、转换器
         # 路径等）在多个页签各建一个控件，绑同一 StringVar，切页签不丢值。
         self.notebook = ttk.Notebook(left)
         self.notebook.pack(fill="both", expand=True)
         self.hint_var = tk.StringVar(value=self.HINTS["shp"])
         self.meta_var = tk.StringVar(value="")
         page_shp = ttk.Frame(self.notebook, padding=6)
+        page_osm = ttk.Frame(self.notebook, padding=6)
         page_osgb = ttk.Frame(self.notebook, padding=6)
         page_gcj = ttk.Frame(self.notebook, padding=6)
         page_terrain = ttk.Frame(self.notebook, padding=6)
-        self.notebook.add(page_shp, text="1 建筑轮廓 SHP")
-        self.notebook.add(page_osgb, text="2 倾斜摄影 OSGB")
-        self.notebook.add(page_gcj, text="3 GCJ-02 影像纠偏")
-        self.notebook.add(page_terrain, text="4 DEM 转 Cesium 地形")
+        self.notebook.add(page_shp, text="建筑 SHP")
+        self.notebook.add(page_osm, text="OSM 城市场景")
+        self.notebook.add(page_osgb, text="倾斜摄影 OSGB")
+        self.notebook.add(page_gcj, text="影像纠偏")
+        self.notebook.add(page_terrain, text="DEM 地形")
+        self._tab_modes = {str(page): mode for page, mode in (
+            (page_shp, "shp"), (page_osm, "osm_city_scene"), (page_osgb, "osgb"),
+            (page_gcj, "gcj"), (page_terrain, "terrain"))}
         self._build_shp_page(page_shp)
+        self._build_osm_page(page_osm)
         self._build_osgb_page(page_osgb)
         self._build_gcj_page(page_gcj)
         self._build_terrain_page(page_terrain)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab)
 
-        logbox = ttk.LabelFrame(pane, text="运行日志", padding=8)
+        logbox = ttk.LabelFrame(pane, text="运行日志", padding=12)
         logbox.columnconfigure(0, weight=1)
         logbox.rowconfigure(0, weight=1)
         font = tkfont.Font(family="Consolas", size=9)
-        self.log_text = tk.Text(logbox, height=12, font=font, state="disabled",
-                                wrap="none", background="#1e1e1e", foreground="#d4d4d4")
+        self.log_text = tk.Text(logbox, height=12, width=36, font=font, state="disabled",
+                                wrap="word", background="#172133", foreground="#dce5f3",
+                                relief="flat", padx=12, pady=10, borderwidth=0,
+                                selectbackground="#33558c")
         self.log_text.grid(row=0, column=0, sticky="nsew")
         bar = ttk.Scrollbar(logbox, command=self.log_text.yview, orient="vertical")
         bar.grid(row=0, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=bar.set)
         self.log_text.tag_configure("err", foreground="#f48771")
-        self.log_text.tag_configure("ok", foreground="#6a9955")
+        self.log_text.tag_configure("ok", foreground="#80d5b0")
+        self._append_log("选择输入数据和输出目录，确认参数后点击「开始转换」。\n")
         pane.add(logbox, weight=1)
 
         # 底部控件先按 side=bottom 入包：窗口再矮也只是压缩日志区，按钮不会被挤掉
@@ -256,15 +337,17 @@ class App:
             side="left", padx=(8, 0))
         pane.pack(fill="both", expand=True, pady=(6, 0))
 
-        self.start_btn = ttk.Button(btns, text="开始转换", command=self._start)
+        self.start_btn = ttk.Button(btns, text="开始转换", style="Primary.TButton", command=self._start)
         self.start_btn.pack(side="left")
-        self.cancel_btn = ttk.Button(btns, text="取消", command=self._cancel, state="disabled")
+        self.cancel_btn = ttk.Button(btns, text="取消任务", command=self._cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=(8, 0))
         self.open_btn = ttk.Button(btns, text="打开输出目录", command=self._open_output)
         self.open_btn.pack(side="right")
         self.web_btn = ttk.Button(btns, text="Web 界面", command=self._open_web)
         self.web_btn.pack(side="right", padx=(0, 8))
         self._apply_mode()
+        for w in self.widgets.get("building_style", []):
+            w.bind("<<ComboboxSelected>>", lambda _e: self._on_building_style())
         for w in self.widgets.get("engine", []):
             w.bind("<<ComboboxSelected>>", lambda _e: self._sync_format())
         for w in self.widgets.get("out_format", []):
@@ -287,21 +370,25 @@ class App:
         self._row(basic, 5, "margin", "安全余量(m)", hint="最低点抬到 0 以上的余量，默认 5")
         self._lbl(basic, 6, self.hint_var, wrap=580)
 
-        adv = ttk.LabelFrame(page, text="高级参数（试跑与调试用，一般不用改）", padding=8)
-        adv.pack(fill="x", pady=(6, 0))
+        self._row(basic, 7, "building_style", "建筑外观",
+                  values=[label for label, _v in BUILDING_STYLES],
+                  hint="未来科技按高度与占地尺寸区分住宅、办公和高层外观")
+        adv = self._advanced_section(page)
         self._row(adv, 0, "bbox", "范围 bbox", hint="试跑：minx,miny,maxx,maxy")
         self._row(adv, 1, "limit", "要素上限", hint="试跑：只处理前 N 个要素")
         self._row(adv, 2, "name", "中间 SHP 名")
         self._row(adv, 3, "work", "中间目录")
-        self._row(adv, 4, "engine", "转换引擎",
+        output = ttk.LabelFrame(page, text="输出设置", padding=12)
+        output.pack(fill="x", pady=(12, 0), before=adv.master)
+        self._row(output, 0, "engine", "转换引擎",
                   values=[label for label, _v in ENGINES],
                   hint="纯 Python 无 LOD，适合小数据/容器/要 glb")
-        self._row(adv, 5, "out_format", "输出格式",
+        self._row(output, 1, "out_format", "输出格式",
                   values=[label for label, _v in FORMATS],
                   hint="glb 只在「纯 Python」引擎下可用；转换器只能写 b3dm")
-        self._row(adv, 6, "tile_size", "瓦片边长(m)",
+        self._row(output, 2, "tile_size", "瓦片边长(m)",
                   hint="仅「纯 Python」引擎用，按切平面米数网格分块")
-        self._row(adv, 7, "visible_km", "可见距离(km)",
+        self._row(output, 3, "visible_km", "可见距离(km)",
                   hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
         self._row(adv, 8, "bat", "转换器路径", browse=self._pick_bat,
                   hint="默认自动找 bin\\convert-shp.bat")
@@ -320,6 +407,31 @@ class App:
         self.chk_convert.grid(row=12, column=1, sticky="w", padx=4, pady=3)
         adv.columnconfigure(1, weight=1)
 
+    def _build_osm_page(self, page):
+        basic = ttk.LabelFrame(page, text="城市数据", padding=8)
+        basic.pack(fill="x")
+        self._row(basic, 0, "osm_pbf", "OSM PBF", browse=self._pick_osm_pbf)
+        self._row(basic, 1, "osm_shp", "建筑 SHP（可选）", browse=self._pick_osm_shp)
+        self._row(basic, 2, "osm_height_field", "高度字段", values=[], editable=True,
+                  hint="使用建筑 SHP 时读取该字段，默认 Height，单位为米")
+        self._row(basic, 3, "osm_clip", "裁剪 GeoJSON", browse=self._pick_osm_clip,
+                  hint="可选，与 bbox 同时填写时取交集")
+        self._row(basic, 4, "out", "输出目录", browse=self._pick_out)
+        self._row(basic, 5, "osm_bbox", "WGS84 bbox",
+                  hint="预填苏州约 1 平方公里验证范围，格式 minlon,minlat,maxlon,maxlat；清空后处理完整输入范围")
+        output = ttk.LabelFrame(page, text="场景输出", padding=8)
+        output.pack(fill="x", pady=(12, 0))
+        self._row(output, 0, "osm_building_style", "建筑风格",
+                  values=["冷白科技（半透明玻璃与楼板轮廓）"])
+        self._row(output, 1, "osm_tile_size", "瓦片边长(m)",
+                  hint="按局部米制网格分块，默认 256 米")
+        self._row(output, 2, "osm_workers", "瓦片进程数", hint="0 为自动，1 为单进程")
+        ttk.Checkbutton(output, text="仅生成建筑（调试）",
+                        variable=self.vars["osm_buildings_only"]).grid(
+            row=3, column=1, sticky="w", padx=4, pady=3)
+        ttk.Label(output, text="默认生成建筑、道路轨道、水面、绿地及设施要素。",
+                  wraplength=480).grid(row=4, column=1, sticky="w", padx=4, pady=3)
+
     def _build_osgb_page(self, page):
         basic = ttk.LabelFrame(page, text="基本参数", padding=8)
         basic.pack(fill="x")
@@ -330,8 +442,7 @@ class App:
         self._lbl(basic, 3, self.meta_var, wrap=580)
         self._lbl(basic, 4, self.hint_var, wrap=580)
 
-        adv = ttk.LabelFrame(page, text="高级参数（试跑与调试用，一般不用改）", padding=8)
-        adv.pack(fill="x", pady=(6, 0))
+        adv = self._advanced_section(page)
         self._row(adv, 0, "visible_km", "可见距离(km)",
                   hint="留空=按数据范围自动；填 10 = 10 km 内开始出瓦片")
         self._row(adv, 1, "bat", "转换器路径", browse=self._pick_bat,
@@ -362,8 +473,7 @@ class App:
                                       "输出名默认自动加 _wgs84 / _3857 后缀")
         self._lbl(basic, 3, gcj_hint, wrap=580)
 
-        adv = ttk.LabelFrame(page, text="高级参数", padding=8)
-        adv.pack(fill="x", pady=(6, 0))
+        adv = self._advanced_section(page)
         self._row(adv, 0, "grid", "控制点网格", hint="默认 12；越大越精细，TPS 计算也更慢")
         adv.columnconfigure(1, weight=1)
         # 手输输入路径也自动补输出名（与浏览选择一致）
@@ -512,9 +622,17 @@ class App:
             return
         self._form_canvas.yview_scroll(int(-event.delta / 120) * 3, "units")
 
+    def _on_building_style(self):
+        if BUILDING_STYLE_NAME.get(self.vars["building_style"].get()) in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+            self.vars["engine"].set(ENGINES[2][0])
+            self.status_var.set("建筑贴图使用纯 Python 引擎")
+        self._sync_engine_state()
+
     def _sync_format(self):
         """切到 tool 引擎时，glb 退回 b3dm（转换器写不了 glb；auto+glb 会解析成 native）。"""
         engine = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
+        if engine == "tool":
+            self.vars["building_style"].set(BUILDING_STYLES[0][0])
         if engine == "tool" and FORMAT_NAME.get(self.vars["out_format"].get()) == "glb":
             self.vars["out_format"].set(FORMATS[0][0])
             self.status_var.set("Windows 转换器只能写 b3dm，已从 glb 改回")
@@ -579,27 +697,32 @@ class App:
 
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…",
              values=None, editable=False, combo_width=26, btn_key=None):
-        pad = dict(padx=4, pady=3)
+        pad = dict(padx=4, pady=5)
         lab = ttk.Label(parent, text=label, width=12, anchor="e")
         lab.grid(row=r, column=0, sticky="e", **pad)
+        field = ttk.Frame(parent)
+        field.grid(row=r, column=1, columnspan=1 if browse else 2, sticky="ew", **pad)
         if values is not None:
-            ent = ttk.Combobox(parent, textvariable=self.vars[key], values=values,
+            ent = ttk.Combobox(field, textvariable=self.vars[key], values=values,
                                width=combo_width,
                                state="normal" if editable else "readonly")
             if not editable:
                 self._readonly.add(key)
         else:
-            ent = ttk.Entry(parent, textvariable=self.vars[key])
-        ent.grid(row=r, column=1, sticky="ew", **pad)
+            ent = ttk.Entry(field, textvariable=self.vars[key])
+        ent.pack(fill="x", expand=True)
         self.widgets.setdefault(key, []).append(ent)
         if browse:
             btn = ttk.Button(parent, text=btn_text, width=8, command=browse)
             btn.grid(row=r, column=2, **pad)
             # 默认按钮与字段同名；「自动计算」这类要在不同页签独立启停的按钮用 btn_key 分开注册
             self._btns.setdefault(btn_key or key, []).append(btn)
-        elif hint:
-            hl = ttk.Label(parent, text=hint, foreground="#888")
-            hl.grid(row=r, column=2, sticky="w", **pad)
+        if hint:
+            hl = ttk.Label(field, text=hint, foreground="#66758a", wraplength=450,
+                           justify="left")
+            hl.pack(fill="x", anchor="w", pady=(3, 0))
+            field.bind("<Configure>", lambda event, label=hl:
+                       label.configure(wraplength=max(100, event.width)))
             self._hints.setdefault(key, []).append(hl)
         parent.columnconfigure(1, weight=1)
 
@@ -624,10 +747,10 @@ class App:
 
     def _on_tab(self, _e=None):
         try:
-            idx = self.notebook.index(self.notebook.select())
-        except tk.TclError:
+            mode = self._tab_modes[self.notebook.select()]
+        except (tk.TclError, KeyError):
             return
-        self.var_mode.set(("shp", "osgb", "gcj", "terrain")[idx])
+        self.var_mode.set(mode)
         self._apply_mode()
 
     def _apply_mode(self):
@@ -708,8 +831,10 @@ class App:
 
     def _refresh_fields(self, path=None):
         """读 DBF 字段名，把「高度字段」变下拉框；猜不到时保留原值不动。"""
-        combos = self.widgets.get("height_field", [])
-        path = (path or self.vars["shp"].get()).strip()
+        shp_key = "osm_shp" if self.var_mode.get() == "osm_city_scene" else "shp"
+        height_key = "osm_height_field" if shp_key == "osm_shp" else "height_field"
+        combos = self.widgets.get(height_key, [])
+        path = (path or self.vars[shp_key].get()).strip()
         if not path or not os.path.isfile(path):
             for combo in combos:
                 combo.configure(values=[])
@@ -721,15 +846,15 @@ class App:
             return
         for combo in combos:
             combo.configure(values=fields)
-        cur = self.vars["height_field"].get().strip()
+        cur = self.vars[height_key].get().strip()
         if cur in fields:
             return
         guess = guess_height_field(fields)
         if guess:
-            self.vars["height_field"].set(guess)
+            self.vars[height_key].set(guess)
             self.status_var.set(f"高度字段自动识别为 {guess}（共 {len(fields)} 个字段）")
         elif fields:
-            self.vars["height_field"].set(fields[0])
+            self.vars[height_key].set(fields[0])
             self.status_var.set("猜不出高度字段，已列出全部字段，请自己选")
 
     def _pick_shp(self):
@@ -748,6 +873,39 @@ class App:
         if not cur or cur == self._auto_out:
             self.vars["out"].set(auto)
             self._auto_out = auto
+
+    def _pick_osm_pbf(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="选择 OSM PBF 数据",
+            filetypes=[("OSM PBF", "*.pbf"), ("所有文件", "*.*")])
+        if not path:
+            return
+        self.vars["osm_pbf"].set(path)
+        stem = os.path.basename(path)
+        if stem.lower().endswith(".osm.pbf"):
+            stem = stem[:-8]
+        else:
+            stem = os.path.splitext(stem)[0]
+        auto = os.path.join(BASE, "output", stem + "_city")
+        current = self.vars["out"].get().strip()
+        if not current or current == self._auto_out:
+            self.vars["out"].set(auto)
+            self._auto_out = auto
+
+    def _pick_osm_shp(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="选择可选建筑 SHP",
+            filetypes=[("Shapefile", "*.shp"), ("所有文件", "*.*")])
+        if path:
+            self.vars["osm_shp"].set(path)
+            self._refresh_fields(path)
+
+    def _pick_osm_clip(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="选择可选裁剪 GeoJSON",
+            filetypes=[("GeoJSON", "*.geojson *.json"), ("所有文件", "*.*")])
+        if path:
+            self.vars["osm_clip"].set(path)
 
     def _pick_osgb(self):
         init = os.path.join(BASE, "input")
@@ -849,7 +1007,7 @@ class App:
 
     def _geoid_worker(self, btn_key, flag, src, mode):
         try:
-            r = subprocess.run([sys.executable, "-u", GEOID_TOOL, flag, src],
+            r = subprocess.run([PYTHON, "-u", GEOID_TOOL, flag, src],
                                capture_output=True, timeout=120, cwd=BASE,
                                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                                creationflags=CREATE_NO_WINDOW)
@@ -882,11 +1040,14 @@ class App:
         """tk 变量 -> task_spec.build_command 认得的字段字典。"""
         v = {k: var.get() for k, var in self.vars.items()}
         v["mode"] = self.var_mode.get()
+        if v["mode"] == "osm_city_scene":
+            v["osm_building_style"] = "futuristic"
         v["draco"] = self.var_draco.get()
         v["no_convert"] = self.var_no_convert.get()
         v["no_geo_fix"] = self.var_no_geo_fix.get()
         v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
         v["out_format"] = FORMAT_NAME.get(self.vars["out_format"].get(), "b3dm")
+        v["building_style"] = BUILDING_STYLE_NAME.get(self.vars["building_style"].get(), "white")
         v["epsg"] = self.var_epsg.get()
         for key, mapping in (("terr_format", TERRAIN_FORMAT_NAME),
                              ("terr_grid", TERRAIN_GRID_NAME),
@@ -906,7 +1067,8 @@ class App:
             messagebox.showwarning("正在转换", "已有转换任务在运行，请先取消或等它结束", parent=self.root)
             return
         v = self._values()
-        script = {"gcj": GCJ_SCRIPT, "terrain": TERRAIN_SCRIPT}.get(v["mode"], SCRIPT)
+        script = {"gcj": GCJ_SCRIPT, "terrain": TERRAIN_SCRIPT,
+                  "osm_city_scene": OSM_CITY_SCRIPT}.get(v["mode"], SCRIPT)
         if not os.path.exists(script):
             messagebox.showerror("缺少脚本", f"找不到 {script}", parent=self.root)
             return
@@ -921,12 +1083,14 @@ class App:
         self.done = False
         self.phase = "scan" if v["mode"] == "osgb" else "prep"
         self._t0 = time.time()
-        self.status_var.set("地形生成中…" if v["mode"] == "terrain"
+        self.status_var.set("城市场景生成中…" if v["mode"] == "osm_city_scene"
+                            else "地形生成中…" if v["mode"] == "terrain"
                             else "纠偏中…" if v["mode"] == "gcj" else "转换中…")
         if self.phase == "scan":
             self.phase_var.set("读 metadata.xml…")
         else:
-            self.phase_var.set("读取 DEM…" if v["mode"] == "terrain"
+            self.phase_var.set("读取 OSM 数据…" if v["mode"] == "osm_city_scene"
+                              else "读取 DEM…" if v["mode"] == "terrain"
                               else "影像纠偏中…" if v["mode"] == "gcj" else "预处理中…")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
@@ -997,7 +1161,7 @@ class App:
         # 阶段标记来自 build_3dtiles.py / dem_terrain.py 的固定输出行；转换器 exe 主阶段无输出
         if text.startswith("运行:"):
             self.phase = "convert"
-        elif text.startswith("开始：") or text.startswith("进度:"):
+        elif text.startswith(("开始：", "瓦片划分：", "进度:")):
             self.phase = "convert"
         elif text.startswith("OSGB 原点") or text.startswith("OSGB SRS"):
             self.phase = "scan"
@@ -1031,14 +1195,20 @@ class App:
                     if n:
                         suffix = f" 已生成 {n} 个瓦片"
             self.phase_var.set(f"{base}{suffix}  已用时 {mm:02d}:{ss:02d}")
-        elif self.done:
+        elif self.done and not self._t0:
             self.phase_var.set("")
         self.root.after(1000, self._tick)
 
     def _finished(self, code):
         self.done = True
         self.progress.stop()
-        self.progress.configure(mode="determinate", value=0)
+        self.progress.configure(mode="determinate", value=100 if code == 0 and not self.cancelled else 0)
+        elapsed = max(0, int(time.time() - self._t0)) if self._t0 else 0
+        hours, remainder = divmod(elapsed, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        duration = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        self.phase_var.set(f"总用时 {duration}")
+        self._append_log(f"\n[任务用时] {duration}\n")
         self.start_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
         self._set_form_locked(False)
@@ -1108,7 +1278,7 @@ class App:
                 messagebox.showerror("缺少脚本", f"找不到 {WEB_SCRIPT}", parent=self.root)
                 return
             self.web_proc = subprocess.Popen(
-                [sys.executable, "-u", WEB_SCRIPT, "--host", "127.0.0.1",
+                [PYTHON, "-u", WEB_SCRIPT, "--host", "127.0.0.1",
                  "--port", str(WEB_PORT), "--open-browser"],
                 cwd=BASE, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                 creationflags=CREATE_NO_WINDOW)

@@ -5,3 +5,7 @@ numpy
 rasterio
 pyshp
 pyproj
+
+# OSM city building scene ingestion and metric polygon matching
+osmium
+shapely>=2.1

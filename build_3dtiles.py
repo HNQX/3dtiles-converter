@@ -1028,6 +1028,10 @@ def main():
     ap.add_argument("--engine", choices=("auto", "tool", "native"), default="auto",
                     help="SHP 转换引擎：tool 用 Windows 的 _3dtile.exe，native 用内置纯 Python 写出器"
                          "（跨平台、容器里用这个），auto 按转换器是否可用自动选")
+    ap.add_argument("--building-style", choices=("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"), default="white",
+                    help="建筑外观：white 白模，textured 纹理，civic 政务科技风，fresh 清新配色，neon 夜景发光，ice 冷白科技半透明，futuristic 未来科技冷白楼板线（纯 Python 引擎）")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="native 瓦片进程数：0 自动（大任务最多4进程），1 串行，正整数指定进程数")
     ap.add_argument("--tile-size", type=float, default=256.0,
                     help="native 引擎按切平面米数网格分瓦片的边长，默认 256")
     ap.add_argument("--out-format", choices=("b3dm", "glb"), default="b3dm",
@@ -1075,7 +1079,10 @@ def main():
     # 会静默走 tool 路线写出 b3dm，与用户选择不符
     engine = args.engine
     if engine == "auto":
-        engine = resolve_engine("auto", args.out_format, args.bat)
+        engine = resolve_engine("auto", args.out_format, args.bat,
+                                building_style=args.building_style if args.shp else "white")
+    if args.building_style in ("textured", "civic", "fresh", "neon", "ice", "futuristic") and (args.osgb or engine == "tool"):
+        raise SystemExit("建筑外观需要 SHP 和纯 Python 引擎，请使用 --engine native")
     if args.out_format == "glb" and (args.osgb or engine == "tool"):
         raise SystemExit("glb（3D Tiles 1.1）只有纯 Python 引擎能写；"
                          "Windows 转换器与 OSGB 路线都只出 b3dm（3D Tiles 1.0）")
@@ -1115,7 +1122,7 @@ def main():
         import shp_tiles
         shp_tiles.build(args.shp, args.out, args.height_field, args.dem,
                         args.geoid_offset, bbox, args.limit, args.tile_size,
-                        out_format=args.out_format)
+                        out_format=args.out_format, building_style=args.building_style, workers=args.workers)
         _finish_ge(args, args.out)
         report(args.out)
         return

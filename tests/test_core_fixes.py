@@ -228,6 +228,26 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(any(a.startswith("--tool-args") for a in args))
         self.assertIn("--tile-size", args)
 
+    def test_textured_styles_auto_select_native_with_tool_ready(self):
+        for style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+            with self.subTest(style=style), \
+                    mock.patch.object(task_spec, "tool_ready", return_value=True):
+                v = self._spec(engine="auto", building_style=style)
+                args, err = task_spec.build_command(v)
+                self.assertIsNone(err)
+                self.assertEqual(v["engine"], "native")
+                self.assertEqual(args[args.index("--building-style") + 1], style)
+                self.assertEqual(args[args.index("--engine") + 1], "native")
+
+    def test_textured_styles_reject_explicit_tool(self):
+        for style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+            with self.subTest(style=style), \
+                    mock.patch.object(task_spec, "tool_ready", return_value=True):
+                v = self._spec(engine="tool", building_style=style, bat=self.bat)
+                args, err = task_spec.build_command(v)
+                self.assertIsNone(args)
+                self.assertIn("Python", err)
+
     def test_auto_b3dm_uses_tool_when_ready(self):
         with mock.patch.object(task_spec, "tool_ready", return_value=True), \
                 mock.patch.object(task_spec, "default_bat", return_value=self.bat):
@@ -256,6 +276,15 @@ class CommandTests(unittest.TestCase):
         args, err = task_spec.build_command(v)
         self.assertIsNone(err)
         self.assertEqual(args[args.index("--visible-km") + 1], "10.0")
+
+    def test_native_workers_passed_and_validated(self):
+        args, err = task_spec.build_command(self._spec(engine="native", workers="3"))
+        self.assertIsNone(err)
+        self.assertEqual(args[args.index("--workers") + 1], "3")
+
+        args, err = task_spec.build_command(self._spec(engine="native", workers="-1"))
+        self.assertIsNone(args)
+        self.assertIn("非负整数", err)
 
     def test_osgb_visible_km_passed(self):
         with mock.patch.object(task_spec, "tool_ready", return_value=True), \

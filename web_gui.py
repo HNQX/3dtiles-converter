@@ -257,7 +257,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
       <option value="4326">WGS84 经纬度（EPSG:4326）</option>
       <option value="3857">Web 墨卡托（EPSG:3857）</option>
     </select></div>
-    <div class="field tiles-only terrain-out"><label>输出目录</label><input type="text" id="out"><div class="hint">tileset.json / layer.json 所在目录</div></div>
+    <div class="field terrain-out"><label>输出目录</label><input type="text" id="out"><div class="hint">tileset.json / layer.json 所在目录</div></div>
   </div>
   <div class="row">
     <div class="field shp-only"><label>高度字段</label><select id="height_field"></select><div class="hint" id="hfHint">选好 SHP 后自动读出字段并猜一个</div></div>
@@ -279,6 +279,15 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
       <option value="tool">Windows 转换器 _3dtile.exe（带 LOD）</option>
       <option value="native">纯 Python 写出（无 LOD，可出 glb）</option>
     </select></div>
+  <div class="field shp-only"><label>建筑外观</label><select id="building_style">
+    <option value="white">白膜</option>
+    <option value="textured">随机贴图</option>
+    <option value="civic">政务科技风</option>
+    <option value="fresh">清新配色</option>
+    <option value="neon">霓虹夜景（自发光）</option>
+    <option value="ice">冷白科技（半透明）</option>
+    <option value="futuristic">未来科技（冷白楼板线）</option>
+  </select><div class="hint">内置外墙/屋顶纹理，冷白科技含半透明立面与淡蓝轮廓线；光晕需开启 Cesium Bloom</div></div>
   <div class="field shp-only"><label>输出格式</label><select id="out_format">
     <option value="b3dm">b3dm（3D Tiles 1.0）</option>
     <option value="glb">glb（3D Tiles 1.1）</option>
@@ -353,7 +362,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 let seq=0, polling=null, cfg={}, locked=false, autoOut="", autoTif="";
 const TOOL_ARGS={shp:"--enable-lod --enable-simplify",osgb:"--enable-simplify"};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_geoid","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
+const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","building_style","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_geoid","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
@@ -379,7 +388,7 @@ function applyMode(){
   document.querySelectorAll(".gcj-only").forEach(e=>e.classList.toggle("hidden",m!=="gcj"));
   document.querySelectorAll(".terrain-only").forEach(e=>e.classList.toggle("hidden",m!=="terrain"));
   document.querySelectorAll(".tiles-only").forEach(e=>e.classList.toggle("hidden",m==="gcj"||m==="terrain"));
-  document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m!=="terrain"));
+  document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m==="gcj"));
   document.querySelectorAll(".mode-tabs label").forEach(l=>l.classList.toggle("active",l.querySelector("input").value===m));
   if(m==="gcj"){gcjAutoOut();return;}
   if(m==="terrain"){
@@ -448,6 +457,10 @@ function syncFormat(){
   syncEngine();
 }
 $("out_format").addEventListener("change",syncFormat);
+$("building_style").addEventListener("change",()=>{
+  if(["textured","civic","fresh","neon","ice","futuristic"].includes($("building_style").value))$("engine").value="native";
+  syncEngine();
+});
 $("epsg").addEventListener("change",gcjAutoOut);
 function syncTerrFormat(){
   const hm=$("terr_format").value==="heightmap";
@@ -457,6 +470,7 @@ function syncTerrFormat(){
 $("terr_format").addEventListener("change",syncTerrFormat);
 $("engine").addEventListener("change",()=>{
   if($("engine").value==="tool"&&$("out_format").value==="glb")$("out_format").value="b3dm";
+  if($("engine").value==="tool"&&["textured","civic","fresh","neon","ice","futuristic"].includes($("building_style").value))$("building_style").value="white";
   syncEngine();
 });
 async function jpost(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});return r.json();}

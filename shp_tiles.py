@@ -11,10 +11,16 @@
 检，不通过就退化成只拉外环（汇总里计数）。
 """
 
+import hashlib
+import multiprocessing
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from functools import lru_cache
 import json
 import math
 import os
 import struct
+import time
+import zlib
 
 import numpy as np
 import shapefile
@@ -234,8 +240,601 @@ def _pad(buf, size):
     return buf + b" " * (size - r) if r else buf
 
 
-def write_b3dm(path, positions, normals, batch, indices, center, heights):
+
+def _building_seed(rings):
+    """Stable across feature order, tile extents, ring direction and starting vertex."""
+    points = sorted({(round(float(p[0]), 9), round(float(p[1]), 9))
+                     for ring in rings for p in ring})
+    return hashlib.sha256(json.dumps(points, separators=(",", ":")).encode("ascii")).digest()
+
+
+def _building_textures(style="textured"):
+    """Return seamless facade/roof PNGs and optional emissive masks."""
+    def png(pixels):
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+        channels = pixels.shape[2]
+        color_type = 6 if channels == 4 else 2
+        rows = b"".join(b"\x00" + row.tobytes() for row in pixels)
+        return (b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">2I5B", 64, 64, 8, color_type, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+    if style == "futuristic":
+        # One repeat represents a floor and a 6 m facade bay. Keep the frame sparse
+        # so distant buildings read as white ledges around pale-blue glass.
+        facade = np.empty((64, 64, 4), dtype=np.uint8)
+        for row in range(64):
+            shade = 0.90 + 0.10 * row / 63.0
+            facade[row, :, :3] = np.asarray((225, 239, 248)) * shade
+            facade[row, :, 3] = 224
+        facade[[0, 1, 62, 63], :] = (224, 237, 245, 226)
+        facade[:, [0, 1, 62, 63]] = (224, 237, 245, 220)
+        facade[1, :] = (208, 229, 241, 232)
+        facade[0, :] = (239, 247, 251, 230)
+        roof = np.full((64, 64, 3), (246, 249, 251), dtype=np.uint8)
+        roof[[1, 2, 61, 62], :] = (226, 238, 245)
+        roof[:, [1, 2, 61, 62]] = (226, 238, 245)
+        roof[5:8, 20:44] = (238, 245, 249)
+        roof[7:9, 22:42] = (245, 249, 251)
+        roof[10:12, 27:37] = (232, 242, 248)
+        emission = np.zeros((64, 64, 3), dtype=np.uint8)
+        emission[0, :] = (48, 92, 122)
+        emission[1, :] = (28, 60, 82)
+        emission[62:64, :] = (20, 42, 58)
+        emission[:, [0, 1, 62, 63]] = (14, 30, 42)
+        return png(facade), png(roof), png(emission)
+
+    if style == "ice":
+        facade = np.zeros((64, 64, 4), dtype=np.uint8)
+        facade[:, :, :3] = (147, 204, 226)
+        facade[:, :, 3] = 116
+        facade[::16, :, :3] = (224, 248, 255)
+        facade[::16, :, 3] = 240
+        facade[:, ::32, :3] = (205, 239, 255)
+        facade[:, ::32, 3] = 220
+        facade[16:49, 16:48, :3] = (116, 181, 210)
+        facade[16:49, 16:48, 3] = 92
+        facade[18:20, 18:46, :3] = facade[46:48, 18:46, :3] = (213, 247, 255)
+        facade[18:20, 18:46, 3] = facade[46:48, 18:46, 3] = 250
+        facade[20:46, 18:20, :3] = facade[20:46, 44:46, :3] = (213, 247, 255)
+        facade[20:46, 18:20, 3] = facade[20:46, 44:46, 3] = 250
+        roof = np.full((64, 64, 3), (248, 251, 252), dtype=np.uint8)
+        emission = np.zeros((64, 64, 3), dtype=np.uint8)
+        emission[::16, :] = (110, 205, 255)
+        emission[:, ::32] = (110, 205, 255)
+        emission[18:20, 18:46] = emission[46:48, 18:46] = (150, 222, 255)
+        emission[20:46, 18:20] = emission[20:46, 44:46] = (150, 222, 255)
+        return png(facade), png(roof), png(emission)
+
+    if style == "neon":
+        # Cool-white glass facade with a repeated floor band and a soft blue emissive edge.
+        facade = np.full((64, 64, 4), (222, 239, 250, 186), dtype=np.uint8)
+        facade[1:58, 2:62, :3] = (235, 246, 253)
+        facade[1:58, 2:62, 3] = 154
+        facade[2:56, 4:60, :3] = (222, 239, 250)
+        facade[2:56, 4:60, 3] = 176
+        facade[56:59, :, :3] = (198, 225, 244)
+        facade[56:59, :, 3] = 226
+        facade[59:64, :, :3] = (224, 241, 251)
+        facade[59:64, :, 3] = 238
+        facade[:, :2, :3] = facade[:, 62:, :3] = (211, 234, 249)
+        facade[:, :2, 3] = facade[:, 62:, 3] = 220
+        roof = np.full((64, 64, 3), (238, 247, 253), dtype=np.uint8)
+        roof[[0, 1, 62, 63], :] = (200, 226, 245)
+        roof[:, [0, 1, 62, 63]] = (200, 226, 245)
+        roof[2:10, 24:40] = (221, 239, 251)
+        emission = np.zeros((64, 64, 3), dtype=np.uint8)
+        emission[52:64, :] = (34, 134, 220)
+        emission[56:61, :] = (88, 194, 255)
+        emission[58:60, :] = (175, 232, 255)
+        emission[:, :2] = emission[:, 62:] = (28, 93, 158)
+        return png(facade), png(roof), png(emission)
+
+    if style == "textured":
+        facade = np.full((64, 64, 3), (240, 237, 230), dtype=np.uint8)
+        facade[62:64] = (220, 217, 210)
+        facade[17:49, 17:47] = (188, 189, 183)
+        facade[19:47, 19:45] = (119, 131, 135)
+        facade[20:32, 20:31] = (143, 153, 155)
+        facade[19:47, 31:33] = (207, 207, 199)
+        roof = np.full((64, 64, 3), (222, 219, 214), dtype=np.uint8)
+        roof[::16] = (204, 201, 196)
+        roof[:, ::32] = (204, 201, 196)
+        return png(facade), png(roof)
+
+    palettes = {
+        "civic": ((211, 216, 216), (183, 195, 198), (147, 164, 169)),
+        "fresh": ((219, 232, 222), (202, 224, 226), (215, 224, 235)),
+    }
+    wall, window, roof_color = palettes[style]
+    facade = np.full((64, 64, 3), wall, dtype=np.uint8)
+    facade[62:64] = tuple(max(0, c - 20) for c in wall)
+    facade[17:49, 17:47] = tuple(max(0, c - 34) for c in window)
+    facade[19:47, 19:45] = (108, 137, 146)
+    facade[20:32, 20:31] = (154, 176, 181)
+    facade[19:47, 31:33] = tuple(min(255, c + 12) for c in wall)
+    if style == "civic":
+        facade[12:52, 8:56] = (91, 112, 124)
+        facade[14:50, 10:54] = (124, 157, 175)
+        facade[14:50, 23:25] = facade[14:50, 39:41] = (182, 198, 205)
+        facade[25:27, 10:54] = (172, 193, 204)
+    elif style == "fresh":
+        facade[15:49, 15:49] = (190, 218, 207)
+        facade[18:45, 18:46] = (133, 184, 192)
+        facade[18:45, 31:33] = (242, 247, 233)
+        facade[45:49, 12:52] = (245, 239, 218)
+    roof = np.full((64, 64, 3), roof_color, dtype=np.uint8)
+    roof[::16] = tuple(max(0, c - 20) for c in roof_color)
+    roof[:, ::32] = tuple(max(0, c - 20) for c in roof_color)
+    return png(facade), png(roof)
+
+
+def _textured_mesh(xyz, triangles, roof_faces, batch, lon, lat, heights, feature_rings, style="textured", feature_functions=None):
+    """Duplicate face vertices for sharp corners and independent UV seams."""
+    m = len(lon)
+    seeds = [_building_seed(rings) for rings in feature_rings]
+    frames = []
+    local = 0
+    for rings in feature_rings:
+        points = np.asarray([p[:2] for ring in rings for p in ring])
+        x, y = points.min(axis=0)
+        east, north, _ = enu_basis(float(x), float(y))
+        # Roof mapping uses the footprint's own frame, independent of tile/bbox.
+        anchor = min(range(len(points)), key=lambda j: (points[j, 0], points[j, 1]))
+        frames.append((east, north, xyz[m + local + anchor]))
+        local += len(points)
+    palette_sets = {
+        "futuristic": ([(1.0, 1.0, 1.0)], [(1.0, 1.0, 1.0)]),
+        "ice": ([(0.78, 0.91, 0.96)], [(0.98, 0.99, 1.0)]),
+        "textured": (
+            [(0.96, 0.94, 0.89), (0.89, 0.90, 0.88), (0.92, 0.88, 0.83),
+             (0.95, 0.93, 0.88), (0.87, 0.88, 0.85), (0.91, 0.89, 0.85)],
+            [(0.66, 0.43, 0.36), (0.72, 0.49, 0.40),
+             (0.59, 0.58, 0.55), (0.66, 0.65, 0.62)],
+        ),
+        "civic": (
+            [(0.80, 0.83, 0.83), (0.72, 0.77, 0.78), (0.64, 0.70, 0.72)],
+            [(0.34, 0.40, 0.43), (0.42, 0.47, 0.49)],
+        ),
+        "fresh": (
+            [(0.82, 0.90, 0.85), (0.76, 0.87, 0.88),
+             (0.91, 0.82, 0.72), (0.79, 0.84, 0.93)],
+            [(0.45, 0.59, 0.52), (0.48, 0.59, 0.64), (0.68, 0.53, 0.40)],
+        ),
+        "neon": ([(1.0, 1.0, 1.0)], [(1.0, 1.0, 1.0)]),
+    }
+    palette, roof_palette = palette_sets[style]
+    futuristic_tints = {
+        "low": ((0.91, 0.91, 0.87), (0.97, 0.96, 0.92)),
+        "residential": ((0.78, 0.88, 0.93), (0.88, 0.93, 0.96)),
+        "office": ((0.84, 0.89, 0.90), (0.93, 0.96, 0.96)),
+        "highrise": ((0.72, 0.83, 0.91), (0.84, 0.91, 0.96)),
+    }
+    morphologies = []
+    if style == "futuristic":
+        offset = 0
+        for rings in feature_rings:
+            vertex_count = sum(len(ring) for ring in rings)
+            feature_height = float(np.max(heights[offset:offset + vertex_count]))
+            morphologies.append(_futuristic_morphology(
+                rings, feature_height, function=feature_functions[len(morphologies)] if feature_functions else "unknown"))
+            offset += vertex_count
+    vertices, uvs, colors, ids = [], [], [], []
+    source_vertices = {}
+    ordered = list(zip(triangles, roof_faces))
+    ordered.sort(key=lambda face: face[1])
+    wall_count = sum(not roof for roof in roof_faces) * 3
+    for triangle, roof in ordered:
+        feature = int(batch[triangle[0]])
+        seed = seeds[feature]
+        srgb = np.asarray(palette[seed[0] % len(palette)])
+        if roof:
+            srgb = np.asarray(roof_palette[seed[1] % len(roof_palette)])
+        linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+        points = xyz[triangle]
+        if roof:
+            east, north, origin = frames[feature]
+            delta = points - origin
+            uv = np.column_stack((delta @ east, delta @ north)) / 6.0
+        else:
+            a, b = int(triangle[0] % m), int(triangle[1] % m)
+            width = np.linalg.norm(xyz[b] - xyz[a])
+            bay_width = 6.0 if style in ("futuristic", "neon") else 3.0
+            floor_step = 3.2
+            if style == "futuristic":
+                morphology = morphologies[feature]
+                bay_width = morphology["bay_width"]
+                floor_step = morphology["floor_step"]
+            uv = [(width / bay_width if int(v % m) == b else 0.0,
+                   heights[int(v % m)] / floor_step if v >= m else 0.0) for v in triangle]
+            uv = np.asarray(uv)
+            if style not in ("ice", "futuristic", "neon"):
+                uv[:, 0] += seed[2] / 255.0
+        output_start = len(vertices)
+        vertices.extend(points)
+        for source, output in zip(triangle, range(output_start, output_start + 3)):
+            source_vertices.setdefault(int(source), output)
+        uvs.extend(uv)
+        if style == "futuristic":
+            building_type = morphologies[feature]["building_type"]
+            morphology = morphologies[feature]
+            wall_tint, roof_tint = morphology.get("tints", futuristic_tints[building_type])
+            tint = np.asarray(roof_tint if roof else wall_tint)
+            for source in triangle:
+                fraction = 0.0 if int(source) < m else 1.0
+                colors.append(tint * (0.88 + 0.12 * fraction))
+        else:
+            colors.extend([linear] * 3)
+        ids.extend([feature] * 3)
+    vertices = np.asarray(vertices, dtype=np.float64)
+    indices = np.arange(len(vertices), dtype=np.uint32).reshape(-1, 3)
+    return (vertices, indices, np.asarray(ids, dtype=np.float32),
+            np.asarray(uvs, dtype=np.float32), np.asarray(colors, dtype=np.float32), wall_count,
+            source_vertices)
+
+
+def _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, indices, emissive=False,
+                     transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None):
+    """Append shared texture assets and split one index buffer into materials."""
+    attributes = gltf["meshes"][0]["primitives"][0]["attributes"]
+    for name, values, kind in (("TEXCOORD_0", texcoords, "VEC2"), ("COLOR_0", colors, "VEC3")):
+        data = np.asarray(values, dtype=np.float32).tobytes()
+        view = len(gltf["bufferViews"])
+        gltf["bufferViews"].append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(data),
+                                    "target": 34962})
+        attributes[name] = len(gltf["accessors"])
+        gltf["accessors"].append({"bufferView": view, "componentType": 5126,
+                                   "count": len(values), "type": kind})
+        blob += data
+    gltf["images"] = []
+    gltf["textures"] = []
+    gltf["samplers"] = [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}]
+    gltf["materials"] = []
+    for i, png in enumerate(textures):
+        view = len(gltf["bufferViews"])
+        gltf["bufferViews"].append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(png)})
+        blob += png
+        blob += b"\x00" * (-len(blob) % 4)
+        gltf["images"].append({"bufferView": view, "mimeType": "image/png"})
+        gltf["textures"].append({"source": i, "sampler": 0})
+    for i, name in enumerate(("procedural_facade", "procedural_roof")):
+        material = {"name": name, "pbrMetallicRoughness": {
+            "baseColorTexture": {"index": i}, "metallicFactor": 0.0, "roughnessFactor": 0.9}}
+        if transparent_style or (i == 0 and emissive):
+            material["alphaMode"] = "BLEND" if i == 0 else "OPAQUE"
+            material["doubleSided"] = True
+            material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 1.0, 1.0, 0.82 if i == 0 else 1.0]
+            if i == 0:
+                material["emissiveTexture"] = {"index": 2}
+                material["emissiveFactor"] = [0.55, 0.8, 1.0]
+        if futuristic_style:
+            material["pbrMetallicRoughness"]["roughnessFactor"] = 0.55
+            material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 1.0, 1.0, 1.0]
+            material["emissiveFactor"] = [0.12, 0.20, 0.27] if i == 0 else [0.08, 0.10, 0.12]
+        if emissive and i == 0:
+            material["pbrMetallicRoughness"]["roughnessFactor"] = 0.38
+            material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 1.0, 1.0, 0.9]
+            material["emissiveTexture"] = {"index": 2}
+            material["emissiveFactor"] = [1.0, 1.0, 1.0]
+        if glass_alpha is not None and i == 0:
+            material["alphaMode"] = "BLEND"
+            material["doubleSided"] = True
+            material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 1.0, 1.0, glass_alpha]
+        gltf["materials"].append(material)
+    original = gltf["meshes"][0]["primitives"][0]
+    primitives = []
+    flat = indices.reshape(-1)
+    detail_flat = np.asarray(detail_indices, dtype=np.uint32).reshape(-1) if detail_indices is not None else np.empty(0, dtype=np.uint32)
+    main_end = len(flat) - len(detail_flat)
+    for material, start, end in ((0, 0, wall_index_count), (1, wall_index_count, main_end)):
+        if start == end:
+            continue
+        accessor = dict(gltf["accessors"][0], byteOffset=start * 4, count=end - start,
+                        min=[int(flat[start:end].min())], max=[int(flat[start:end].max())])
+        index = len(gltf["accessors"])
+        gltf["accessors"].append(accessor)
+        primitives.append(dict(original, indices=index, material=material))
+    if outline_indices is not None and len(outline_indices):
+        line_bytes = np.asarray(outline_indices, dtype=np.uint32).reshape(-1).tobytes()
+        line_view = len(gltf["bufferViews"])
+        gltf["bufferViews"].append({"buffer": 0, "byteOffset": len(blob),
+                                    "byteLength": len(line_bytes), "target": 34963})
+        blob += line_bytes
+        line_accessor = len(gltf["accessors"])
+        gltf["accessors"].append({"bufferView": line_view, "componentType": 5125,
+                                   "count": len(outline_indices), "type": "SCALAR",
+                                   "min": [int(np.min(outline_indices))],
+                                   "max": [int(np.max(outline_indices))]})
+        line_material = {"name": "futuristic_perimeter" if futuristic_style else "ice_perimeter_emissive",
+                         "emissiveFactor": [0.012, 0.022, 0.030] if futuristic_style else [0.45, 0.78, 1.0],
+                         "pbrMetallicRoughness": {"baseColorFactor": [0.24, 0.32, 0.36, 0.34] if futuristic_style else [0.72, 0.9, 1.0, 1.0],
+                                                    "metallicFactor": 0.0,
+                                                    "roughnessFactor": 0.82 if futuristic_style else 0.35}}
+        if futuristic_style:
+            line_material["alphaMode"] = "BLEND"
+        gltf["materials"].append(line_material)
+        line_material = len(gltf["materials"]) - 1
+        line_primitive = dict(original, indices=line_accessor, material=line_material, mode=1)
+        line_primitive["attributes"] = {key: value for key, value in attributes.items()
+                                         if key in ("POSITION", "_BATCHID", "_FEATURE_ID_0")}
+        primitives.append(line_primitive)
+    if futuristic_style and detail_indices is not None and len(detail_indices):
+        detail_bytes = np.asarray(detail_indices, dtype=np.uint32).reshape(-1).tobytes()
+        detail_view = len(gltf["bufferViews"])
+        gltf["bufferViews"].append({"buffer": 0, "byteOffset": len(blob),
+                                    "byteLength": len(detail_bytes), "target": 34963})
+        blob += detail_bytes
+        detail_accessor = len(gltf["accessors"])
+        gltf["accessors"].append({"bufferView": detail_view, "componentType": 5125,
+                                   "count": len(detail_indices), "type": "SCALAR",
+                                   "min": [int(np.min(detail_indices))],
+                                   "max": [int(np.max(detail_indices))]})
+        detail_material = len(gltf["materials"])
+        gltf["materials"].append({"name": "futuristic_structural_details",
+                                  "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                                                             "metallicFactor": 0.12,
+                                                             "roughnessFactor": 0.34}})
+        primitives.append(dict(original, indices=detail_accessor, material=detail_material))
+    gltf["meshes"][0]["primitives"] = primitives
+    blob += b"\x00" * (-len(blob) % 8)
+    gltf["buffers"][0]["byteLength"] = len(blob)
+    return blob
+
+
+def _futuristic_morphology(rings, height, function="unknown"):
+    """Stable facade and roof proportions derived from a building's own footprint."""
+    points = np.asarray([(float(p[0]), float(p[1])) for ring in rings for p in ring])
+    latitude = float(points[:, 1].mean())
+    east_scale = 111320.0 * math.cos(math.radians(latitude))
+    north_scale = 110540.0
+    span_x = float(np.ptp(points[:, 0])) * east_scale
+    span_y = float(np.ptp(points[:, 1])) * north_scale
+    short_side, long_side = sorted((span_x, span_y))
+    area = max(span_x * span_y, 0.0)
+    aspect = long_side / short_side if short_side > 0 else 1.0
+    seed = _building_seed(rings)
+    if height < 12.0:
+        building_type = "low"
+        category = "low"
+    elif height >= 80.0:
+        building_type = "highrise"
+        category = "large"
+    elif area >= 12000.0 or (height >= 30.0 and area >= 3500.0 and aspect >= 2.0):
+        building_type = "office"
+        category = "large"
+    else:
+        building_type = "residential"
+        category = "large" if height >= 60.0 else "mid"
+    floor_step = 6.4 if building_type in ("office", "highrise") else 3.2
+    if function in ("school", "hospital"):
+        floor_step = 3.6 if function == "school" else 4.0
+    podium_ranges = {"low": (1, 2), "residential": (2, 3),
+                     "office": (3, 5), "highrise": (4, 6)}
+    podium_start, podium_span = podium_ranges[building_type]
+    roof_ranges = {"low": (0.58, 0.14), "residential": (0.66, 0.20),
+                   "office": (0.80, 0.16), "highrise": (0.62, 0.18)}
+    roof_base, roof_variation = roof_ranges[building_type]
+    roof_scale = roof_base + seed[2] / 255.0 * roof_variation
+    if aspect >= 2.4:
+        roof_scale *= 0.82
+    roof_heights = {"low": (0.34, 0.06), "residential": (0.46, 0.08),
+                    "office": (0.62, 0.08), "highrise": (0.92, 0.16)}
+    roof_base_height, roof_variation_height = roof_heights[building_type]
+    roof_height = roof_base_height + (seed[3] % 4) * roof_variation_height / 3.0
+    band_width = {"low": 0.28, "residential": 0.38,
+                  "office": 0.68, "highrise": 0.52}[building_type]
+    morphology = {"category": category, "building_type": building_type, "floor_step": floor_step,
+                  "podium_floors": podium_start + seed[1] % podium_span,
+                  "roof_scale": roof_scale, "roof_height": roof_height,
+                  "band_width": band_width,
+                  "bay_width": {"low": 3.6, "residential": 4.2,
+                                "office": 8.0, "highrise": 5.2}[building_type],
+                  "vertical_fins": False, "roof_aspect": 1.0,
+                  "roof_units": 1, "intermediate_bands": True}
+    # Function controls the facade rhythm independently of height/footprint form.
+    # Unknown functions retain the established SHP appearance.
+    profiles = {
+        "residential": {"floor_step": 3.2, "bay_width": 3.6, "roof_aspect": 0.70,
+                        "tints": ((0.68, 0.82, 0.89), (0.87, 0.93, 0.96))},
+        "office": {"floor_step": 4.0, "bay_width": 6.8, "vertical_fins": True,
+                   "roof_aspect": 0.85, "roof_units": 2,
+                   "tints": ((0.46, 0.67, 0.79), (0.73, 0.86, 0.92))},
+        "school": {"floor_step": 3.6, "bay_width": 2.8, "band_width": 0.60,
+                   "roof_aspect": 0.72, "roof_height": 0.55, "roof_units": 3,
+                   "roof_scale": 1.05, "intermediate_bands": False,
+                   "tints": ((0.54, 0.19, 0.018), (0.86, 0.38, 0.025))},
+        "hospital": {"floor_step": 4.0, "bay_width": 3.2, "vertical_fins": True,
+                     "roof_aspect": 0.85, "roof_units": 2, "roof_height": 0.70,
+                     "roof_scale": 1.0, "band_width": 0.72,
+                     "tints": ((0.008, 0.27, 0.23), (0.035, 0.58, 0.48))},
+        "commercial": {"floor_step": 4.8, "bay_width": 8.4, "band_width": 0.66,
+                       "roof_aspect": 0.72, "roof_height": 0.60,
+                       "tints": ((0.12, 0.075, 0.48), (0.32, 0.22, 0.78))},
+        "industrial": {"floor_step": 6.0, "bay_width": 5.4, "roof_aspect": 0.35,
+                       "roof_units": 3, "roof_height": 0.70, "intermediate_bands": False,
+                       "tints": ((0.085, 0.16, 0.24), (0.24, 0.34, 0.43))},
+        "warehouse": {"floor_step": 8.0, "bay_width": 10.8, "roof_aspect": 0.22,
+                      "roof_height": 0.32, "intermediate_bands": False,
+                      "tints": ((0.10, 0.18, 0.25), (0.31, 0.41, 0.49))},
+    }
+    morphology.update(profiles.get(function, {}))
+    return morphology
+
+
+def _futuristic_details(rings_list, starts, keys, t_h, m, xyz, tile_offset, plane_e, plane_n,
+                        feature_functions=None):
+    """Generate stable, footprint-scaled floor ledges and roof caps."""
+    positions, normals, feature_ids, triangles = [], [], [], []
+
+    corner_signs = np.asarray(((-1, -1, -1), (1, -1, -1), (-1, 1, -1), (1, 1, -1),
+                               (-1, -1, 1), (1, -1, 1), (-1, 1, 1), (1, 1, 1)), dtype=np.float64)
+    face_vertices = np.asarray(((0, 1, 3, 0, 3, 2), (4, 6, 7, 4, 7, 5),
+                                (0, 4, 5, 0, 5, 1), (2, 3, 7, 2, 7, 6),
+                                (0, 2, 6, 0, 6, 4), (1, 5, 7, 1, 7, 3)), dtype=np.intp)
+
+    def add_boxes(centers, east_axes, north_axes, up_axes, sizes, features):
+        if not centers:
+            return
+        centers = np.asarray(centers, dtype=np.float64)
+        axes = np.stack((east_axes, north_axes, up_axes), axis=1) * np.asarray(sizes)[:, :, None] / 2
+        corners = centers[:, None, :] + np.einsum("bak,va->bvk", axes, corner_signs)
+        face_corners = corners[:, face_vertices[:, :3]]
+        face_normals = np.cross(face_corners[:, :, 1] - face_corners[:, :, 0],
+                                face_corners[:, :, 2] - face_corners[:, :, 0])
+        normal_lengths = np.linalg.norm(face_normals, axis=2)
+        valid_faces = normal_lengths >= 1e-8
+        box_positions = corners[:, face_vertices, :][valid_faces].reshape(-1, 3)
+        unit_normals = face_normals[valid_faces] / normal_lengths[valid_faces, None]
+        box_normals = np.repeat(unit_normals, 6, axis=0)
+        first = len(positions)
+        positions.extend(box_positions)
+        normals.extend(box_normals)
+        face_features = np.broadcast_to(np.asarray(features, dtype=np.uint32)[:, None], valid_faces.shape)
+        feature_ids.extend(np.repeat(face_features[valid_faces], 6))
+        triangles.extend(range(first, first + len(box_positions)))
+
+    box_centers, box_east, box_north, box_up, box_sizes, box_features = [], [], [], [], [], []
+
+    def add_box(center, east, north, up, sx, sy, sz, feature):
+        box_centers.append(center)
+        box_east.append(east)
+        box_north.append(north)
+        box_up.append(up)
+        box_sizes.append((sx, sy, sz))
+        box_features.append(feature)
+
+    for feature, feature_index in enumerate(keys):
+        local = int(tile_offset[feature])
+        feature_rings = _feature_groups(rings_list[feature_index], int(starts[feature_index]), local,
+                                        plane_e, plane_n)
+        height = float(t_h[local])
+        if height < 0.5 or not feature_rings:
+            continue
+        function = feature_functions[feature_index] if feature_functions else "unknown"
+        morphology = _futuristic_morphology(rings_list[feature_index], height, function=function)
+        floor_step = morphology["floor_step"]
+        floor_count = max(0, int(math.ceil(height / floor_step)) - 1)
+        # The facade texture carries individual floors. Keep at most two solid
+        # intermediate bands, spaced by at least four texture floor intervals.
+        band_stride = max(4, floor_count // 3 + 1)
+        podium_height = max(0.18, min(height - 0.15, morphology["podium_floors"] * 3.2))
+        edge_bands = ((0.09, 0.28, 0.12),
+                      (podium_height, 0.40, 0.14),
+                      (height + 0.08, morphology["band_width"], 0.14))
+        if morphology["building_type"] == "office":
+            edge_bands += ((min(height - 0.1, podium_height + 3.2), 0.68, 0.14),)
+        band_levels = [floor * floor_step
+                       for floor in range(band_stride, floor_count + 1, band_stride)
+                       if morphology["intermediate_bands"]
+                       and floor * floor_step > podium_height + 0.5
+                       and floor * floor_step < height - 0.5]
+        fin_count = 0
+        for group in feature_rings:
+            for ring_index, ring in enumerate(group):
+                for j, point in enumerate(ring):
+                    following = ring[(j + 1) % len(ring)]
+                    a, b = xyz[point[2]], xyz[following[2]]
+                    up = (xyz[m + point[2]] - a) + (xyz[m + following[2]] - b)
+                    up /= np.linalg.norm(up)
+                    tangent = b - a
+                    tangent -= up * np.dot(tangent, up)
+                    length = np.linalg.norm(tangent)
+                    if length < 0.2:
+                        continue
+                    tangent /= length
+                    outward = np.cross(tangent, up)
+                    # Two fins per sufficiently long outer edge, capped per building.
+                    if morphology["vertical_fins"] and ring_index == 0 and length >= 8 and fin_count < 8:
+                        fin_height = max(0.1, height - podium_height)
+                        for fraction in (1 / 3, 2 / 3):
+                            center = a + (b - a) * fraction + up * (podium_height + fin_height / 2)
+                            add_box(center + outward * 0.10, tangent, outward, up,
+                                    0.26, 0.42, fin_height, feature)
+                        fin_count += 2
+                    for level in band_levels:
+                        box_center = (a + b) / 2 + up * level + outward * 0.12
+                        add_box(box_center, tangent, outward, up, length, 0.40, 0.22, feature)
+                    for level, width, thickness in edge_bands:
+                        box_center = (a + b) / 2 + up * level + outward * (width / 2 - 0.08)
+                        add_box(box_center, tangent, outward, up, length, width, thickness, feature)
+            # An inscribed square in a valid roof triangle stays within the solid footprint.
+            contour = _contour(group)
+            roof_candidates = []
+            for triangle in _ear_clip(contour) if contour else []:
+                planar = [contour[j] for j in triangle]
+                cx = sum(p[0] for p in planar) / 3
+                cy = sum(p[1] for p in planar) / 3
+                if not _inside(cx, cy, group):
+                    continue
+                roof = np.asarray([xyz[m + p[2]] for p in planar])
+                equipment_center = roof.mean(axis=0)
+                up = sum((xyz[m + p[2]] - xyz[p[2]] for p in planar))
+                up /= np.linalg.norm(up)
+                tangent = roof[1] - roof[0]
+                tangent -= up * np.dot(tangent, up)
+                tangent /= max(np.linalg.norm(tangent), 1e-12)
+                across = np.cross(tangent, up)
+                distances = []
+                for j in range(3):
+                    edge = roof[(j + 1) % 3] - roof[j]
+                    distances.append(np.linalg.norm(np.cross(edge, equipment_center - roof[j])) /
+                                     max(np.linalg.norm(edge), 1e-12))
+                roof_limit = 8.0 if function in ("school", "hospital") else 2.0
+                size = min(roof_limit, min(distances)) * morphology["roof_scale"]
+                # Reject triangles whose edges cross a hole or concave boundary.
+                if size < 0.5 or any(_crosses_any(planar[j], planar[(j + 1) % 3], ring)
+                                     for j in range(3) for ring in group):
+                    continue
+                roof_candidates.append((size, equipment_center, up, tangent, across))
+            if roof_candidates:
+                size, equipment_center, up, tangent, across = max(roof_candidates, key=lambda item: item[0])
+                roof_height = morphology["roof_height"]
+                roof_center = equipment_center + up * (roof_height / 2)
+                roof_units = morphology["roof_units"]
+                if roof_units == 1:
+                    add_box(roof_center, tangent, across, up,
+                            size, size * morphology["roof_aspect"], roof_height, feature)
+                else:
+                    unit_width = size * (0.32 if roof_units == 3 else 0.40)
+                    for unit_index in range(roof_units):
+                        spacing = 0.32 if roof_units == 3 else 0.54
+                        fraction = (unit_index - (roof_units - 1) / 2) * spacing
+                        add_box(roof_center + tangent * size * fraction, tangent, across, up,
+                                unit_width, size * morphology["roof_aspect"], roof_height, feature)
+                if function == "school":
+                    tower_height = min(4.0, max(1.2, height * 0.12))
+                    tower_size = min(size * 0.26, 1.6)
+                    add_box(equipment_center + up * (tower_height / 2), tangent, across, up,
+                            tower_size, tower_size, tower_height, feature)
+                elif function == "hospital":
+                    marker_size = size * 0.85
+                    marker_height = max(0.40, roof_height * 0.6)
+                    marker_center = equipment_center + up * (roof_height + marker_height / 2)
+                    add_box(marker_center, tangent, across, up,
+                            marker_size, marker_size * 0.28, marker_height, feature)
+                    add_box(marker_center, tangent, across, up,
+                            marker_size * 0.28, marker_size, marker_height, feature)
+    add_boxes(box_centers, box_east, box_north, box_up, box_sizes, box_features)
+    if not triangles:
+        return (np.empty((0, 3)), np.empty((0, 3)), np.empty(0, dtype=np.uint32),
+                np.empty((0, 3), dtype=np.uint32))
+    return (np.asarray(positions), np.asarray(normals), np.asarray(feature_ids, dtype=np.uint32),
+            np.asarray(triangles, dtype=np.uint32).reshape(-1, 3))
+
+def _gltf_y_up(vectors):
+    """Inverse of the 3D Tiles glTF Y-up to Z-up rotation, for ECEF vectors."""
+    return np.asarray(vectors)[..., [0, 2, 1]] * np.array([1, 1, -1])
+
+
+def write_b3dm(path, positions, normals, batch, indices, center, heights,
+               texcoords=None, colors=None, wall_index_count=0, textures=None, emissive=False,
+               transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None):
     """positions/normals 为 (V,3) 相对 center 的 float32，batch 为 (V,) float32，indices (T,3)。"""
+    # Cesium rotates glTF Y-up into the tile's Z-up frame before RTC_CENTER.
+    positions = _gltf_y_up(positions)
+    normals = _gltf_y_up(normals)
     flat_idx = indices.reshape(-1)
     parts = [flat_idx.astype(np.uint32).tobytes(), positions.astype(np.float32).tobytes(),
              normals.astype(np.float32).tobytes(), batch.astype(np.float32).tobytes()]
@@ -268,6 +867,9 @@ def write_b3dm(path, positions, normals, batch, indices, center, heights):
                        "pbrMetallicRoughness": {"metallicFactor": 0.3, "roughnessFactor": 0.7}}],
         "accessors": acc, "bufferViews": views, "buffers": [{"byteLength": len(blob)}],
     }
+    if textures is not None:
+        blob = _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, indices, emissive,
+                                transparent_style, outline_indices, futuristic_style, detail_indices, glass_alpha)
     gj = _pad(json.dumps(gltf, separators=(",", ":")).encode("utf-8"), 4)
     glb = struct.pack("<3I", 0x46546C67, 2, 12 + 8 + len(gj) + 8 + len(blob)) + \
         struct.pack("<2I", len(gj), 0x4E4F534A) + gj + \
@@ -290,7 +892,9 @@ def write_b3dm(path, positions, normals, batch, indices, center, heights):
     return total
 
 
-def write_glb(path, positions, normals, batch, indices, center, heights):
+def write_glb(path, positions, normals, batch, indices, center, heights,
+               texcoords=None, colors=None, wall_index_count=0, textures=None, emissive=False,
+               transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None):
     """3D Tiles 1.1 内容文件：直接写 glb（不再是 b3dm）。
 
     与 b3dm 的差异：
@@ -299,6 +903,10 @@ def write_glb(path, positions, normals, batch, indices, center, heights):
         + EXT_structural_metadata（自包含 schema，属性表里存 height）。
         Cesium 据此仍能按要素样式化，但接口是 1.1 的标准扩展。
     """
+    # The glTF node translation participates in the same axis conversion.
+    positions = _gltf_y_up(positions)
+    normals = _gltf_y_up(normals)
+    center = _gltf_y_up(center)
     flat_idx = indices.reshape(-1)
     parts = [flat_idx.astype(np.uint32).tobytes(),
              positions.astype(np.float32).tobytes(),
@@ -347,10 +955,13 @@ def write_glb(path, positions, normals, batch, indices, center, heights):
         "extensionsUsed": ["EXT_mesh_features", "EXT_structural_metadata"],
         "extensions": {"EXT_structural_metadata": {
             "schema": {"id": "building", "classes": {"building": {"properties": {
-                "height": {"type": "FLOAT32", "description": "楼高（米）"}}}}},
+                "height": {"type": "SCALAR", "componentType": "FLOAT32", "description": "楼高（米）"}}}}},
             "propertyTables": [{"name": "buildings", "class": "building", "count": nf,
                                  "properties": {"height": {"values": 4}}}]}},
     }
+    if textures is not None:
+        blob = _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, indices, emissive,
+                                transparent_style, outline_indices, futuristic_style, detail_indices, glass_alpha)
     gj = _pad(json.dumps(gltf, separators=(",", ":")).encode("utf-8"), 4)
     total = 12 + 8 + len(gj) + 8 + len(blob)
     with open(path, "wb") as fh:
@@ -417,17 +1028,248 @@ def _feature_groups(segs, start, local_off, plane_e, plane_n):
     return groups
 
 
+@lru_cache(maxsize=7)
+def _worker_textures(building_style):
+    return _building_textures(building_style) if building_style != "white" else None
+
+
+def _build_tile(cell, rings_list, counts, flat_lon, flat_lat, ground, flat_h,
+                plane_e, plane_n, out_dir, out_format, building_style, feature_functions=None, glass_alpha=None):
+    """Build one tile using only its own features and sampled vertex data."""
+    cx, cy = cell
+    starts = np.cumsum([0] + counts[:-1])
+    keys = range(len(rings_list))
+    t_lon, t_lat, t_gr, t_h = flat_lon, flat_lat, ground, flat_h
+    degraded, worst = 0, 0.0
+    textures = _worker_textures(building_style)
+    os.makedirs(os.path.join(out_dir, "tile", str(cx)), exist_ok=True)
+    base = ecef(t_lon, t_lat, t_gr)
+    top = ecef(t_lon, t_lat, t_gr + t_h)
+    center = 0.5 * (base.min(axis=0) + base.max(axis=0))
+    xyz = np.concatenate([base - center, top - center], axis=0)
+    m = len(t_lon)
+
+    idx = []
+    roof_faces = []
+    batch = np.zeros(2 * m, dtype=np.float32)
+    local = 0
+    for bi, i in enumerate(keys):
+        s, n = int(starts[i]), counts[i]
+        batch[local:local + n] = bi
+        batch[m + local:m + local + n] = bi
+        groups = _feature_groups(rings_list[i], s, local, plane_e, plane_n)
+        local += n
+        for rings in groups:
+            # 墙面：环已归一为「沿行进方向左手边是实体」（外环逆时针、空洞顺时针），
+            # 于是外法线一律是 (b-a) × up，两种环用同一套索引顺序，翻转会让空洞内壁
+            # 法线扎进楼体里。
+            for ring in rings:
+                ln = len(ring)
+                for j in range(ln):
+                    a, b = ring[j][2], ring[(j + 1) % ln][2]
+                    ta, tb = a + m, b + m
+                    idx += [(a, b, tb), (a, tb, ta)]
+                    roof_faces.extend((False, False))
+            contour = _contour(rings)
+            tris = _ear_clip(contour) if contour else []
+            if tris:
+                got = sum(abs(_area([contour[t[0]], contour[t[1]], contour[t[2]]])) for t in tris)
+                want = abs(_area(rings[0])) - sum(abs(_area(r)) for r in rings[1:])
+                good = all(_inside(sum(contour[t][0] for t in tri) / 3.0,
+                                   sum(contour[t][1] for t in tri) / 3.0, rings) for tri in tris)
+                if not (abs(got - want) <= max(1e-6, 1e-6 * want) and good):
+                    tris = []
+            if not tris and glass_alpha is not None:
+                # OSM footprint subtraction can produce narrow concavities and holes.
+                # GEOS constrained triangulation keeps every boundary segment intact.
+                from shapely import constrained_delaunay_triangles
+                from shapely.geometry import Polygon
+                contour = [vertex for ring in rings for vertex in ring]
+                vertex_indices = {(vertex[0], vertex[1]): index for index, vertex in enumerate(contour)}
+                polygon = Polygon([(v[0], v[1]) for v in rings[0]],
+                                  [[(v[0], v[1]) for v in ring] for ring in rings[1:]])
+                from shapely.errors import GEOSException
+                from shapely.ops import triangulate
+                try:
+                    triangles = list(constrained_delaunay_triangles(polygon).geoms)
+                except GEOSException:
+                    triangles = [triangle for triangle in triangulate(polygon) if polygon.covers(triangle)]
+                for triangle in triangles:
+                    vertices = list(triangle.exterior.coords)[:3]
+                    if _area(vertices) < 0:
+                        vertices.reverse()
+                    tris.append(tuple(vertex_indices[vertex] for vertex in vertices))
+            if not tris:
+                outer = rings[0]
+                tris = [(0, j, j + 1) for j in range(1, len(outer) - 1)]
+                contour = outer
+                degraded += 1
+            for t in tris:
+                idx.append((m + contour[t[0]][2], m + contour[t[1]][2], m + contour[t[2]][2]))
+                roof_faces.append(True)
+
+    tri = np.asarray(idx, dtype=np.uint32).reshape(-1, 3)
+    # Keep the original ECEF arrays for residual checks after UV seam splitting.
+    original_xyz = xyz
+    normals = None
+    texture_args = {}
+    if textures is not None:
+        xyz, tri, batch, uv, colors, wall_count, source_vertices = _textured_mesh(
+            xyz, tri, roof_faces, batch, t_lon, t_lat, t_h, [rings_list[i] for i in keys], building_style, feature_functions)
+        texture_args = dict(texcoords=uv, colors=colors, wall_index_count=wall_count, textures=textures,
+                            emissive=building_style == "neon",
+                            transparent_style=building_style in ("ice", "futuristic"),
+                            futuristic_style=building_style == "futuristic", glass_alpha=glass_alpha)
+        if building_style in ("ice", "futuristic", "neon"):
+            outline_edges = set()
+            local = 0
+            for i in keys:
+                start, count = int(starts[i]), int(counts[i])
+                for group in _feature_groups(rings_list[i], start, local, plane_e, plane_n):
+                    for ring in group:
+                        ring_indices = [point[2] for point in ring]
+                        for j, bottom in enumerate(ring_indices):
+                            following = ring_indices[(j + 1) % len(ring_indices)]
+                            roof_a = source_vertices[bottom + m]
+                            roof_b = source_vertices[following + m]
+                            base_a = source_vertices[bottom]
+                            outline_edges.add((roof_a, roof_b))
+                            outline_edges.add((base_a, roof_a))
+                local += count
+            texture_args["outline_indices"] = np.asarray(
+                [vertex for edge in sorted(outline_edges) for vertex in edge], dtype=np.uint32)
+        if building_style == "futuristic":
+            offsets = np.cumsum([0] + [int(counts[i]) for i in keys[:-1]])
+            detail_pos, detail_norm, detail_batch, detail_tri = _futuristic_details(
+                rings_list, starts, keys, t_h, m, original_xyz, offsets, plane_e, plane_n, feature_functions)
+            if len(detail_tri):
+                first = len(xyz)
+                xyz = np.vstack((xyz, detail_pos))
+                tri = np.vstack((tri, detail_tri + first))
+                batch = np.concatenate((batch, detail_batch.astype(np.float32)))
+                uv = np.vstack((uv, np.zeros((len(detail_pos), 2), dtype=np.float32)))
+                detail_tints = []
+                for tile_feature, feature_index in enumerate(keys):
+                    rings = rings_list[feature_index]
+                    height = float(t_h[int(offsets[tile_feature])])
+                    function = feature_functions[feature_index] if feature_functions else "unknown"
+                    if function == "unknown":
+                        detail_tints.append((0.91, 0.97, 1.0))
+                    else:
+                        morphology = _futuristic_morphology(rings, height, function=function)
+                        detail_tints.append(morphology["tints"][1])
+                colors = np.vstack((colors, np.asarray(detail_tints, dtype=np.float32)[detail_batch]))
+                texture_args["texcoords"] = uv
+                texture_args["colors"] = colors
+                # Flat normals are retained as the normal attribute for detail vertices.
+                texture_args["detail_indices"] = (detail_tri.reshape(-1) + first).astype(np.uint32)
+                normals = np.vstack((_vertex_normals(xyz[:first], tri[:-len(detail_tri)]), detail_norm))
+
+    positions = xyz.astype(np.float32)
+    uri = f"tile/{cx}/{cy}.{out_format}"
+    hs = [float(flat_h[int(starts[i])]) for i in keys]
+    vertex_normals = normals if normals is not None else _vertex_normals(xyz, tri)
+    if out_format == "glb":
+        write_glb(os.path.join(out_dir, uri), positions, vertex_normals,
+                  batch, tri, center, hs, **texture_args)
+    else:
+        write_b3dm(os.path.join(out_dir, uri), positions, vertex_normals, batch, tri,
+                   center, hs, **texture_args)
+
+    mid = (positions.max(axis=0) + positions.min(axis=0)) / 2.0
+    half = (positions.max(axis=0) - positions.min(axis=0)) / 2.0
+    child = {
+        "content": {"uri": uri},
+        "boundingVolume": {"box": [float(center[i] + mid[i]) for i in range(3)]
+                           + [float(half[0]), 0, 0, 0, float(half[1]), 0, 0, 0, float(half[2])]},
+        "geometricError": 0.0,
+        "refine": "REPLACE",
+    }
+    original_positions = original_xyz.astype(np.float32)
+    step = max(1, m // 200)
+    for j in range(0, m, step):
+        worst = max(worst, float(np.linalg.norm(original_positions[j] - (base[j] - center))))
+        worst = max(worst, float(np.linalg.norm(original_positions[m + j] - (top[j] - center))))
+    return (child, float(t_lon.min()), float(t_lat.min()), float(t_lon.max()),
+            float(t_lat.max()), worst, degraded)
+
+
+def _tile_results(tasks, workers):
+    """Bound outstanding tile copies while yielding completed results to the parent."""
+    if workers == 1:
+        for index, task in enumerate(tasks):
+            yield index, _build_tile(*task)
+        return
+    executor = ProcessPoolExecutor(max_workers=workers,
+                                   mp_context=multiprocessing.get_context("spawn"))
+    pending = {}
+    indexed_tasks = enumerate(tasks)
+    try:
+        for _ in range(workers * 2):
+            item = next(indexed_tasks, None)
+            if item is None:
+                break
+            index, task = item
+            pending[executor.submit(_build_tile, *task)] = index
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index = pending.pop(future)
+                yield index, future.result()
+                item = next(indexed_tasks, None)
+                if item is not None:
+                    next_index, task = item
+                    pending[executor.submit(_build_tile, *task)] = next_index
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _resolve_workers(workers, tile_count, vertex_count):
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
+        raise ValueError("workers must be a non-negative integer (0 selects automatically)")
+    if workers:
+        return max(1, min(workers, tile_count))
+    # Spawn/import overhead dominates small conversions. Limit automatic memory/CPU use.
+    if tile_count < 8 or vertex_count < 20000:
+        return 1
+    return min(4, os.cpu_count() or 1, tile_count)
+
+
 def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=0.0,
-          bbox=None, limit=0, tile_size=256.0, out_format="b3dm"):
+          bbox=None, limit=0, tile_size=256.0, out_format="b3dm", building_style="white", workers=0):
+    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        raise ValueError("building_style must be white, textured, civic, fresh, neon, ice, or futuristic")
+    _resolve_workers(workers, 1, 0)
     reader = shapefile.Reader(shp_path)
     fields = [f[0] for f in reader.fields[1:]]
     if height_field not in fields:
+        reader.close()
         raise SystemExit(f"字段 {height_field} 不存在，可用字段: {fields}")
     hi = fields.index(height_field)
-    rings_list, heights = read_shapes(reader, bbox, limit, hi)
+    try:
+        rings_list, heights = read_shapes(reader, bbox, limit, hi)
+    finally:
+        reader.close()
     if not rings_list:
         raise SystemExit("没有取到任何面要素")
 
+    return build_features(rings_list, heights, out_dir, dem_path=dem_path,
+                          geoid_offset=geoid_offset, tile_size=tile_size,
+                          out_format=out_format, building_style=building_style, workers=workers)
+
+
+def build_features(rings_list, heights, out_dir, dem_path=None, geoid_offset=0.0,
+                   tile_size=256.0, out_format="b3dm", building_style="white", workers=0,
+                   base_heights=None, feature_functions=None, glass_alpha=None):
+    """Write WGS84 polygon rings and metre heights through the native tile pipeline."""
+    if not rings_list or len(rings_list) != len(heights):
+        raise ValueError("Polygon and height lists must be nonempty and have equal length")
+    if not math.isfinite(tile_size) or tile_size <= 0:
+        raise ValueError("tile_size must be positive and finite")
+    if out_format not in ("b3dm", "glb"):
+        raise ValueError("out_format must be b3dm or glb")
+    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        raise ValueError("Unsupported building_style")
     counts = [sum(len(s) for s in segs) for segs in rings_list]
     starts = np.cumsum([0] + counts[:-1])
     flat_lon = np.array([p[0] for r in rings_list for seg in r for p in seg], dtype=float)
@@ -435,7 +1277,11 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
     flat_h = np.repeat([max(0.0, float(h or 0.0)) for h in heights], counts)
     print(f"要素 {len(rings_list)} 个，顶点 {flat_lon.size} 个")
 
-    ground = np.zeros(flat_lon.size)
+    if base_heights is not None and len(base_heights) != len(heights):
+        raise ValueError("base_heights must match heights")
+    if feature_functions is not None and len(feature_functions) != len(heights):
+        raise ValueError("feature_functions must match heights")
+    ground = np.repeat(base_heights, counts).astype(float) if base_heights is not None else np.zeros(flat_lon.size)
     if dem_path:
         ground = dem_sampler(dem_path)(flat_lon, flat_lat) + geoid_offset
         print(f"DEM 采样（含基准偏移 {geoid_offset:+.1f}）：椭球高 min={ground.min():.1f} "
@@ -463,90 +1309,49 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
     print(f"瓦片划分：{tile_size:.0f} m 网格，{len(cells)} 个非空单元")
 
     os.makedirs(os.path.join(out_dir, "tile"), exist_ok=True)
-    children = []
     worst = 0.0
     degraded = 0
     z_min = float(ground.min())
-    z_max = float((ground + flat_h).max())
+    z_max = float((ground + flat_h).max()) + (2.0 if building_style == "futuristic" else 0.0)
     lon_min = lat_min = 1e30
     lon_max = lat_max = -1e30
 
-    for (cx, cy), keys in sorted(cells.items()):
-        os.makedirs(os.path.join(out_dir, "tile", str(cx)), exist_ok=True)
-        t_lon = np.concatenate([flat_lon[int(starts[i]):int(starts[i]) + counts[i]] for i in keys])
-        t_lat = np.concatenate([flat_lat[int(starts[i]):int(starts[i]) + counts[i]] for i in keys])
-        t_gr = np.concatenate([ground[int(starts[i]):int(starts[i]) + counts[i]] for i in keys])
-        t_h = np.concatenate([flat_h[int(starts[i]):int(starts[i]) + counts[i]] for i in keys])
-        base = ecef(t_lon, t_lat, t_gr)
-        top = ecef(t_lon, t_lat, t_gr + t_h)
-        center = 0.5 * (base.min(axis=0) + base.max(axis=0))
-        xyz = np.concatenate([base - center, top - center], axis=0)
-        m = len(t_lon)
+    ordered_cells = sorted(cells.items())
+    tile_total = len(ordered_cells)
+    progress_step = max(25, math.ceil(tile_total / 100 / 25) * 25)
+    tile_started = time.perf_counter()
+    worker_count = _resolve_workers(workers, tile_total, int(flat_lon.size))
+    print(f"瓦片生成：{worker_count} 个进程", flush=True)
 
-        idx = []
-        batch = np.zeros(2 * m, dtype=np.float32)
-        local = 0
-        for bi, i in enumerate(keys):
-            s, n = int(starts[i]), counts[i]
-            batch[local:local + n] = bi
-            batch[m + local:m + local + n] = bi
-            groups = _feature_groups(rings_list[i], s, local, plane_e, plane_n)
-            local += n
-            for rings in groups:
-                # 墙面：环已归一为「沿行进方向左手边是实体」（外环逆时针、空洞顺时针），
-                # 于是外法线一律是 (b-a) × up，两种环用同一套索引顺序，翻转会让空洞内壁
-                # 法线扎进楼体里。
-                for ring in rings:
-                    ln = len(ring)
-                    for j in range(ln):
-                        a, b = ring[j][2], ring[(j + 1) % ln][2]
-                        ta, tb = a + m, b + m
-                        idx += [(a, b, tb), (a, tb, ta)]
-                contour = _contour(rings)
-                tris = _ear_clip(contour) if contour else []
-                if tris:
-                    got = sum(abs(_area([contour[t[0]], contour[t[1]], contour[t[2]]])) for t in tris)
-                    want = abs(_area(rings[0])) - sum(abs(_area(r)) for r in rings[1:])
-                    good = all(_inside(sum(contour[t][0] for t in tri) / 3.0,
-                                       sum(contour[t][1] for t in tri) / 3.0, rings) for tri in tris)
-                    if not (abs(got - want) <= max(1e-6, 1e-6 * want) and good):
-                        tris = []
-                if not tris:
-                    outer = rings[0]
-                    tris = [(0, j, j + 1) for j in range(1, len(outer) - 1)]
-                    contour = outer
-                    degraded += 1
-                for t in tris:
-                    idx.append((m + contour[t[0]][2], m + contour[t[1]][2], m + contour[t[2]][2]))
+    def tasks():
+        for cell, keys in ordered_cells:
+            slices = [slice(int(starts[i]), int(starts[i]) + counts[i]) for i in keys]
+            arrays = [np.concatenate([values[part] for part in slices])
+                      for values in (flat_lon, flat_lat, ground, flat_h, plane_e, plane_n)]
+            yield (cell, [rings_list[i] for i in keys], [counts[i] for i in keys],
+                   *arrays, out_dir, out_format, building_style,
+                   [feature_functions[i] for i in keys] if feature_functions else None, glass_alpha)
 
-        tri = np.asarray(idx, dtype=np.uint32).reshape(-1, 3)
-        positions = xyz.astype(np.float32)
-        uri = f"tile/{cx}/{cy}.{out_format}"
-        hs = [float(flat_h[int(starts[i])]) for i in keys]
-        if out_format == "glb":
-            write_glb(os.path.join(out_dir, uri), positions, _vertex_normals(xyz, tri),
-                      batch, tri, center, hs)
-        else:
-            write_b3dm(os.path.join(out_dir, uri), positions, _vertex_normals(xyz, tri), batch, tri,
-                       center, hs)
+    children = [None] * tile_total
+    for tile_number, (index, result) in enumerate(_tile_results(tasks(), worker_count), start=1):
+        child, west, south, east, north, residual, tile_degraded = result
+        children[index] = child
+        lon_min, lat_min = min(lon_min, west), min(lat_min, south)
+        lon_max, lat_max = max(lon_max, east), max(lat_max, north)
+        worst = max(worst, residual)
+        degraded += tile_degraded
+        if tile_number == 1 or tile_number % progress_step == 0 or tile_number == tile_total:
+            elapsed = time.perf_counter() - tile_started
+            print(f"进度: 已写入 {tile_number}/{tile_total} 个瓦片，用时 {elapsed:.1f} 秒", flush=True)
 
-        mid = (positions.max(axis=0) + positions.min(axis=0)) / 2.0
-        half = (positions.max(axis=0) - positions.min(axis=0)) / 2.0
-        children.append({
-            "content": {"uri": uri},
-            "boundingVolume": {"box": [float(center[i] + mid[i]) for i in range(3)]
-                               + [float(half[0]), 0, 0, 0, float(half[1]), 0, 0, 0, float(half[2])]},
-            "geometricError": 0.0,
-            "refine": "REPLACE",
-        })
-        lon_min = min(lon_min, float(t_lon.min()))
-        lon_max = max(lon_max, float(t_lon.max()))
-        lat_min = min(lat_min, float(t_lat.min()))
-        lat_max = max(lat_max, float(t_lat.max()))
-        step = max(1, m // 200)
-        for j in range(0, m, step):
-            worst = max(worst, float(np.linalg.norm(positions[j] - (base[j] - center))))
-            worst = max(worst, float(np.linalg.norm(positions[m + j] - (top[j] - center))))
+    if building_style == "futuristic":
+        # Include the outward ledges in the geographic root volume as well.
+        latitude_margin = 1.0 / 110000.0
+        longitude_margin = latitude_margin / max(math.cos(max(abs(lat_min), abs(lat_max)) * D2R), 1e-6)
+        lon_min -= longitude_margin
+        lon_max += longitude_margin
+        lat_min = max(-90.0, lat_min - latitude_margin)
+        lat_max = min(90.0, lat_max + latitude_margin)
 
     with open(os.path.join(out_dir, "tileset.json"), "w", encoding="utf-8") as fh:
         json.dump({
