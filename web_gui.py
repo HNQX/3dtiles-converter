@@ -105,7 +105,8 @@ def start(fields):
         STATE.update(running=True, code=None, cancelled=False,
                      phase="scan" if mode == "osgb" else "prep",
                      started=time.time(), mode=mode,
-                     out=task_spec.text(fields, "tif_out" if mode == "gcj" else "out"),
+                     out=(args[args.index("--out") + 1] if mode == "pbf_clip"
+                          else task_spec.text(fields, "tif_out" if mode == "gcj" else "out")),
                      tiles=0)
         LOG.clear()
         LOG_SEQ[0] = 0
@@ -128,7 +129,7 @@ def cancel():
 def state(since):
     with LOCK:
         lines = [dict(e) for e in LOG if e["i"] > since]
-        if STATE["running"] and STATE["phase"] == "convert":
+        if STATE["running"] and STATE["phase"] == "convert" and STATE.get("mode") != "pbf_clip":
             STATE["tiles"] = (count_terrain(STATE["out"])
                                if STATE.get("mode") == "terrain"
                                else count_b3dm(STATE["out"]))
@@ -136,7 +137,8 @@ def state(since):
             "running": STATE["running"],
             "code": STATE["code"],
             "phase": STATE["phase"],
-            "phaseText": PHASE_TEXT.get(STATE["phase"], STATE["phase"]),
+            "phaseText": ("OSMIUM 处理中" if STATE["running"] and STATE.get("mode") == "pbf_clip"
+                          else PHASE_TEXT.get(STATE["phase"], STATE["phase"])),
             "elapsed": int(time.time() - STATE["started"]) if STATE["running"] else 0,
             "out": STATE["out"],
             "tiles": STATE["tiles"],
@@ -244,10 +246,26 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
   <label><input type="radio" name="mode" value="osgb">倾斜摄影 OSGB</label>
   <label><input type="radio" name="mode" value="gcj">GCJ-02 影像纠偏</label>
   <label><input type="radio" name="mode" value="terrain">DEM 转 Cesium 地形</label>
+  <label><input type="radio" name="mode" value="pbf_clip">OSMIUM 工具</label>
 </div>
 
 <div class="card">
   <h2>基本参数</h2>
+  <div class="row pbf-clip-only hidden">
+    <div class="field"><label>功能</label><select id="osmium_operation"><option>裁剪</option><option>标签筛选</option><option>合并</option><option>引用检查</option><option>文件信息</option><option>格式转换</option><option>GeoJSON 导出</option><option>标签统计</option><option>对象提取</option><option>数据排序</option><option>增量更新</option><option>差异比较</option><option>生成变更</option><option>历史筛选</option></select><div class="hint" id="osmium_hint"></div></div>
+    <div class="field"><label>第二输入</label><input type="text" id="osmium_secondary"></div>
+    <div class="field"><label>功能参数</label><input id="osmium_parameter"><div class="hint">筛选填写标签表达式，对象提取填写 n123 w456，历史筛选填写 ISO 时间。增量更新按底图、变更文件顺序输入。</div></div>
+    <div class="field"><label>输入文件（多个完整路径以 | 分隔）</label><input type="text" id="clip_pbf_in"></div>
+    <div class="field"><label>裁剪 GeoJSON（完整路径）</label><input type="text" id="clip_geojson"><div class="hint">WGS84 经纬度 Polygon / MultiPolygon</div></div>
+    <div class="field"><label>输出文件（扩展名决定格式）</label><input type="text" id="clip_pbf_out"></div>
+  </div>
+  <div class="pbf-clip-only hidden"><div id="osmium_presets" class="hidden">
+    <button type="button" data-rule="wr/building">建筑</button>
+    <button type="button" data-rule="w/highway">道路</button>
+    <button type="button" data-rule="wr/natural=water wr/waterway">水域</button>
+    <button type="button" data-rule="wr/landuse=forest,grass,meadow wr/leisure=park wr/natural=wood">绿地</button>
+    <button type="button" data-rule="w/railway">铁路</button>
+  </div></div>
   <div class="row">
     <div class="field shp-only"><label>输入 SHP（.shp 完整路径）</label><input type="text" id="shp"><div class="hint">容器里填挂载进来的路径，如 /data/buildings.shp</div></div>
     <div class="field osgb-only hidden"><label>OSGB 成果目录</label><input type="text" id="osgb"><div class="hint">需含 Data\\ 与 metadata.xml</div></div>
@@ -269,7 +287,7 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
   </div>
 </div>
 
-<div class="card">
+<div class="card convert-only">
   <h2>高级参数</h2>
   <div class="row">
     <div class="field shp-only"><label>范围 bbox</label><input type="text" id="bbox" placeholder="minx,miny,maxx,maxy"></div>
@@ -280,14 +298,9 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
       <option value="native">纯 Python 写出（无 LOD，可出 glb）</option>
     </select></div>
   <div class="field shp-only"><label>建筑外观</label><select id="building_style">
-    <option value="white">白膜</option>
-    <option value="textured">随机贴图</option>
-    <option value="civic">政务科技风</option>
-    <option value="fresh">清新配色</option>
-    <option value="neon">霓虹夜景（自发光）</option>
-    <option value="ice">冷白科技（半透明）</option>
-    <option value="futuristic">未来科技（冷白楼板线）</option>
-  </select><div class="hint">内置外墙/屋顶纹理，冷白科技含半透明立面与淡蓝轮廓线；光晕需开启 Cesium Bloom</div></div>
+    <option value="white">白模</option><option value="futuristic">冷白玻璃</option><option value="dark">暗黑玻璃</option>
+  </select><div class="hint">冷白和暗黑玻璃共用 OSM 建筑造型</div></div>
+  <div class="field shp-only"><label>纹理分类规则</label><select id="texture_rule"><option value="1">规则1：按楼层和面积</option><option value="2">规则2：空间连续随机</option></select><div class="hint">规则2以片区为单位控制变化，避免相邻建筑风格突变</div></div>
   <div class="field shp-only"><label>输出格式</label><select id="out_format">
     <option value="b3dm">b3dm（3D Tiles 1.0）</option>
     <option value="glb">glb（3D Tiles 1.1）</option>
@@ -360,9 +373,10 @@ font:12px/1.45 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:
 </div>
 <script>
 let seq=0, polling=null, cfg={}, locked=false, autoOut="", autoTif="";
+const OSMIUM_FORMS=__OSMIUM_FORMS__;
 const TOOL_ARGS={shp:"--enable-lod --enable-simplify",osgb:"--enable-simplify"};
 const $=id=>document.getElementById(id);
-const names=["shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","building_style","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_geoid","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
+const names=["osmium_operation","osmium_parameter","osmium_secondary","clip_pbf_in","clip_geojson","clip_pbf_out","shp","osgb","out","height_field","dem","geoid","margin","bbox","limit","name","work","bat","tool_args","engine","tile_size","out_format","building_style","texture_rule","visible_km","tif_in","tif_out","epsg","grid","terrain_dem","terr_geoid","terr_name","terr_threads","terr_grid","terr_method","terr_format","terr_storage","terr_maxzoom","terr_nodata","terr_fill_value","terr_cesium_dir"];
 function fields(){
   const v={mode:document.querySelector('input[name=mode]:checked').value};
   names.forEach(n=>v[n]=$(n)?$(n).value.trim():"");
@@ -381,15 +395,49 @@ function gcjAutoOut(){
   const cur=$("tif_out").value.trim();
   if(!cur||cur===autoTif){autoTif=auto;$("tif_out").value=auto;}
 }
+let osmiumPrevious=null; const osmiumOutputs={}, osmiumValues={};
+const osmiumOperationFields=["osmium_parameter","osmium_secondary"];
+function syncOsmiumForm(){
+  const op=$("osmium_operation").value, f=OSMIUM_FORMS[op];
+  if(osmiumPrevious!==op){
+    if(osmiumPrevious!==null){
+      osmiumOutputs[osmiumPrevious]=$("clip_pbf_out").value;
+      osmiumValues[osmiumPrevious]=Object.fromEntries(osmiumOperationFields.map(id=>[id,$(id).value]));
+    }
+    if(osmiumPrevious!==null){
+      $("clip_pbf_out").value=osmiumOutputs[op]||"";
+      osmiumOperationFields.forEach(id=>{$(id).value=(osmiumValues[op]||{})[id]||"";});
+    }
+    osmiumPrevious=op;
+  }
+  const row=(id,label,visible)=>{const el=$(id).closest(".field");el.classList.toggle("hidden",!visible);el.querySelector("label").textContent=label;};
+  row("clip_pbf_in",f.input,true);
+  row("osmium_secondary",f.secondary,!!f.secondary);
+  row("clip_geojson","裁剪 GeoJSON",f.polygon);
+  row("osmium_parameter",f.parameter,!!f.parameter);
+  row("clip_pbf_out",f.output,!!f.output);
+  $("osmium_hint").textContent=f.hint+(f.output?"。输出格式 "+f.suffix:"。结果显示在运行日志。");
+  $("clip_pbf_in").placeholder=op==="合并"?"多个完整路径以 | 分隔":"输入文件完整路径";
+  $("osmium_secondary").placeholder=op==="增量更新"?"多个变更文件路径以 | 分隔":"新数据文件完整路径";
+  $("osmium_parameter").placeholder=f.hint;
+  $("osmium_parameter").closest(".field").querySelector(".hint").textContent=f.hint;
+  $("clip_pbf_out").placeholder=f.suffix;
+  $("osmium_presets").classList.toggle("hidden",op!=="标签筛选");
+}
+$("osmium_operation").addEventListener("change",syncOsmiumForm);
+document.querySelectorAll("[data-rule]").forEach(button=>button.onclick=()=>{$("osmium_parameter").value=button.dataset.rule;});
 function applyMode(){
   const m=fields().mode;
+  document.querySelectorAll(".pbf-clip-only").forEach(e=>e.classList.toggle("hidden",m!=="pbf_clip"));
+  document.querySelectorAll(".convert-only").forEach(e=>e.classList.toggle("hidden",m==="pbf_clip"));
   document.querySelectorAll(".shp-only").forEach(e=>e.classList.toggle("hidden",m!=="shp"));
   document.querySelectorAll(".osgb-only").forEach(e=>e.classList.toggle("hidden",m!=="osgb"));
   document.querySelectorAll(".gcj-only").forEach(e=>e.classList.toggle("hidden",m!=="gcj"));
   document.querySelectorAll(".terrain-only").forEach(e=>e.classList.toggle("hidden",m!=="terrain"));
-  document.querySelectorAll(".tiles-only").forEach(e=>e.classList.toggle("hidden",m==="gcj"||m==="terrain"));
-  document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m==="gcj"));
+  document.querySelectorAll(".tiles-only").forEach(e=>e.classList.toggle("hidden",m==="gcj"||m==="terrain"||m==="pbf_clip"));
+  document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m==="gcj"||m==="pbf_clip"));
   document.querySelectorAll(".mode-tabs label").forEach(l=>l.classList.toggle("active",l.querySelector("input").value===m));
+  if(m==="pbf_clip"){syncOsmiumForm();return;}
   if(m==="gcj"){gcjAutoOut();return;}
   if(m==="terrain"){
     const src=$("terrain_dem").value.trim();
@@ -458,7 +506,7 @@ function syncFormat(){
 }
 $("out_format").addEventListener("change",syncFormat);
 $("building_style").addEventListener("change",()=>{
-  if(["textured","civic","fresh","neon","ice","futuristic"].includes($("building_style").value))$("engine").value="native";
+  if(["futuristic","dark"].includes($("building_style").value))$("engine").value="native";
   syncEngine();
 });
 $("epsg").addEventListener("change",gcjAutoOut);
@@ -470,7 +518,7 @@ function syncTerrFormat(){
 $("terr_format").addEventListener("change",syncTerrFormat);
 $("engine").addEventListener("change",()=>{
   if($("engine").value==="tool"&&$("out_format").value==="glb")$("out_format").value="b3dm";
-  if($("engine").value==="tool"&&["textured","civic","fresh","neon","ice","futuristic"].includes($("building_style").value))$("building_style").value="white";
+  if($("engine").value==="tool"&&["futuristic","dark"].includes($("building_style").value))$("building_style").value="white";
   syncEngine();
 });
 async function jpost(u,b){const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});return r.json();}
@@ -534,6 +582,10 @@ names.forEach(n=>{const el=$(n);if(el)el.oninput=applyMode;});
 })();
 </script></body></html>
 """
+
+
+from osmium_tools import OPERATIONS as _OSMIUM_OPERATIONS, form_for as _osmium_form
+PAGE = PAGE.replace("__OSMIUM_FORMS__", json.dumps({key: _osmium_form(key) for key in _OSMIUM_OPERATIONS}, ensure_ascii=False))
 
 
 class Handler(BaseHTTPRequestHandler):

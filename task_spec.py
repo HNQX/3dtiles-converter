@@ -29,6 +29,7 @@ GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
 GCJ_SCRIPT = os.path.join(BASE, "gcj_raster.py")
 TERRAIN_SCRIPT = os.path.join(BASE, "dem_terrain.py")
 OSM_CITY_SCRIPT = os.path.join(BASE, "osm_city_scene.py")
+PBF_CLIP_SCRIPT = os.path.join(BASE, "pbf_clip.py")
 TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
 
@@ -59,12 +60,17 @@ def tool_ready(bat=None):
     return os.path.exists(os.path.join(os.path.dirname(os.path.abspath(bat)), "_3dtile.exe"))
 
 
+SHP_BUILDING_STYLES = {"white": "白模", "futuristic": "冷白玻璃", "dark": "暗黑玻璃"}
+BUILDING_PRESETS = {"residential": "普通住宅", "office": "特色办公",
+                    "low": "低层建筑", "highrise": "高层塔楼"}
+
+
 def resolve_engine(engine, out_format="b3dm", bat=None, building_style="white"):
     """把 auto 解析成实际引擎，glb 和建筑贴图由 native 写出。"""
     engine = engine or "auto"
     if engine != "auto":
         return engine
-    if out_format == "glb" or building_style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+    if out_format == "glb" or building_style in ("textured", "civic", "fresh", "neon", "ice", "futuristic", "dark"):
         return "native"
     return "tool" if tool_ready(bat) else "native"
 
@@ -74,6 +80,9 @@ FIELDS = {
     "shp": "",
     "osgb": "",
     "osm_pbf": "",
+    "clip_pbf_in": "",
+    "clip_geojson": "",
+    "clip_pbf_out": "",
     "osm_shp": "",
     "osm_height_field": "Height",
     "osm_clip": "",
@@ -97,6 +106,7 @@ FIELDS = {
     "workers": "0",
     "out_format": "b3dm",
     "building_style": "white",
+    "texture_rule": "1",
     "visible_km": "",
     "draco": False,
     "no_convert": False,
@@ -260,9 +270,12 @@ def build_osm_city_command(v, errors):
         errors.append(f"找不到 OSM PBF 文件：{pbf}")
     if not out:
         errors.append("请填写输出目录")
+    style = text(v, "osm_building_style") or "futuristic"
+    if style not in SHP_BUILDING_STYLES:
+        errors.append("建筑外观只能是 white、futuristic 或 dark")
     args = [PYTHON, "-u", OSM_CITY_SCRIPT, "--pbf", pbf, "--out", out,
             "--height-field", text(v, "osm_height_field") or "Height",
-            "--building-style", "futuristic", "--out-format", "b3dm"]
+            "--building-style", style, "--out-format", "b3dm"]
     if v.get("osm_buildings_only"):
         args.append("--buildings-only")
     for key, flag, label in (("osm_shp", "--shp", "建筑 SHP"),
@@ -303,10 +316,52 @@ def build_osm_city_command(v, errors):
     return args, None
 
 
+def build_pbf_clip_command(v, errors):
+    """Validate the standalone PBF polygon clipping task."""
+    source = text(v, "clip_pbf_in")
+    polygon = text(v, "clip_geojson")
+    output = text(v, "clip_pbf_out")
+    for path, label in ((source, "输入 PBF"), (polygon, "裁剪 GeoJSON")):
+        if not path:
+            errors.append(f"请选择{label}文件")
+        elif not os.path.isfile(path):
+            errors.append(f"找不到{label}文件：{path}")
+    if not output:
+        errors.append("请填写输出 PBF 文件")
+    elif source and os.path.normcase(os.path.realpath(source)) == os.path.normcase(os.path.realpath(output)):
+        errors.append("输出 PBF 不能与输入 PBF 相同")
+    if errors:
+        return None, "\n".join(errors)
+    return [PYTHON, "-u", PBF_CLIP_SCRIPT, "--input", source,
+            "--clip", polygon, "--out", output], None
+
+
 def build_command(v):
     """界面字段 -> 子进程命令行；返回 (args, 错误信息)，出错时 args 为 None。"""
     errors = []
     mode = text(v, "mode")
+    if mode == "pbf_clip" and text(v, "osmium_operation"):
+        import json
+        from osmium_tools import command_for, OPERATIONS, form_for
+        operation = text(v, "osmium_operation")
+        inputs = [p.strip() for p in text(v, "clip_pbf_in").split("|") if p.strip()]
+        if operation in OPERATIONS and form_for(operation)["secondary"]:
+            secondary = [p.strip() for p in text(v, "osmium_secondary").split("|") if p.strip()]
+            if len(inputs) != 1 or not secondary:
+                return None, "请选择一个底图或旧数据文件，并单独选择变更或新数据文件"
+            inputs += secondary
+        parameter = text(v, "clip_geojson") if operation == "裁剪" else text(v, "osmium_parameter")
+        try:
+            command_for(operation, inputs, parameter)
+            from osmium_tools import validate_output
+            output = text(v, "clip_pbf_out") if OPERATIONS[operation][2] else ""
+            validate_output(operation, inputs, output, parameter)
+        except (ValueError, KeyError) as error:
+            return None, str(error)
+        return [PYTHON, "-u", os.path.join(BASE, "osmium_tools.py"), "--operation", operation,
+                "--inputs", json.dumps(inputs), "--parameter", parameter, "--out", output], None
+    if mode == "pbf_clip":
+        return build_pbf_clip_command(v, errors)
     if mode == "gcj":
         return build_gcj_command(v, errors)
     if mode == "terrain":
@@ -349,14 +404,19 @@ def build_command(v):
     # 先把 auto 解析成实际引擎再校验/拼参数：glb 只能由 native 写，
     # 回写 v["engine"] 让 append_common 与界面运行态快照拿到一致的结果
     style = text(v, "building_style") or "white"
-    if style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
-        errors.append("建筑外观只能是 white、textured、civic、fresh、neon、ice 或 futuristic")
+    if style not in SHP_BUILDING_STYLES:
+        errors.append("建筑外观只能是 white、futuristic 或 dark")
     engine = resolve_engine(text(v, "engine") or "auto", fmt, text(v, "bat") or None,
                             building_style=style)
-    if style in ("textured", "civic", "fresh", "neon", "ice", "futuristic") and engine == "tool":
+    if style in ("textured", "civic", "fresh", "neon", "ice", "futuristic", "dark") and engine == "tool":
         errors.append("建筑外观需要纯 Python 引擎，请选择「自动」或「纯 Python」")
     if style != "white":
         args += ["--building-style", style]
+    if style in ("futuristic", "dark"):
+        rule = text(v, "texture_rule") or "1"
+        if rule not in ("1", "2"):
+            errors.append("纹理规则只能选择 1 或 2")
+        args += ["--texture-rule", rule]
     v["engine"] = engine
     args += ["--engine", engine]
     if engine == "native":

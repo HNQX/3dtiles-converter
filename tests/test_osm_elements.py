@@ -1,4 +1,4 @@
-"""Real PBF regressions for non-building geometry and the scene entry point."""
+﻿"""Real PBF regressions for non-building geometry and the scene entry point."""
 from collections import Counter
 import json
 import math
@@ -13,7 +13,10 @@ from pyproj import Transformer
 from shapely.geometry import LineString, Point, box, shape
 
 import osm_city_scene as scene
-from osm_scene_elements import COLORS, ROAD_COLORS, _append_facility, _append_profile_solid, _append_road, _road_junction_masks, _facility_radius, _height, build_elements
+from osm_scene_elements import (COLORS, ROAD_COLORS, _append_facility, _append_profile_solid,
+                                 _append_road, _append_subway_station, _road_junction_masks,
+                                 _facility_radius, _height, _append_tree, _scatter_green_trees,
+                                 _ground_texture, build_elements)
 
 
 def sample_pbf(path, elements=True, building=False):
@@ -79,7 +82,7 @@ def read_mesh(path):
     def accessor(index):
         item = document["accessors"][index]
         view = document["bufferViews"][item["bufferView"]]
-        width = {"SCALAR": 1, "VEC3": 3}[item["type"]]
+        width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3}[item["type"]]
         dtype = {5126: "<f4", 5125: "<u4", 5123: "<u2"}[item["componentType"]]
         offset = view.get("byteOffset", 0) + item.get("byteOffset", 0)
         return np.frombuffer(blob, dtype=dtype, count=item["count"] * width, offset=offset).reshape(-1, width)
@@ -113,6 +116,62 @@ def read_road_surfaces(output, project, highway):
 
 
 class OSMElementsTests(unittest.TestCase):
+    def test_ground_textures_are_valid_png_and_tree_geometry_is_deterministic(self):
+        import zlib
+
+        for kind in ("green", "water"):
+            image = _ground_texture(kind)
+            self.assertEqual(image[:8], bytes((137, 80, 78, 71, 13, 10, 26, 10)))
+            offset = 8
+            chunks = []
+            while offset < len(image):
+                length = struct.unpack_from(">I", image, offset)[0]
+                chunk_type = image[offset + 4:offset + 8]
+                payload = image[offset + 8:offset + 8 + length]
+                checksum = struct.unpack_from(">I", image, offset + 8 + length)[0]
+                self.assertEqual(checksum, zlib.crc32(chunk_type + payload) & 0xffffffff)
+                chunks.append((chunk_type, payload))
+                offset += length + 12
+            self.assertEqual(chunks[-1][0], b"IEND")
+            self.assertEqual(struct.unpack_from(">II", chunks[0][1]), (64, 64))
+
+        generated_meshes = []
+        for _ in range(2):
+            vertices, triangles, colors = [], [], []
+            _append_tree(vertices, triangles, 4.0, 7.0, colors, seed=1234)
+            self.assertEqual(len(vertices), len(colors))
+            self.assertTrue(np.isfinite(vertices).all())
+            self.assertTrue(all(0 <= index < len(vertices)
+                                for triangle in triangles for index in triangle))
+            generated_meshes.append((vertices, triangles, colors))
+        self.assertEqual(generated_meshes[0], generated_meshes[1])
+
+    def test_green_tree_scatter_stays_inside_and_avoids_obstacles(self):
+        green = box(0, 0, 100, 100)
+        road = box(45, 0, 55, 100)
+        features = [("green", green, 0.04, "way/park", None,
+                     {"leisure": "park"}, None, None),
+                    ("road", road, 0.025, "way/road", None,
+                     {"highway": "primary"}, None, None),
+                    ("water", box(0, 0, 10, 10), 0.06, "way/water", None,
+                     {"natural": "water"}, None, None),
+                    ("tree", Point(25, 25), 5.1, "node/tree", None,
+                     {"natural": "tree"}, None, None)]
+        generated = _scatter_green_trees(list(features), [box(65, 65, 75, 75)], Counter())
+        trees = [feature for feature in generated if feature[0] == "tree"
+                 and feature[3].startswith("generated_tree/")]
+        self.assertTrue(trees)
+        planting_area = green.buffer(-2.2)
+        obstacles = [road, box(0, 0, 10, 10), box(65, 65, 75, 75), Point(25, 25).buffer(3)]
+        tree_points = [feature[1] for feature in trees]
+        for point in tree_points:
+            self.assertTrue(planting_area.covers(point))
+            footprint = point.buffer(2.0)
+            self.assertTrue(all(not footprint.intersects(obstacle) for obstacle in obstacles))
+        for index, point in enumerate(tree_points):
+            self.assertTrue(all(point.distance(other) >= 3.0
+                                for other in tree_points[index + 1:]))
+
     def test_junction_masks_clear_crossing_markings_and_keep_continuations(self):
         horizontal = LineString([(-40, 0), (0, 0), (40, 0)])
         vertical = LineString([(0, -40), (0, 0), (0, 40)])
@@ -338,7 +397,8 @@ class OSMElementsTests(unittest.TestCase):
             properties = {item["properties"]["source"]: item["properties"]
                           for item in metadata["features"]}
             self.assertTrue(properties["way/541644147"]["subway_station"])
-            self.assertEqual(properties["way/541644147"]["height_m"], -0.45)
+            self.assertAlmostEqual(properties["way/541644147"]["height_m"], 0.195)
+            self.assertAlmostEqual(properties["way/541644147"]["station_surface_projection_height_m"], 0.18)
             self.assertNotIn("subway_station", properties["way/541644148"])
             for source_id in range(541644149, 541644155):
                 self.assertNotIn("subway_station", properties[f"way/{source_id}"])
@@ -405,7 +465,7 @@ class OSMElementsTests(unittest.TestCase):
         stats = {}
         self.assertEqual(_height({"landuse": "grass", "layer": "2"}, stats), 0.15)
         self.assertEqual(stats.get("bridge_height_estimates", 0), 0)
-        self.assertEqual(_height({"highway": "residential", "layer": "1"}, stats), 0.15)
+        self.assertEqual(_height({"highway": "residential", "layer": "1"}, stats), 4.5)
         self.assertEqual(_height({"highway": "primary", "bridge": "yes", "layer": "2"}, stats), 8.0)
         self.assertEqual(_height({"highway": "footway", "bridge": "boardwalk"}, stats), 0.35)
 
@@ -461,8 +521,24 @@ class OSMElementsTests(unittest.TestCase):
                     root_region = tileset["root"]["boundingVolume"]["region"]
                     for child in tileset["root"]["children"]:
                         document, positions, normals, triangles, colors = read_mesh(output / child["content"]["uri"])
-                        self.assertNotIn("images", document)
-                        self.assertNotIn("textures", document)
+                        category = child["extras"]["category"]
+                        if category in {"green", "water", "waterway"}:
+                            self.assertIn("images", document)
+                            self.assertIn("textures", document)
+                            textured = [primitive for primitive in document["meshes"][0]["primitives"]
+                                        if "TEXCOORD_0" in primitive["attributes"]]
+                            self.assertTrue(textured)
+                            uv_index = textured[0]["attributes"]["TEXCOORD_0"]
+                            uv = read_mesh(output / child["content"]["uri"])[0]["accessors"][uv_index]
+                            self.assertEqual(uv["type"], "VEC2")
+                            self.assertEqual(uv["count"], len(positions))
+                            image = document["images"][0]
+                            image_view = document["bufferViews"][image["bufferView"]]
+                            self.assertEqual(image["mimeType"], "image/png")
+                            self.assertGreaterEqual(image_view["byteLength"], 64)
+                        else:
+                            self.assertNotIn("images", document)
+                            self.assertNotIn("textures", document)
                         self.assertTrue(np.isfinite(positions).all())
                         self.assertTrue(np.isfinite(normals).all())
                         np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1, atol=1e-5)
@@ -848,14 +924,26 @@ class OSMElementsTests(unittest.TestCase):
         station_vertices, station_triangles, station_colors = [], [], []
         _append_subway_station(station_vertices, station_triangles, footprint,
                                station_colors, [road])
-        self.assertLess(max(vertex[2] for vertex in station_vertices), 0)
+        self.assertAlmostEqual(max(vertex[2] for vertex in station_vertices), 0.195)
+        self.assertGreater(max(vertex[2] for vertex in station_vertices), 0)
         self.assertEqual(len(station_vertices), len(station_colors))
         self.assertGreater(len(station_triangles), 0)
-        self.assertAlmostEqual(max(vertex[2] for vertex in station_vertices), -0.44)
+        station_top = [vertex for vertex in station_vertices if abs(vertex[2] - 0.18) < 1e-9]
+        self.assertGreater(len(station_top), 0)
+        self.assertIn((0.52, 0.86, 1.0), station_colors)
         from shapely.ops import unary_union
         clipped_station = footprint.difference(road)
         self.assertEqual(clipped_station.intersection(road).area, 0)
         self.assertEqual(footprint.area, 640)
+
+        blocked_station = []
+        blocked_triangles = []
+        blocked_colors = []
+        _append_subway_station(blocked_station, blocked_triangles, footprint,
+                               blocked_colors, [road], [box(-12, -8, -8, 8)])
+        self.assertAlmostEqual(max(vertex[0] for vertex in blocked_station
+                                   if abs(vertex[2] - 0.18) < 1e-9), 20.0)
+        self.assertEqual(len(blocked_station), len(blocked_colors))
         self.assertLess(len(subway_triangles), len(meshes["rail"][1]))
         self.assertIn((0.29, 0.21, 0.15), meshes["rail"][2])
         self.assertIn((0.73, 0.77, 0.80), meshes["rail"][2])

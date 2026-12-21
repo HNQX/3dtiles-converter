@@ -24,6 +24,7 @@ from task_spec import (
     GCJ_SCRIPT,
     GEOID_TOOL,
     OSM_CITY_SCRIPT,
+    PBF_CLIP_SCRIPT,
     PYTHON,
     SCRIPT,
     TERRAIN_SCRIPT,
@@ -44,9 +45,7 @@ ENGINE_NAME = {label: value for label, value in ENGINES}
 WEB_PORT = 8765
 FORMATS = [("b3dm（3D Tiles 1.0）", "b3dm"), ("glb（3D Tiles 1.1）", "glb")]
 FORMAT_NAME = {label: value for label, value in FORMATS}
-BUILDING_STYLES = [("白模", "white"), ("随机贴图（窗户立面、屋顶）", "textured"),
-                   ("政务科技风", "civic"), ("清新配色", "fresh"), ("霓虹夜景（自发光）", "neon"), ("冷白科技（半透明）", "ice"),
-                   ("未来科技（冷白楼板线）", "futuristic")]
+BUILDING_STYLES = [("白模", "white"), ("冷白玻璃", "futuristic"), ("暗黑玻璃", "dark")]
 BUILDING_STYLE_NAME = {label: value for label, value in BUILDING_STYLES}
 # GUI 经 pythonw 启动、自身没有控制台：不加 CREATE_NO_WINDOW 时 Windows 会给每个
 # 任务子进程新分配一个黑色控制台窗口，用户关掉它或按 Ctrl+C 就会以 0xC000013A
@@ -116,6 +115,9 @@ class App:
             "shp": tk.StringVar(),
             "osgb": tk.StringVar(),
             "osm_pbf": tk.StringVar(),
+            "clip_pbf_in": tk.StringVar(),
+            "clip_geojson": tk.StringVar(),
+            "clip_pbf_out": tk.StringVar(),
             "osm_shp": tk.StringVar(),
             "osm_height_field": tk.StringVar(value="Height"),
             "osm_clip": tk.StringVar(),
@@ -123,9 +125,10 @@ class App:
             "osm_tile_size": tk.StringVar(value="256"),
             "osm_workers": tk.StringVar(value="0"),
             "osm_buildings_only": tk.BooleanVar(value=False),
-            "osm_building_style": tk.StringVar(value="冷白科技（半透明玻璃与楼板轮廓）"),
+            "osm_building_style": tk.StringVar(value="冷白玻璃"),
             "out": tk.StringVar(),
             "height_field": tk.StringVar(value="Height"),
+            "texture_rule": tk.StringVar(value="规则1：按楼层和面积"),
             "dem": tk.StringVar(),
             "geoid": tk.StringVar(),
             "margin": tk.StringVar(value="5"),
@@ -294,14 +297,17 @@ class App:
         self.notebook.add(page_osgb, text="倾斜摄影 OSGB")
         self.notebook.add(page_gcj, text="影像纠偏")
         self.notebook.add(page_terrain, text="DEM 地形")
+        page_clip = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(page_clip, text="OSMIUM 工具")
         self._tab_modes = {str(page): mode for page, mode in (
             (page_shp, "shp"), (page_osm, "osm_city_scene"), (page_osgb, "osgb"),
-            (page_gcj, "gcj"), (page_terrain, "terrain"))}
+            (page_gcj, "gcj"), (page_terrain, "terrain"), (page_clip, "pbf_clip"))}
         self._build_shp_page(page_shp)
         self._build_osm_page(page_osm)
         self._build_osgb_page(page_osgb)
         self._build_gcj_page(page_gcj)
         self._build_terrain_page(page_terrain)
+        self._build_pbf_clip_page(page_clip)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab)
 
         logbox = ttk.LabelFrame(pane, text="运行日志", padding=12)
@@ -358,6 +364,102 @@ class App:
             for w in self.widgets.get(key, []):
                 w.bind("<<ComboboxSelected>>", lambda _e, k=key: self._sync_terr_hints())
 
+    def _build_pbf_clip_page(self, page):
+        from osmium_tools import OPERATIONS
+        self.vars["osmium_operation"] = tk.StringVar(value="裁剪")
+        self.vars["osmium_parameter"] = tk.StringVar()
+        self.vars["osmium_secondary"] = tk.StringVar()
+        chooser = ttk.LabelFrame(page, text="OSMIUM 功能", padding=8)
+        chooser.pack(fill="x")
+        self._row(chooser, 0, "osmium_operation", "选择功能", values=list(OPERATIONS))
+        self.osmium_hint = tk.StringVar()
+        self._lbl(chooser, 1, self.osmium_hint, wrap=700)
+        basic = ttk.LabelFrame(page, text="输入与输出", padding=8)
+        basic.pack(fill="x")
+        self._row(basic, 0, "clip_pbf_in", "输入文件", browse=self._pick_clip_pbf)
+        self._row(basic, 1, "clip_geojson", "裁剪 GeoJSON", browse=self._pick_clip_geojson,
+                  hint="WGS84 经纬度 Polygon / MultiPolygon")
+        self._row(basic, 2, "osmium_parameter", "功能参数")
+        self._row(basic, 3, "clip_pbf_out", "输出文件", browse=self._pick_clip_output)
+        self._row(basic, 5, "osmium_secondary", "第二输入", browse=self._pick_osmium_secondary)
+        presets = ttk.Frame(basic)
+        presets.grid(row=5, column=0, columnspan=3, sticky="w")
+        for label, rule in (("建筑", "wr/building"), ("道路", "w/highway"), ("水域", "wr/natural=water wr/waterway"), ("绿地", "wr/landuse=forest,grass,meadow wr/leisure=park wr/natural=wood"), ("铁路", "w/railway")):
+            ttk.Button(presets, text=label, command=lambda r=rule: self.vars["osmium_parameter"].set(r)).pack(side="left", padx=3)
+        rows = {row: [widget for widget in basic.grid_slaves(row=row) if widget is not presets]
+                for row in (0, 1, 2, 3, 5)}
+        self._osmium_rows = rows
+        self._osmium_presets = presets
+        self._osmium_outputs = {}
+        operation_values = {}
+        operation_fields = ("osmium_parameter", "osmium_secondary")
+        previous_operation = [None]
+        def refresh(*_):
+            from osmium_tools import form_for
+            operation = self.vars["osmium_operation"].get()
+            form = form_for(operation)
+            if previous_operation[0] is not None and previous_operation[0] != operation:
+                self._osmium_outputs[previous_operation[0]] = self.vars["clip_pbf_out"].get()
+                operation_values[previous_operation[0]] = {key: self.vars[key].get() for key in operation_fields}
+                self.vars["clip_pbf_out"].set(self._osmium_outputs.get(operation, ""))
+                for key in operation_fields:
+                    self.vars[key].set(operation_values.get(operation, {}).get(key, ""))
+            previous_operation[0] = operation
+            labels = {0: form["input"], 1: "裁剪 GeoJSON" if form["polygon"] else "",
+                      2: form["parameter"], 3: form["output"], 5: form["secondary"]}
+            for row, label in labels.items():
+                for widget in rows[row]:
+                    if label:
+                        widget.grid(row={0: 0, 5: 1, 1: 2, 2: 3, 3: 4}[row])
+                        if isinstance(widget, ttk.Label):
+                            widget.configure(text=label, wraplength=125, width=16)
+                    else:
+                        widget.grid_remove()
+            if self.vars["osmium_operation"].get() == "标签筛选":
+                presets.grid()
+            else:
+                presets.grid_remove()
+            self.osmium_hint.set(form["hint"] + ("。结果显示在运行日志。" if not form["output"] else "。输出格式 " + form["suffix"]))
+        self.vars["osmium_operation"].trace_add("write", refresh)
+        refresh()
+
+    def _pick_clip_pbf(self):
+        multiple = self.vars["osmium_operation"].get() == "合并"
+        picker = filedialog.askopenfilenames if multiple else filedialog.askopenfilename
+        selected = picker(parent=self.root, title="选择输入文件",
+                          filetypes=[("OSM 数据", "*.pbf *.osm *.osc *.opl *.gz"), ("所有文件", "*.*")])
+        if selected:
+            self.vars["clip_pbf_in"].set("|".join(selected) if multiple else selected)
+
+    def _pick_clip_geojson(self):
+        path = filedialog.askopenfilename(parent=self.root, title="选择裁剪多边形",
+                                         filetypes=[("GeoJSON", "*.geojson *.json"), ("所有文件", "*.*")])
+        if path:
+            self.vars["clip_geojson"].set(path)
+
+    def _pick_osmium_secondary(self):
+        multiple = self.vars["osmium_operation"].get() == "增量更新"
+        picker = filedialog.askopenfilenames if multiple else filedialog.askopenfilename
+        selected = picker(parent=self.root, title="选择变更文件" if multiple else "选择新数据文件",
+                          filetypes=[("OSM 数据", "*.pbf *.osm *.osc *.opl *.gz"), ("所有文件", "*.*")])
+        if selected:
+            self.vars["osmium_secondary"].set("|".join(selected) if multiple else selected)
+
+    def _pick_clip_output(self):
+        from osmium_tools import form_for
+        form = form_for(self.vars["osmium_operation"].get())
+        filters = [("OSM PBF", "*.pbf")]
+        if self.vars["osmium_operation"].get() == "格式转换":
+            filters += [("OSM XML", "*.osm"), ("OSM OPL", "*.opl")]
+        elif form["suffix"] == ".geojson":
+            filters = [("GeoJSON", "*.geojson")]
+        elif form["suffix"] == ".osc":
+            filters = [("OSM 变更", "*.osc")]
+        path = filedialog.asksaveasfilename(parent=self.root, title=form["output"],
+                                           defaultextension=form["suffix"], filetypes=filters)
+        if path:
+            self.vars["clip_pbf_out"].set(path)
+
     def _build_shp_page(self, page):
         basic = ttk.LabelFrame(page, text="基本参数", padding=8)
         basic.pack(fill="x")
@@ -374,6 +476,7 @@ class App:
                   values=[label for label, _v in BUILDING_STYLES],
                   hint="未来科技按高度与占地尺寸区分住宅、办公和高层外观")
         adv = self._advanced_section(page)
+        self._row(basic, 8, "texture_rule", "纹理分类规则", values=["规则1：按楼层和面积", "规则2：空间连续随机"], hint="规则2保持邻近建筑风格连续")
         self._row(adv, 0, "bbox", "范围 bbox", hint="试跑：minx,miny,maxx,maxy")
         self._row(adv, 1, "limit", "要素上限", hint="试跑：只处理前 N 个要素")
         self._row(adv, 2, "name", "中间 SHP 名")
@@ -422,7 +525,7 @@ class App:
         output = ttk.LabelFrame(page, text="场景输出", padding=8)
         output.pack(fill="x", pady=(12, 0))
         self._row(output, 0, "osm_building_style", "建筑风格",
-                  values=["冷白科技（半透明玻璃与楼板轮廓）"])
+                  values=[label for label, _value in BUILDING_STYLES])
         self._row(output, 1, "osm_tile_size", "瓦片边长(m)",
                   hint="按局部米制网格分块，默认 256 米")
         self._row(output, 2, "osm_workers", "瓦片进程数", hint="0 为自动，1 为单进程")
@@ -623,7 +726,7 @@ class App:
         self._form_canvas.yview_scroll(int(-event.delta / 120) * 3, "units")
 
     def _on_building_style(self):
-        if BUILDING_STYLE_NAME.get(self.vars["building_style"].get()) in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        if BUILDING_STYLE_NAME.get(self.vars["building_style"].get()) in ("futuristic", "dark"):
             self.vars["engine"].set(ENGINES[2][0])
             self.status_var.set("建筑贴图使用纯 Python 引擎")
         self._sync_engine_state()
@@ -1041,13 +1144,14 @@ class App:
         v = {k: var.get() for k, var in self.vars.items()}
         v["mode"] = self.var_mode.get()
         if v["mode"] == "osm_city_scene":
-            v["osm_building_style"] = "futuristic"
+            v["osm_building_style"] = BUILDING_STYLE_NAME.get(self.vars["osm_building_style"].get(), "futuristic")
         v["draco"] = self.var_draco.get()
         v["no_convert"] = self.var_no_convert.get()
         v["no_geo_fix"] = self.var_no_geo_fix.get()
         v["engine"] = ENGINE_NAME.get(self.vars["engine"].get(), "auto")
         v["out_format"] = FORMAT_NAME.get(self.vars["out_format"].get(), "b3dm")
         v["building_style"] = BUILDING_STYLE_NAME.get(self.vars["building_style"].get(), "white")
+        v["texture_rule"] = "2" if v.get("texture_rule", "").startswith("规则2") else "1"
         v["epsg"] = self.var_epsg.get()
         for key, mapping in (("terr_format", TERRAIN_FORMAT_NAME),
                              ("terr_grid", TERRAIN_GRID_NAME),
@@ -1068,7 +1172,7 @@ class App:
             return
         v = self._values()
         script = {"gcj": GCJ_SCRIPT, "terrain": TERRAIN_SCRIPT,
-                  "osm_city_scene": OSM_CITY_SCRIPT}.get(v["mode"], SCRIPT)
+                  "osm_city_scene": OSM_CITY_SCRIPT, "pbf_clip": os.path.join(BASE, "osmium_tools.py")}.get(v["mode"], SCRIPT)
         if not os.path.exists(script):
             messagebox.showerror("缺少脚本", f"找不到 {script}", parent=self.root)
             return
@@ -1083,13 +1187,15 @@ class App:
         self.done = False
         self.phase = "scan" if v["mode"] == "osgb" else "prep"
         self._t0 = time.time()
-        self.status_var.set("城市场景生成中…" if v["mode"] == "osm_city_scene"
+        self.status_var.set("OSMIUM 处理中…" if v["mode"] == "pbf_clip"
+                            else "城市场景生成中…" if v["mode"] == "osm_city_scene"
                             else "地形生成中…" if v["mode"] == "terrain"
                             else "纠偏中…" if v["mode"] == "gcj" else "转换中…")
         if self.phase == "scan":
             self.phase_var.set("读 metadata.xml…")
         else:
-            self.phase_var.set("读取 OSM 数据…" if v["mode"] == "osm_city_scene"
+            self.phase_var.set("OSMIUM 处理中…" if v["mode"] == "pbf_clip"
+                              else "读取 OSM 数据…" if v["mode"] == "osm_city_scene"
                               else "读取 DEM…" if v["mode"] == "terrain"
                               else "影像纠偏中…" if v["mode"] == "gcj" else "预处理中…")
         self.progress.configure(mode="indeterminate")
@@ -1176,7 +1282,9 @@ class App:
         if self.proc is not None and self.proc.poll() is None:
             elapsed = int(time.time() - self._t0)
             mm, ss = divmod(elapsed, 60)
-            if self._task.get("mode") == "gcj":
+            if self._task.get("mode") == "pbf_clip":
+                base, suffix = "OSMIUM 处理中…", ""
+            elif self._task.get("mode") == "gcj":
                 base, suffix = "影像纠偏中…", ""
             elif self._task.get("mode") == "terrain":
                 base = {"prep": "读取 DEM…", "convert": "地形切片中…",
@@ -1219,7 +1327,13 @@ class App:
             # 一律用启动时的任务快照，不读运行中可能被改过的当前变量
             out = (self._task.get("out") or "").strip()
             self.status_var.set("完成")
-            if self._task.get("mode") == "gcj":
+            if self._task.get("mode") == "pbf_clip":
+                from osmium_tools import form_for
+                operation = self._task.get("osmium_operation", "裁剪")
+                result = ("输出：" + self._task.get("clip_pbf_out", "")
+                          if form_for(operation)["output"] else "结果请查看运行日志")
+                self._append_log(f"\n[完成] {operation}，{result}\n", "ok")
+            elif self._task.get("mode") == "gcj":
                 self._append_log(f"\n[完成] 输出：{self._task.get('tif_out')}\n", "ok")
             elif self._task.get("mode") == "terrain":
                 self._append_log(f"\n[完成] layer.json：{os.path.join(out, 'layer.json')}\n", "ok")
@@ -1251,7 +1365,12 @@ class App:
     # ---------- 其它 ----------
 
     def _open_output(self):
-        if self.var_mode.get() == "gcj":
+        if self.var_mode.get() == "pbf_clip":
+            from osmium_tools import form_for
+            key = "clip_pbf_out" if form_for(self.vars["osmium_operation"].get())["output"] else "clip_pbf_in"
+            path = self.vars[key].get().strip().split("|")[0]
+            out = os.path.dirname(os.path.abspath(path)) if path else ""
+        elif self.var_mode.get() == "gcj":
             out = os.path.dirname(self.vars["tif_out"].get().strip())
         else:
             out = self.vars["out"].get().strip()

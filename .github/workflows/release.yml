@@ -36,12 +36,42 @@ jobs:
           & "$target\python.exe" -c "import tkinter as tk; root=tk.Tk(); root.withdraw(); root.update(); root.destroy(); print('tk OK')"
           if ($LASTEXITCODE -ne 0) { throw 'tk self-check failed' }
 
+      - name: Verify bundled Osmium
+        shell: pwsh
+        run: |
+          $osmium = "$env:GITHUB_WORKSPACE\bin\osmium\osmium.exe"
+          $required = @(
+            'osmium.exe', 'boost_program_options.dll', 'libbz2.dll', 'libexpat.dll',
+            'lz4.dll', 'MSVCP140.dll', 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll',
+            'zlib.dll', 'LICENSE.txt'
+          )
+          foreach ($name in $required) {
+            $path = "$env:GITHUB_WORKSPACE\bin\osmium\$name"
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing bundled Osmium file: $path" }
+          }
+          & $osmium version
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled Osmium self-check failed' }
+          & "$env:GITHUB_WORKSPACE\python\python.exe" -m unittest tests.test_pbf_clip tests.test_pbf_clip_routing tests.test_osmium_tools -v
+          if ($LASTEXITCODE -ne 0) { throw 'Portable Osmium tests failed' }
+
       - name: Pack
         shell: pwsh
         run: |
           $zip = "$env:RUNNER_TEMP\3dtiles-converter-${{ github.ref_name }}-win64.zip"
           7z a -tzip $zip . "-xr!.git" "-xr!.github" "-xr!.gitattributes" "-xr!.gitignore" "-xr!.dockerignore" "-xr!*.zip" "-xr!Dockerfile" "-xr!docker-compose.yml" "-xr!input" "-xr!output" "-xr!.temp" "-xr!__pycache__"
           if ($LASTEXITCODE -ne 0) { throw '7z failed' }
+          $zipList = (& 7z l -slt $zip) -replace '\\', '/'
+          foreach ($file in @(
+            'osmium.exe', 'boost_program_options.dll', 'libbz2.dll', 'libexpat.dll',
+            'lz4.dll', 'MSVCP140.dll', 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll',
+            'zlib.dll', 'LICENSE.txt'
+          )) {
+            $name = "bin/osmium/$file"
+            if (!($zipList -match [regex]::Escape($name))) { throw "Release archive missing $name" }
+          }
+          foreach ($name in @('osmium_tools.py', 'pbf_clip.py')) {
+            if (!($zipList -match "Path = $([regex]::Escape($name))$")) { throw "Release archive missing $name" }
+          }
           Move-Item $zip "$env:GITHUB_WORKSPACE\"
 
       - name: Create release

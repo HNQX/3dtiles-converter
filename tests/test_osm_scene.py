@@ -29,8 +29,48 @@ class OsmSceneTests(unittest.TestCase):
         self.footprint = box(120.6, 31.3, 120.601, 31.301)
         self.stats = Counter(height_field="Height")
 
-    def fuse(self, buildings, surveyed=()):
-        return scene.fuse_buildings(buildings, surveyed, self.project, self.stats)
+    def fuse(self, buildings, surveyed=(), ground_roads=()):
+        return scene.fuse_buildings(buildings, surveyed, self.project, self.stats,
+                                    ground_road_footprints=ground_roads)
+
+    def test_primary_ground_road_clearance_cuts_small_shp_collision_only(self):
+        import osmium
+        from osm_scene_elements import load_primary_ground_road_footprints
+
+        pbf = self.root / "road_clearance.osm.pbf"
+        nodes = [
+            osmium.osm.mutable.Node(id=1, location=(120.599, 31.3005)),
+            osmium.osm.mutable.Node(id=2, location=(120.601, 31.3005)),
+            osmium.osm.mutable.Node(id=3, location=(120.599, 31.3007)),
+            osmium.osm.mutable.Node(id=4, location=(120.601, 31.3007)),
+            osmium.osm.mutable.Node(id=5, location=(120.599, 31.3009)),
+            osmium.osm.mutable.Node(id=6, location=(120.601, 31.3009)),
+        ]
+        ways = [
+            osmium.osm.mutable.Way(id=10, nodes=[1, 2], tags={"highway": "primary"}),
+            osmium.osm.mutable.Way(id=11, nodes=[3, 4], tags={"highway": "primary", "bridge": "yes"}),
+            osmium.osm.mutable.Way(id=12, nodes=[5, 6], tags={"highway": "primary", "layer": "-1"}),
+        ]
+        with osmium.SimpleWriter(str(pbf)) as writer:
+            for node in nodes:
+                writer.add_node(node)
+            for way in ways:
+                writer.add_way(way)
+        roads = load_primary_ground_road_footprints(
+            pbf, box(120.598, 31.299, 120.602, 31.301), self.project, Counter())
+        self.assertEqual([road["source"] for road in roads], ["way/10"])
+        road = roads[0]["geometry"]
+        small = box(120.59995, 31.3002, 120.60005, 31.3008)
+        result = self.fuse([], [{"geometry": small, "height": 12, "source_id": "shp/small"}], roads)
+        result_metric = transform(self.project.transform, result[0]["geometry"])
+        self.assertLess(result_metric.intersection(road).area, 1e-8)
+        self.assertGreater(result_metric.area, 0)
+        self.assertEqual(result[0]["properties"]["height_m"], 12)
+
+        large = box(120.5995, 31.30045, 120.6005, 31.30055)
+        untouched = self.fuse([], [{"geometry": large, "height": 12, "source_id": "shp/large"}], roads)
+        self.assertTrue(untouched[0]["geometry"].equals_exact(large, 1e-9))
+        self.assertEqual(self.stats["ground_road_clearance_buildings"], 1)
 
     def test_underground_station_is_omitted_with_or_without_surveyed_footprint(self):
         station = osm(self.footprint, {"building": "yes", "railway": "station",
@@ -127,6 +167,15 @@ class OsmSceneTests(unittest.TestCase):
         self.assertFalse((self.root / "out").exists())
         with self.assertRaisesRegex(ValueError, "prj"):
             scene.load_shp(self.root / "missing.shp", "Height", self.footprint, self.stats)
+
+    def test_all_three_building_styles_generate_tiles(self):
+        for style in ("white", "futuristic", "dark"):
+            with self.subTest(style=style), mock.patch.object(
+                    scene, "load_osm", return_value=[osm(self.footprint)]):
+                output = self.root / ("style-" + style)
+                scene.build("unused.pbf", output, building_style=style,
+                            workers=1, include_elements=False)
+                self.assertTrue((output / "buildings.tileset.json").is_file())
 
     def test_build_retries_after_mesh_failure(self):
         out = self.root / "retry"

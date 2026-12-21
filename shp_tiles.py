@@ -261,7 +261,7 @@ def _building_textures(style="textured"):
                 + chunk(b"IHDR", struct.pack(">2I5B", 64, 64, 8, color_type, 0, 0, 0))
                 + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
 
-    if style == "futuristic":
+    if style in ("futuristic", "dark"):
         # One repeat represents a floor and a 6 m facade bay. Keep the frame sparse
         # so distant buildings read as white ledges around pale-blue glass.
         facade = np.empty((64, 64, 4), dtype=np.uint8)
@@ -405,7 +405,7 @@ def _textured_mesh(xyz, triangles, roof_faces, batch, lon, lat, heights, feature
         ),
         "neon": ([(1.0, 1.0, 1.0)], [(1.0, 1.0, 1.0)]),
     }
-    palette, roof_palette = palette_sets[style]
+    palette, roof_palette = palette_sets["futuristic" if style == "dark" else style]
     futuristic_tints = {
         "low": ((0.91, 0.91, 0.87), (0.97, 0.96, 0.92)),
         "residential": ((0.78, 0.88, 0.93), (0.88, 0.93, 0.96)),
@@ -413,7 +413,7 @@ def _textured_mesh(xyz, triangles, roof_faces, batch, lon, lat, heights, feature
         "highrise": ((0.72, 0.83, 0.91), (0.84, 0.91, 0.96)),
     }
     morphologies = []
-    if style == "futuristic":
+    if style in ("futuristic", "dark"):
         offset = 0
         for rings in feature_rings:
             vertex_count = sum(len(ring) for ring in rings)
@@ -443,21 +443,21 @@ def _textured_mesh(xyz, triangles, roof_faces, batch, lon, lat, heights, feature
             width = np.linalg.norm(xyz[b] - xyz[a])
             bay_width = 6.0 if style in ("futuristic", "neon") else 3.0
             floor_step = 3.2
-            if style == "futuristic":
+            if style in ("futuristic", "dark"):
                 morphology = morphologies[feature]
                 bay_width = morphology["bay_width"]
                 floor_step = morphology["floor_step"]
             uv = [(width / bay_width if int(v % m) == b else 0.0,
                    heights[int(v % m)] / floor_step if v >= m else 0.0) for v in triangle]
             uv = np.asarray(uv)
-            if style not in ("ice", "futuristic", "neon"):
+            if style not in ("ice", "futuristic", "dark", "neon"):
                 uv[:, 0] += seed[2] / 255.0
         output_start = len(vertices)
         vertices.extend(points)
         for source, output in zip(triangle, range(output_start, output_start + 3)):
             source_vertices.setdefault(int(source), output)
         uvs.extend(uv)
-        if style == "futuristic":
+        if style in ("futuristic", "dark"):
             building_type = morphologies[feature]["building_type"]
             morphology = morphologies[feature]
             wall_tint, roof_tint = morphology.get("tints", futuristic_tints[building_type])
@@ -476,7 +476,7 @@ def _textured_mesh(xyz, triangles, roof_faces, batch, lon, lat, heights, feature
 
 
 def _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, indices, emissive=False,
-                     transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None):
+                     transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None, dark=False):
     """Append shared texture assets and split one index buffer into materials."""
     attributes = gltf["meshes"][0]["primitives"][0]["attributes"]
     for name, values, kind in (("TEXCOORD_0", texcoords, "VEC2"), ("COLOR_0", colors, "VEC3")):
@@ -577,6 +577,12 @@ def _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, 
                                                              "metallicFactor": 0.12,
                                                              "roughnessFactor": 0.34}})
         primitives.append(dict(original, indices=detail_accessor, material=detail_material))
+    if dark:
+        for material, tint in zip(gltf["materials"], (
+                (0.075, 0.12, 0.19), (0.12, 0.17, 0.24),
+                (0.18, 0.35, 0.55), (0.25, 0.38, 0.52))):
+            factor = material["pbrMetallicRoughness"]["baseColorFactor"]
+            factor[:3] = [a * b for a, b in zip(factor, tint)]
     gltf["meshes"][0]["primitives"] = primitives
     blob += b"\x00" * (-len(blob) % 8)
     gltf["buffers"][0]["byteLength"] = len(blob)
@@ -595,7 +601,11 @@ def _futuristic_morphology(rings, height, function="unknown"):
     area = max(span_x * span_y, 0.0)
     aspect = long_side / short_side if short_side > 0 else 1.0
     seed = _building_seed(rings)
-    if height < 12.0:
+    preset = function.removeprefix("preset:") if function.startswith("preset:") else None
+    if preset in ("low", "residential", "office", "highrise"):
+        building_type = preset
+        category = {"low": "low", "residential": "mid", "office": "large", "highrise": "large"}[preset]
+    elif height < 12.0:
         building_type = "low"
         category = "low"
     elif height >= 80.0:
@@ -659,7 +669,8 @@ def _futuristic_morphology(rings, height, function="unknown"):
                       "roof_height": 0.32, "intermediate_bands": False,
                       "tints": ((0.10, 0.18, 0.25), (0.31, 0.41, 0.49))},
     }
-    morphology.update(profiles.get(function, {}))
+    profile_key = {"preset:residential": "residential", "preset:office": "office", "preset:low": "residential", "preset:highrise": "office"}.get(function, function)
+    morphology.update(profiles.get(profile_key, {}))
     return morphology
 
 
@@ -830,7 +841,7 @@ def _gltf_y_up(vectors):
 
 def write_b3dm(path, positions, normals, batch, indices, center, heights,
                texcoords=None, colors=None, wall_index_count=0, textures=None, emissive=False,
-               transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None):
+               transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None, dark=False):
     """positions/normals 为 (V,3) 相对 center 的 float32，batch 为 (V,) float32，indices (T,3)。"""
     # Cesium rotates glTF Y-up into the tile's Z-up frame before RTC_CENTER.
     positions = _gltf_y_up(positions)
@@ -869,7 +880,7 @@ def write_b3dm(path, positions, normals, batch, indices, center, heights,
     }
     if textures is not None:
         blob = _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, indices, emissive,
-                                transparent_style, outline_indices, futuristic_style, detail_indices, glass_alpha)
+                                transparent_style, outline_indices, futuristic_style, detail_indices, glass_alpha, dark)
     gj = _pad(json.dumps(gltf, separators=(",", ":")).encode("utf-8"), 4)
     glb = struct.pack("<3I", 0x46546C67, 2, 12 + 8 + len(gj) + 8 + len(blob)) + \
         struct.pack("<2I", len(gj), 0x4E4F534A) + gj + \
@@ -894,7 +905,7 @@ def write_b3dm(path, positions, normals, batch, indices, center, heights,
 
 def write_glb(path, positions, normals, batch, indices, center, heights,
                texcoords=None, colors=None, wall_index_count=0, textures=None, emissive=False,
-               transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None):
+               transparent_style=False, outline_indices=None, futuristic_style=False, detail_indices=None, glass_alpha=None, dark=False):
     """3D Tiles 1.1 内容文件：直接写 glb（不再是 b3dm）。
 
     与 b3dm 的差异：
@@ -961,7 +972,7 @@ def write_glb(path, positions, normals, batch, indices, center, heights,
     }
     if textures is not None:
         blob = _attach_textures(gltf, blob, texcoords, colors, wall_index_count, textures, indices, emissive,
-                                transparent_style, outline_indices, futuristic_style, detail_indices, glass_alpha)
+                                transparent_style, outline_indices, futuristic_style, detail_indices, glass_alpha, dark)
     gj = _pad(json.dumps(gltf, separators=(",", ":")).encode("utf-8"), 4)
     total = 12 + 8 + len(gj) + 8 + len(blob)
     with open(path, "wb") as fh:
@@ -1118,9 +1129,10 @@ def _build_tile(cell, rings_list, counts, flat_lon, flat_lat, ground, flat_h,
             xyz, tri, roof_faces, batch, t_lon, t_lat, t_h, [rings_list[i] for i in keys], building_style, feature_functions)
         texture_args = dict(texcoords=uv, colors=colors, wall_index_count=wall_count, textures=textures,
                             emissive=building_style == "neon",
-                            transparent_style=building_style in ("ice", "futuristic"),
-                            futuristic_style=building_style == "futuristic", glass_alpha=glass_alpha)
-        if building_style in ("ice", "futuristic", "neon"):
+                            transparent_style=building_style in ("ice", "futuristic", "dark"),
+                            futuristic_style=building_style in ("futuristic", "dark"), glass_alpha=glass_alpha,
+                            dark=building_style == "dark")
+        if building_style in ("ice", "futuristic", "dark", "neon"):
             outline_edges = set()
             local = 0
             for i in keys:
@@ -1138,7 +1150,7 @@ def _build_tile(cell, rings_list, counts, flat_lon, flat_lat, ground, flat_h,
                 local += count
             texture_args["outline_indices"] = np.asarray(
                 [vertex for edge in sorted(outline_edges) for vertex in edge], dtype=np.uint32)
-        if building_style == "futuristic":
+        if building_style in ("futuristic", "dark"):
             offsets = np.cumsum([0] + [int(counts[i]) for i in keys[:-1]])
             detail_pos, detail_norm, detail_batch, detail_tri = _futuristic_details(
                 rings_list, starts, keys, t_h, m, original_xyz, offsets, plane_e, plane_n, feature_functions)
@@ -1236,9 +1248,10 @@ def _resolve_workers(workers, tile_count, vertex_count):
 
 
 def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=0.0,
-          bbox=None, limit=0, tile_size=256.0, out_format="b3dm", building_style="white", workers=0):
-    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
-        raise ValueError("building_style must be white, textured, civic, fresh, neon, ice, or futuristic")
+          bbox=None, limit=0, tile_size=256.0, out_format="b3dm", building_style="white", workers=0,
+          texture_rule="1"):
+    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic", "dark"):
+        raise ValueError("Unsupported building_style")
     _resolve_workers(workers, 1, 0)
     reader = shapefile.Reader(shp_path)
     fields = [f[0] for f in reader.fields[1:]]
@@ -1246,8 +1259,42 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
         reader.close()
         raise SystemExit(f"字段 {height_field} 不存在，可用字段: {fields}")
     hi = fields.index(height_field)
+    functions = None
     try:
-        rings_list, heights = read_shapes(reader, bbox, limit, hi)
+        glass = building_style in ("futuristic", "dark")
+        if glass:
+            if str(texture_rule) not in ("1", "2"):
+                raise ValueError("texture_rule must be 1 or 2")
+            functions = []
+
+            def classify(record, outer):
+                if str(texture_rule) == "1":
+                    return "unknown"
+                # Deterministic neighborhood patches. The coarse cell keeps nearby
+                # buildings visually coherent while a second hash adds restrained variety.
+                xs = [float(p[0]) for ring in outer for p in ring]
+                ys = [float(p[1]) for ring in outer for p in ring]
+                cx = (min(xs) + max(xs)) * 0.5
+                cy = (min(ys) + max(ys)) * 0.5
+                # Smooth, deterministic neighborhood field at roughly 300 m scale.
+                scale = 0.003
+                ux, uy = cx / scale, cy / scale
+                x0, y0 = math.floor(ux), math.floor(uy)
+                tx, ty = ux - x0, uy - y0
+                def noise(ix, iy):
+                    n = (ix * 73856093) ^ (iy * 19349663)
+                    n = (n ^ (n >> 13)) * 1274126177
+                    return ((n ^ (n >> 16)) & 0xFFFFFFFF) / 4294967295.0
+                def smooth(v):
+                    return v * v * (3.0 - 2.0 * v)
+                sx, sy = smooth(tx), smooth(ty)
+                a = noise(x0, y0) * (1 - sx) + noise(x0 + 1, y0) * sx
+                b = noise(x0, y0 + 1) * (1 - sx) + noise(x0 + 1, y0 + 1) * sx
+                score = a * (1 - sy) + b * sy
+                return ("preset:highrise" if score > 0.94 else
+                        "preset:office" if score > 0.78 else "preset:residential")
+        rings_list, heights = read_shapes(reader, bbox, limit, hi,
+                                          (functions, classify) if glass else None)
     finally:
         reader.close()
     if not rings_list:
@@ -1255,7 +1302,8 @@ def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=
 
     return build_features(rings_list, heights, out_dir, dem_path=dem_path,
                           geoid_offset=geoid_offset, tile_size=tile_size,
-                          out_format=out_format, building_style=building_style, workers=workers)
+                          out_format=out_format, building_style=building_style, workers=workers,
+                          feature_functions=functions, glass_alpha=0.82 if building_style == "dark" else None)
 
 
 def build_features(rings_list, heights, out_dir, dem_path=None, geoid_offset=0.0,
@@ -1268,7 +1316,7 @@ def build_features(rings_list, heights, out_dir, dem_path=None, geoid_offset=0.0
         raise ValueError("tile_size must be positive and finite")
     if out_format not in ("b3dm", "glb"):
         raise ValueError("out_format must be b3dm or glb")
-    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
+    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic", "dark"):
         raise ValueError("Unsupported building_style")
     counts = [sum(len(s) for s in segs) for segs in rings_list]
     starts = np.cumsum([0] + counts[:-1])
@@ -1312,7 +1360,7 @@ def build_features(rings_list, heights, out_dir, dem_path=None, geoid_offset=0.0
     worst = 0.0
     degraded = 0
     z_min = float(ground.min())
-    z_max = float((ground + flat_h).max()) + (2.0 if building_style == "futuristic" else 0.0)
+    z_max = float((ground + flat_h).max()) + (2.0 if building_style in ("futuristic", "dark") else 0.0)
     lon_min = lat_min = 1e30
     lon_max = lat_max = -1e30
 
@@ -1344,7 +1392,7 @@ def build_features(rings_list, heights, out_dir, dem_path=None, geoid_offset=0.0
             elapsed = time.perf_counter() - tile_started
             print(f"进度: 已写入 {tile_number}/{tile_total} 个瓦片，用时 {elapsed:.1f} 秒", flush=True)
 
-    if building_style == "futuristic":
+    if building_style in ("futuristic", "dark"):
         # Include the outward ledges in the geographic root volume as well.
         latitude_margin = 1.0 / 110000.0
         longitude_margin = latitude_margin / max(math.cos(max(abs(lat_min), abs(lat_max)) * D2R), 1e-6)

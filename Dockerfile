@@ -7,7 +7,7 @@ FROM alpine:3.22
 
 # python3 自带 ensurepip 的 pip wheel，建 venv 不用再装 py3-pip；
 # --system-site-packages 让 venv 复用 apk 装的 numpy / rasterio，只补一个纯 Python 的 pyshp。
-RUN apk add --no-cache python3 py3-numpy py3-rasterio \
+RUN apk add --no-cache python3 py3-numpy py3-rasterio osmium-tool \
     && python3 -m venv --system-site-packages /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir pyshp
 
@@ -17,7 +17,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     WEB_PORT=8000
 
 WORKDIR /app
-COPY build_3dtiles.py shp_tiles.py geoid_offset.py task_spec.py web_gui.py ./
+COPY build_3dtiles.py shp_tiles.py geoid_offset.py task_spec.py pbf_clip.py osmium_tools.py web_gui.py ./
 COPY data/egm2008_25_regional.tif ./data/
 
 # 构建期就把依赖和命令行跑通，别等容器起不来才发现少个包

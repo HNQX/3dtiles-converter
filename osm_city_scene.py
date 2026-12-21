@@ -20,7 +20,7 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from shp_tiles import build_features, _futuristic_morphology
-from osm_scene_elements import build_elements, is_underground
+from osm_scene_elements import build_elements, is_underground, load_primary_ground_road_footprints
 
 
 def transform(function, geometry):
@@ -212,8 +212,8 @@ def _height(tags, function):
             "industrial": 10.0, "warehouse": 8.0, "residential": 12.8}.get(function, 9.6), "estimated:function_default"
 
 
-def fuse_buildings(osm_features, shp_features, project, stats):
-    """Metric overlap matching, authoritative SHP bodies, uncovered OSM residuals."""
+def fuse_buildings(osm_features, shp_features, project, stats, ground_road_footprints=()):
+    """Fuse authoritative footprints and reconcile small collisions with ground arterials."""
     inverse = Transformer.from_crs(project.target_crs, 4326, always_xy=True).transform
     osm_buildings = [f for f in osm_features if f["is_building"]]
     osm_geometries = [transform(project.transform, f["geometry"]) for f in osm_buildings]
@@ -224,8 +224,29 @@ def fuse_buildings(osm_features, shp_features, project, stats):
     context_tree = STRtree(context_geometries)
     shp_geometries = [transform(project.transform, f["geometry"]) for f in shp_features]
     shp_tree = STRtree(shp_geometries)
+    ground_roads = [item["geometry"] if isinstance(item, dict) else item
+                    for item in ground_road_footprints]
+    ground_road_tree = STRtree(ground_roads) if ground_roads else None
     results = []
     matched_counts = Counter()
+
+    def clear_small_ground_road_collision(metric, properties):
+        if properties.get("source") != "shp" or ground_road_tree is None:
+            return metric
+        candidates = [ground_roads[int(index)] for index in ground_road_tree.query(metric)
+                      if metric.intersects(ground_roads[int(index)])]
+        if not candidates:
+            return metric
+        clearance = unary_union(candidates).buffer(0.25)
+        cut_area = metric.intersection(clearance).area
+        if cut_area < 1.0 or cut_area > metric.area * 0.25:
+            return metric
+        reconciled = _polygonal(metric.difference(clearance))
+        if reconciled.is_empty or reconciled.area < metric.area * 0.5:
+            return metric
+        stats["ground_road_clearance_buildings"] += 1
+        stats["ground_road_clearance_area_m2"] += cut_area
+        return reconciled
 
     def contextual_tags(metric, tags):
         if classify_function(tags) != "unknown":
@@ -245,6 +266,7 @@ def fuse_buildings(osm_features, shp_features, project, stats):
         if is_underground(tags):
             stats["underground_buildings_omitted"] += 1
             return
+        metric = clear_small_ground_road_collision(metric, properties)
         if metric.is_empty or (metric.area < 1.0 and properties["source"] != "shp"):
             stats["subsquare_metre_fragments_skipped"] += 1
             return
@@ -352,7 +374,13 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
     metric_crs = CRS.from_proj4(f"+proj=aeqd +lat_0={center_lat} +lon_0={center_lon} +datum=WGS84 +units=m")
     project = Transformer.from_crs(4326, metric_crs, always_xy=True)
     stats["matching_crs"] = metric_crs.to_string()
-    features = fuse_buildings(osm_features, shp_features, project, stats)
+    ground_road_footprints = []
+    if include_elements and shp_features:
+        print("提取地面主干道用于建筑避让", flush=True)
+        ground_road_footprints = load_primary_ground_road_footprints(
+            pbf_path, clip, project, stats)
+    features = fuse_buildings(osm_features, shp_features, project, stats,
+                              ground_road_footprints=ground_road_footprints)
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
     props = [feature["properties"] for feature in features]
@@ -426,8 +454,9 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
     stats["include_elements"] = include_elements
     stats["elapsed_seconds"] = time.perf_counter() - started
     stats["ground_elevation"] = "WGS84 ellipsoid 0 m, with tag-based building, bridge and tunnel offsets"
-    stats["matching_rule"] = "metric intersection/min(area) >= 0.5; SHP authoritative; uncovered OSM >=1 m2 and >=20% of original retained; building parts replace OSM parent area"
-    stats["limitations"] = ["SHP Height unit assumed metres", "Terrain elevation is unavailable", "Overlapping sibling OSM parts may coexist", "OSM coverage and estimated element dimensions vary by category", "Visual appearance requires Cesium review"]
+    stats["matching_rule"] = ("metric intersection/min(area) >= 0.5; SHP authoritative; uncovered OSM >=1 m2 and >=20% of original retained; building parts replace OSM parent area; small SHP collisions are cleared against mapped ground-level primary roads")
+    stats["ground_road_clearance_rule"] = ("major mapped roads only; bridge/elevated/underground/nonzero-layer ways excluded; 0.25 m clearance; apply only when removed area is 1-25% of the SHP footprint and at least 50% of its area remains")
+    stats["limitations"] = ["SHP Height unit assumed metres", "Terrain elevation is unavailable", "Ground-road widths use mapped width/lanes or estimated highway-class defaults", "Roads without bridge/layer tags may still use inferred elevation profiles", "Overlapping sibling OSM parts may coexist", "OSM coverage and estimated element dimensions vary by category", "Visual appearance requires Cesium review"]
     (output / "scene_report.json").write_text(json.dumps(dict(stats), ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(dict(stats), ensure_ascii=False, indent=2), flush=True)
     return dict(stats)
@@ -525,7 +554,7 @@ def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=Non
     if not math.isfinite(tile_size) or tile_size <= 0:
         raise ValueError("tile_size must be positive and finite")
     _resolve_workers(workers, 1, 0)
-    if out_format not in ("b3dm", "glb") or building_style not in ("futuristic", "ice", "white"):
+    if out_format not in ("b3dm", "glb") or building_style not in ("white", "futuristic", "dark"):
         raise ValueError("Unsupported output format or building style")
     output = Path(out_dir).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -583,7 +612,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--tile-size", type=float, default=256.0)
     parser.add_argument("--out-format", choices=("b3dm", "glb"), default="b3dm")
-    parser.add_argument("--building-style", default="futuristic", choices=("futuristic", "ice", "white"))
+    parser.add_argument("--building-style", default="futuristic", choices=("white", "futuristic", "dark"))
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--cesium-dir")
     parser.add_argument("--buildings-only", action="store_true",

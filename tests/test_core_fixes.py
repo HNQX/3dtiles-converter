@@ -229,7 +229,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn("--tile-size", args)
 
     def test_textured_styles_auto_select_native_with_tool_ready(self):
-        for style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        for style in ("futuristic", "dark"):
             with self.subTest(style=style), \
                     mock.patch.object(task_spec, "tool_ready", return_value=True):
                 v = self._spec(engine="auto", building_style=style)
@@ -240,7 +240,7 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--engine") + 1], "native")
 
     def test_textured_styles_reject_explicit_tool(self):
-        for style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        for style in ("futuristic", "dark"):
             with self.subTest(style=style), \
                     mock.patch.object(task_spec, "tool_ready", return_value=True):
                 v = self._spec(engine="tool", building_style=style, bat=self.bat)

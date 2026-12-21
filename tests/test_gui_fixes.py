@@ -94,6 +94,12 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertEqual(args[2], task_spec.OSM_CITY_SCRIPT)
         self.assertEqual(args[args.index("--height-field") + 1], "Height")
         self.assertEqual(args[args.index("--building-style") + 1], "futuristic")
+        for label, style in self.gui.BUILDING_STYLES:
+            with self.subTest(osm_style=style):
+                self.app.vars["osm_building_style"].set(label)
+                style_args, style_error = task_spec.build_command(self.app._values())
+                self.assertIsNone(style_error)
+                self.assertEqual(style_args[style_args.index("--building-style") + 1], style)
         self.assertNotIn("--engine", args)
         self.assertNotIn("--tool-args", " ".join(args))
         self.app._refresh_fields(self.shp)
@@ -164,7 +170,7 @@ class DesktopGuiTests(unittest.TestCase):
 
     def test_style_change_selects_native_engine(self):
         labels = {value: label for label, value in self.gui.BUILDING_STYLES}
-        for style in ("textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        for style in ("futuristic", "dark"):
             with self.subTest(style=style):
                 self.app.vars["building_style"].set(labels[style])
                 self.app._on_building_style()
@@ -339,8 +345,8 @@ class DesktopGuiTests(unittest.TestCase):
     def test_tab_order_and_mode_sync(self):
         nb = self.app.notebook
         self.assertEqual([nb.tab(i, "text") for i in range(nb.index("end"))],
-                         ["建筑 SHP", "OSM 城市场景", "倾斜摄影 OSGB", "影像纠偏", "DEM 地形"])
-        for idx, mode in ((4, "terrain"), (3, "gcj"), (2, "osgb"), (1, "osm_city_scene"), (0, "shp")):
+                         ["建筑 SHP", "OSM 城市场景", "倾斜摄影 OSGB", "影像纠偏", "DEM 地形", "OSMIUM 工具"])
+        for idx, mode in ((5, "pbf_clip"), (4, "terrain"), (3, "gcj"), (2, "osgb"), (1, "osm_city_scene"), (0, "shp")):
             nb.select(idx)
             self.app.root.update()
             self.assertEqual(self.app.var_mode.get(), mode)
@@ -464,9 +470,9 @@ class WebGuiTests(unittest.TestCase):
 
     def test_page_has_terrain_tab_and_fields(self):
         page = self.web.PAGE
-        for style in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"):
+        for style in ("white", "futuristic", "dark"):
             self.assertIn(f'value="{style}"', page)
-        self.assertIn('["textured","civic","fresh","neon","ice","futuristic"]', page)
+        self.assertIn('["futuristic","dark"]', page)
         # 第四个模式页签与全部参数控件
         self.assertIn('value="terrain"', page)
         self.assertIn('id="terrain_dem"', page)
@@ -479,7 +485,7 @@ class WebGuiTests(unittest.TestCase):
         # 输出目录统一由一条规则控制，避免模式切换时被重复隐藏。
         self.assertIn('class="field terrain-out"', page)
         self.assertNotIn("field tiles-only terrain-out", page)
-        self.assertIn('document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m==="gcj"));', page)
+        self.assertIn('document.querySelectorAll(".terrain-out").forEach(e=>e.classList.toggle("hidden",m==="gcj"||m==="pbf_clip"));', page)
         # 每项默认推荐值直接写在 HTML 里
         self.assertIn('<option value="quantized-mesh"', page)
         self.assertIn('id="terr_maxzoom" value="auto"', page)

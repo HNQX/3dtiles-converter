@@ -1,0 +1,3 @@
+﻿Osmium Tool 1.19.1 is distributed under the GNU General Public License v3.0.
+License text: https://www.gnu.org/licenses/gpl-3.0.txt
+The upstream source code and build information are available from https://github.com/osmcode/osmium-tool

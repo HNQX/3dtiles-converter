@@ -54,7 +54,7 @@ D2R = math.pi / 180.0
 R2D = 180.0 / math.pi
 
 # 转换器默认位置与可用性判断放在 task_spec 里，GUI/Web 界面共用同一套判断
-from task_spec import default_bat, guess_height_field, read_fields, resolve_engine  # noqa: E402
+from task_spec import SHP_BUILDING_STYLES, default_bat, guess_height_field, read_fields, resolve_engine  # noqa: E402
 
 
 def ecef(lon, lat, h):
@@ -107,7 +107,7 @@ def tool_forward(lon_w, lat_w, z_w, lon0, lat0, c_shift):
     )
 
 
-def read_shapes(reader, bbox, limit, hi):
+def read_shapes(reader, bbox, limit, hi, classification=None):
     """按 bbox / limit 取要素，返回 (rings列表, 楼高列表)"""
     rings, heights = [], []
     for shape_rec in reader.iterShapeRecords():
@@ -133,6 +133,9 @@ def read_shapes(reader, bbox, limit, hi):
         h = rec[hi]
         rings.append(outer)
         heights.append(h)
+        if classification is not None:
+            functions, classify = classification
+            functions.append(classify(rec, outer))
         if limit and len(rings) >= limit:
             break
     return rings, heights
@@ -1028,8 +1031,10 @@ def main():
     ap.add_argument("--engine", choices=("auto", "tool", "native"), default="auto",
                     help="SHP 转换引擎：tool 用 Windows 的 _3dtile.exe，native 用内置纯 Python 写出器"
                          "（跨平台、容器里用这个），auto 按转换器是否可用自动选")
-    ap.add_argument("--building-style", choices=("white", "textured", "civic", "fresh", "neon", "ice", "futuristic"), default="white",
-                    help="建筑外观：white 白模，textured 纹理，civic 政务科技风，fresh 清新配色，neon 夜景发光，ice 冷白科技半透明，futuristic 未来科技冷白楼板线（纯 Python 引擎）")
+    ap.add_argument("--building-style", choices=SHP_BUILDING_STYLES, default="white",
+                    help="建筑外观：白模、冷白玻璃、暗黑玻璃")
+    ap.add_argument("--type-field", default="type", help="玻璃风格的类型字段；留空时全部按 1 处理")
+    ap.add_argument("--texture-rule", choices=("1", "2"), default="1", help="建筑纹理分类规则")
     ap.add_argument("--workers", type=int, default=0,
                     help="native 瓦片进程数：0 自动（大任务最多4进程），1 串行，正整数指定进程数")
     ap.add_argument("--tile-size", type=float, default=256.0,
@@ -1081,7 +1086,7 @@ def main():
     if engine == "auto":
         engine = resolve_engine("auto", args.out_format, args.bat,
                                 building_style=args.building_style if args.shp else "white")
-    if args.building_style in ("textured", "civic", "fresh", "neon", "ice", "futuristic") and (args.osgb or engine == "tool"):
+    if args.building_style != "white" and (args.osgb or engine == "tool"):
         raise SystemExit("建筑外观需要 SHP 和纯 Python 引擎，请使用 --engine native")
     if args.out_format == "glb" and (args.osgb or engine == "tool"):
         raise SystemExit("glb（3D Tiles 1.1）只有纯 Python 引擎能写；"
@@ -1122,7 +1127,8 @@ def main():
         import shp_tiles
         shp_tiles.build(args.shp, args.out, args.height_field, args.dem,
                         args.geoid_offset, bbox, args.limit, args.tile_size,
-                        out_format=args.out_format, building_style=args.building_style, workers=args.workers)
+                        out_format=args.out_format, building_style=args.building_style, workers=args.workers,
+                        texture_rule=args.texture_rule)
         _finish_ge(args, args.out)
         report(args.out)
         return
