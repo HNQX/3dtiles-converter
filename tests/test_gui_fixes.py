@@ -413,7 +413,29 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertIn(tif_out, text)
         self.assertNotIn("tileset.json", text)
 
-
+    def test_osm_tree_mode_preserves_custom_choices_and_locks(self):
+        self.app.var_mode.set("osm_city_scene")
+        from tree_styles import TREE_COLOR_MODES, TREE_MODES, TREE_SEASONS
+        self.app.vars["osm_tree_color"].set(TREE_COLOR_MODES["yellow"])
+        self.app.vars["osm_tree_season"].set(TREE_SEASONS["autumn"])
+        self.assertEqual(self.app._values()["osm_tree_color"], "yellow")
+        self.assertEqual(self.app._values()["osm_tree_season"], "autumn")
+        self.assertEqual(str(self.app._osm_tree_season.cget("state")), "disabled")
+        self.app.vars["osm_tree_color"].set(TREE_COLOR_MODES["season"])
+        self.assertEqual(str(self.app._osm_tree_season.cget("state")), "readonly")
+        self.app.vars["osm_tree_mode"].set(TREE_MODES["custom"])
+        self.app._osm_tree_vars["pine"].set(True)
+        self.assertEqual(self.app._values()["osm_tree_types"].split(",")[-1], "pine")
+        self.app._set_form_locked(True)
+        self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "disabled")
+        self.app._set_form_locked(False)
+        self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "normal")
+        self.app.vars["osm_tree_mode"].set(TREE_MODES["all"])
+        self.assertTrue(self.app._osm_tree_vars["pine"].get())
+        self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "disabled")
+        self.app._osm_tree_vars["pine"].set(False)
+        self.app.vars["osm_tree_mode"].set(TREE_MODES["custom"])
+        self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "normal")
 class OsmCityCommandTests(unittest.TestCase):
     def test_optional_inputs_and_range_validation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -427,6 +449,25 @@ class OsmCityCommandTests(unittest.TestCase):
             self.assertNotIn("--shp", command)
             self.assertNotIn("--clip", command)
             self.assertFalse(any(arg.startswith("--bbox") for arg in command))
+            self.assertIn("--tree-mode", command)
+            self.assertEqual(command[command.index("--tree-mode") + 1], "all")
+            self.assertEqual(command[command.index("--tree-color") + 1], "season")
+            custom = dict(values, osm_tree_mode="custom", osm_tree_types="pine,oval",
+                          osm_tree_season="autumn", osm_tree_color="yellow")
+            command, error = task_spec.build_command(custom)
+            self.assertIsNone(error)
+            self.assertEqual(command[command.index("--tree-mode") + 1], "custom")
+            self.assertEqual(command[command.index("--tree-types") + 1], "pine,oval")
+            self.assertEqual(command[command.index("--tree-season") + 1], "autumn")
+            self.assertEqual(command[command.index("--tree-color") + 1], "yellow")
+            bad_color, error = task_spec.build_command(dict(values, osm_tree_color="blue"))
+            self.assertIsNone(bad_color)
+            self.assertIn("树木颜色", error)
+            for invalid_types in ("", "pine,unknown"):
+                command, error = task_spec.build_command(dict(
+                    values, osm_tree_mode="custom", osm_tree_types=invalid_types))
+                self.assertIsNone(command)
+                self.assertIn("树木类型", error)
             for key, invalid in (("osm_bbox", "120,31,119,32"),
                                  ("osm_bbox", "nan,31,121,32"),
                                  ("osm_tile_size", "nan"),

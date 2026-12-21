@@ -1,5 +1,7 @@
 """Exercise every Osmium tool form and its bundled command end to end."""
 import json
+import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -117,13 +119,42 @@ class OsmiumToolsTests(unittest.TestCase):
         self.assertIn("2020-01-01T00:00:00Z", shown)
         self.assertIn("2021-01-01T00:00:00Z", shown)
 
+    def test_hidden_cli_forwards_engine_reports(self):
+        environment = dict(os.environ, PYTHONIOENCODING="utf-8")
+        for command, expected in (("fileinfo", "Number of nodes:"),
+                                  ("tags-count", '"amenity"'),
+                                  ("check-refs", "引用检查通过"),
+                                  ("diff", "发现差异")):
+            with self.subTest(command=command):
+                inputs = [str(self.root / "base.pbf")]
+                if command == "diff":
+                    inputs.append(str(self.root / "updated.pbf"))
+                result = subprocess.run(
+                    [sys.executable, "-u", str(Path(osmium_tools.__file__)),
+                     "--operation", self._operation(command), "--inputs", json.dumps(inputs)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn(expected, result.stdout)
+
     def test_check_refs_failure_is_reported_by_osmium(self):
         invalid = self.root / "missing-ref.osm"
         invalid.write_text('<osm version="0.6"><node id="1" lat="0" lon="0"/>'
                            '<way id="1"><nd ref="999"/></way></osm>', encoding="utf-8")
         self._run_osmium("cat", "-f", "pbf", "-o", self.root / "missing-ref.pbf", "-O", invalid)
-        with self.assertRaisesRegex(RuntimeError, "退出码 1"):
+        with self.assertRaisesRegex(RuntimeError, "缺失.*退出码 1"):
             self._run("check-refs", ["missing-ref.pbf"])
+        result = subprocess.run(
+            [sys.executable, "-u", str(Path(osmium_tools.__file__)),
+             "--operation", self._operation("check-refs"),
+             "--inputs", json.dumps([str(self.root / "missing-ref.pbf")])],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("999", result.stdout)
+        self.assertIn("缺失", result.stdout)
 
     def test_diff_accepts_difference_exit_code(self):
         self.assertEqual(self._run("diff", ["base.pbf", "updated.pbf"]), None)

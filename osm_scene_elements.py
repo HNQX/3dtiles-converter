@@ -5,6 +5,7 @@ import json
 import heapq
 import math
 import struct
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,8 @@ from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point
 from shapely.ops import split, substring, unary_union
 
 from build_3dtiles import ecef
+from tree_styles import (TREE_PALETTES, TREE_STYLES, resolve_tree_color,
+                         resolve_tree_season, resolve_tree_types)
 from shp_tiles import _vertex_normals, write_b3dm, write_glb
 
 COLORS = {
@@ -1014,32 +1017,103 @@ def _append_facility(vertices, triangles, x, y, facility_type, colors=None, spor
     return 3.08
 
 
-def _append_tree(vertices, triangles, x, y, colors=None, seed=0):
-    trunk_start = len(vertices)
-    _append_cylinder(vertices, triangles, x, y, 0.18, 2.2, 8)
-    if colors is not None:
-        colors.extend([(0.34, 0.22, 0.12)] * (len(vertices) - trunk_start))
-    rng = np.random.default_rng(seed)
-    crown_colors = [(0.10, 0.34, 0.16), (0.15, 0.43, 0.19), (0.20, 0.49, 0.22)]
-    for crown_index, (dx, dy, radius, bottom_z, top_z) in enumerate(
-            [(0, 0, 1.10, 1.8, 5.1), (-0.62, 0.12, 0.78, 2.0, 4.45),
-             (0.55, -0.08, 0.82, 1.9, 4.55)]):
-        segments = 10
-        ring_start = len(vertices)
-        vertices.append((x + dx, y + dy, top_z))
+def _append_tree_crown(vertices, triangles, x, y, rx, ry, profile, color, colors, rng):
+    """Append a closed crown from ascending (height, relative radius) rings."""
+    segments = 12
+    start = len(vertices)
+    vertices.append((x, y, profile[0][0]))
+    for z, radius in profile[1:-1]:
         for index in range(segments):
             angle = 2 * math.pi * index / segments
-            jitter = 0.88 + 0.16 * rng.random()
-            vertices.append((x + dx + radius * jitter * math.cos(angle),
-                             y + dy + radius * jitter * math.sin(angle), bottom_z))
-        bottom = len(vertices)
-        vertices.append((x + dx, y + dy, bottom_z))
-        for index in range(segments):
-            current = ring_start + 1 + index
-            following = ring_start + 1 + ((index + 1) % segments)
-            triangles.extend([(ring_start, current, following), (bottom, following, current)])
-        if colors is not None:
-            colors.extend([crown_colors[crown_index]] * (len(vertices) - ring_start))
+            jitter = rng.uniform(0.94, 1.0)
+            vertices.append((x + rx * radius * jitter * math.cos(angle),
+                             y + ry * radius * jitter * math.sin(angle), z))
+    top = len(vertices)
+    vertices.append((x, y, profile[-1][0]))
+    rings = len(profile) - 2
+    for index in range(segments):
+        following = (index + 1) % segments
+        triangles.append((start, start + 1 + following, start + 1 + index))
+        for ring in range(rings - 1):
+            lower = start + 1 + ring * segments
+            upper = lower + segments
+            triangles.extend([(lower + index, lower + following, upper + following),
+                              (lower + index, upper + following, upper + index)])
+        last = start + 1 + (rings - 1) * segments
+        triangles.append((last + index, last + following, top))
+    if colors is not None:
+        colors.extend([color] * (len(vertices) - start))
+
+
+def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="round",
+                 season="summer", color_mode="season"):
+    """Build a stylized tree and return its actual height."""
+    if tree_type not in TREE_STYLES:
+        raise ValueError("未知树型：" + str(tree_type))
+    season = resolve_tree_season(season)
+    color_mode = resolve_tree_color(color_mode)
+    rng = np.random.default_rng(seed)
+    start = len(vertices)
+    height_scale = rng.uniform(0.92, 1.08)
+    width_scale = rng.uniform(0.9, 1.0)
+    rotation = rng.uniform(0, 2 * math.pi)
+    trunk_height = {"round": 3.4, "spreading": 3.6, "oval": 3.2,
+                    "ginkgo": 3.6, "willow": 4.2, "pine": 2.6}[tree_type]
+    _append_cylinder(vertices, triangles, 0, 0, 0.18, trunk_height, 8)
+    if colors is not None:
+        colors.extend([(0.36, 0.25, 0.15)] * (len(vertices) - start))
+
+    mixed_seed = zlib.crc32(("season:" + str(seed)).encode("utf-8"))
+    palette_season = season if season != "random" else ("spring", "summer", "autumn")[mixed_seed % 3]
+    if color_mode == "season":
+        palette = TREE_PALETTES[tree_type][palette_season]
+    else:
+        color_index = {"green": 1, "yellow_green": 0, "yellow": 2}[color_mode]
+        if tree_type == "pine":
+            color_index = 1
+        palette = TREE_PALETTES[tree_type][("spring", "summer", "autumn")[color_index]]
+    palette_index = 0
+
+    def crown(dx, dy, rx, ry, bottom, top, profile=None):
+        nonlocal palette_index
+        color = palette[palette_index % len(palette)]
+        palette_index += 1
+        profile = profile or ((0, 0), (.12, .55), (.32, .9), (.55, 1),
+                              (.78, .84), (.94, .43), (1, 0))
+        rings = [(bottom + (top - bottom) * level, radius) for level, radius in profile]
+        _append_tree_crown(vertices, triangles, dx, dy, rx, ry, rings,
+                           color, colors, rng)
+
+
+    if tree_type == "round":
+        crown(0, 0, 1.65, 1.5, 2.3, 6.3)
+        crown(-.8, .25, .95, 1.0, 2.7, 5.3)
+        crown(.7, -.3, 1.0, 1.0, 2.6, 5.5)
+    elif tree_type == "spreading":
+        crown(0, 0, 1.9, 1.65, 3.0, 5.2)
+        crown(-.85, .1, 1.0, 1.1, 2.9, 4.8)
+        crown(.8, -.25, 1.05, 1.0, 3.0, 4.9)
+    elif tree_type == "oval":
+        crown(0, 0, 1.0, 1.05, 2.0, 8.0)
+    elif tree_type == "ginkgo":
+        crown(0, 0, 1.8, 1.2, 2.6, 6.8,
+              profile=((0, 0), (.12, .2), (.4, .65), (.7, 1), (.9, .86), (1, 0)))
+    elif tree_type == "willow":
+        crown(0, 0, 1.65, 1.55, 3.2, 6.0)
+        for index in range(7):
+            angle = 2 * math.pi * index / 7
+            crown(1.28 * math.cos(angle), 1.28 * math.sin(angle), .6, .6,
+                  1.3 + rng.uniform(0, .3), 5.1)
+    else:
+        for radius, bottom, top in ((1.5, 1.9, 4.3), (1.2, 3.3, 5.6), (.85, 4.7, 7.0)):
+            crown(0, 0, radius, radius, bottom, top,
+                  profile=((0, 0), (.03, 1), (.4, .65), (.75, .3), (1, 0)))
+    cosine, sine = math.cos(rotation), math.sin(rotation)
+    for index in range(start, len(vertices)):
+        vx, vy, vz = vertices[index]
+        vertices[index] = (x + width_scale * (vx * cosine - vy * sine),
+                           y + width_scale * (vx * sine + vy * cosine), vz * height_scale)
+    return max(vertex[2] for vertex in vertices[start:])
 
 
 def _scatter_green_trees(features, building_geometries, stats):
@@ -1097,12 +1171,16 @@ def _scatter_green_trees(features, building_geometries, stats):
     return features
 
 
-def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_format="b3dm", building_footprints=None):
+def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_format="b3dm", building_footprints=None,
+                   tree_mode="all", tree_types=None, tree_season="summer", tree_color="season"):
     """Build per-category tilesets from OSM data clipped to WGS84 clip_geometry."""
     if out_format not in {"b3dm", "glb"}:
         raise ValueError("out_format must be b3dm or glb")
     if not math.isfinite(tile_size) or tile_size <= 0:
         raise ValueError("tile_size must be positive")
+    tree_pool = resolve_tree_types(tree_mode, tree_types)
+    tree_season = resolve_tree_season(tree_season)
+    tree_color = resolve_tree_color(tree_color)
     extent, relation_outer_ways = _input_extent(pbf_path)
     if clip_geometry is None:
         clip_geometry = extent
@@ -1396,8 +1474,12 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 point = geometry.representative_point()
                 x, y = point.x, point.y
                 if feature_kind == "tree":
-                    _append_tree(vertices, triangles, x, y, vertex_colors, seed=int.from_bytes(source.encode("utf-8"), "little") % (2 ** 32))
-                    height = 5.1
+                    tree_seed = zlib.crc32(source.encode("utf-8"))
+                    tree_type = tree_pool[tree_seed % len(tree_pool)]
+                    height = _append_tree(vertices, triangles, x, y, vertex_colors,
+                                          seed=tree_seed, tree_type=tree_type,
+                                          season=tree_season,
+                                          color_mode=tree_color)
                 else:
                     height = _append_facility(vertices, triangles, x, y, facility_type, vertex_colors,
                                               sport_type=tags.get("sport"))
@@ -1455,6 +1537,10 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                           **({"geometry_estimated": True, "tree_source": "park_scatter"} if source.startswith("generated_tree/") else {}),
                           **({"facility_type": facility_type} if facility_type else {}),
                           "height_m": float(height)}
+            if feature_kind == "tree":
+                properties.update(tree_type=tree_type, tree_type_name=TREE_STYLES[tree_type],
+                                  tree_season=tree_season,
+                                  tree_color="green" if tree_type == "pine" and tree_color != "season" else tree_color)
             if subway_station:
                 station_point = geometry.representative_point()
                 station_lon, station_lat = inverse.transform(station_point.x, station_point.y)
@@ -1514,7 +1600,15 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     (output / "element_metadata.geojson").write_text(json.dumps(
         {"type": "FeatureCollection", "features": metadata_features}, ensure_ascii=False), encoding="utf-8")
     counts = dict(Counter(kind for kind, *_ in features))
-    dict.update(stats, {"features": len(features), "feature_count": len(features), "tiles": tile_number,
+    tree_counts = dict(Counter(feature["properties"]["tree_type"] for feature in metadata_features
+                               if feature["properties"]["category"] == "tree"))
+    if tree_counts:
+        print("树木模型 " + "、".join(f"{TREE_STYLES[style]} {count} 株"
+                                   for style, count in tree_counts.items()), flush=True)
+    dict.update(stats, {"tree_mode": tree_mode, "tree_types": list(tree_pool),
+                  "tree_season": tree_season, "tree_color": tree_color,
+                  "tree_type_counts": tree_counts,
+                  "features": len(features), "feature_count": len(features), "tiles": tile_number,
                   "category_counts": counts, "extent": [math.degrees(v) for v in root_region[:4]],
                   "height_min_m": root_region[4], "height_max_m": root_region[5], "metadata": "element_metadata.geojson", "tileset": "tileset.json",
                   "category_tilesets": {kind: f"{kind}.tileset.json" for kind in category_children},

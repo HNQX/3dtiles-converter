@@ -17,7 +17,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
     WEB_PORT=8000
 
 WORKDIR /app
-COPY build_3dtiles.py shp_tiles.py geoid_offset.py task_spec.py pbf_clip.py osmium_tools.py web_gui.py ./
+COPY build_3dtiles.py shp_tiles.py geoid_offset.py task_spec.py tree_styles.py pbf_clip.py osmium_tools.py web_gui.py ./
 COPY data/egm2008_25_regional.tif ./data/
 
 # 构建期就把依赖和命令行跑通，别等容器起不来才发现少个包

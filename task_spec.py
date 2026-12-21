@@ -8,6 +8,8 @@ import math
 import os
 import sys
 
+from tree_styles import resolve_tree_color, resolve_tree_season, resolve_tree_types
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -90,6 +92,10 @@ FIELDS = {
     "osm_tile_size": "256",
     "osm_workers": "0",
     "osm_building_style": "futuristic",
+    "osm_tree_mode": "all",
+    "osm_tree_types": "round,spreading,oval,ginkgo,willow",
+    "osm_tree_season": "summer",
+    "osm_tree_color": "season",
     "out": "",
     "height_field": "Height",
     "dem": "",
@@ -273,9 +279,31 @@ def build_osm_city_command(v, errors):
     style = text(v, "osm_building_style") or "futuristic"
     if style not in SHP_BUILDING_STYLES:
         errors.append("建筑外观只能是 white、futuristic 或 dark")
+    tree_mode = text(v, "osm_tree_mode") or "all"
+    tree_types = str(v.get("osm_tree_types", "round,spreading,oval,ginkgo,willow"))
+    selected = [item.strip() for item in tree_types.split(",") if item.strip()]
+    tree_season = text(v, "osm_tree_season") or "summer"
+    try:
+        resolve_tree_season(tree_season)
+    except ValueError as exc:
+        errors.append(f"树木季节配色无效：{exc}")
+    try:
+        if tree_mode not in ("all", "custom"):
+            raise ValueError("树木生成方式只能是 all 或 custom")
+        resolve_tree_types(tree_mode, selected if tree_mode == "custom" else None)
+    except (ValueError, TypeError) as exc:
+        errors.append(f"树木类型选择无效：{exc}")
+    tree_color = text(v, "osm_tree_color") or "season"
+    try:
+        resolve_tree_color(tree_color)
+    except ValueError as exc:
+        errors.append(f"树木颜色选择无效：{exc}")
     args = [PYTHON, "-u", OSM_CITY_SCRIPT, "--pbf", pbf, "--out", out,
             "--height-field", text(v, "osm_height_field") or "Height",
-            "--building-style", style, "--out-format", "b3dm"]
+            "--building-style", style, "--out-format", "b3dm", "--tree-mode", tree_mode,
+            "--tree-season", tree_season, "--tree-color", tree_color]
+    if tree_mode == "custom":
+        args += ["--tree-types", ",".join(selected)]
     if v.get("osm_buildings_only"):
         args.append("--buildings-only")
     for key, flag, label in (("osm_shp", "--shp", "建筑 SHP"),

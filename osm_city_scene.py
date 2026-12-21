@@ -19,6 +19,8 @@ from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, box, map
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
+from tree_styles import (TREE_COLOR_MODES, TREE_MODES, TREE_SEASONS,
+                         resolve_tree_color, resolve_tree_season, resolve_tree_types)
 from shp_tiles import build_features, _futuristic_morphology
 from osm_scene_elements import build_elements, is_underground, load_primary_ground_road_footprints
 
@@ -350,7 +352,8 @@ def _mesh_statistics(out_dir):
 
 def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=None,
           bbox=None, tile_size=256.0, out_format="b3dm", building_style="futuristic", workers=0,
-          cesium_dir=None, include_elements=True):
+          cesium_dir=None, include_elements=True, tree_mode="all", tree_types=None,
+          tree_season="summer", tree_color="season"):
     started = time.perf_counter()
     if bbox is not None and (len(bbox) != 4 or not all(math.isfinite(float(v)) for v in bbox)
                              or not -180 <= bbox[0] < bbox[2] <= 180 or not -90 <= bbox[1] < bbox[3] <= 90):
@@ -413,7 +416,9 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
         print("生成道路、轨道、水面、绿地与城市设施", flush=True)
         element_result = build_elements(pbf_path, output / "elements", clip,
                                         tile_size=tile_size, out_format=out_format,
-                                        building_footprints=[f["geometry"] for f in features])
+                                        building_footprints=[f["geometry"] for f in features],
+                                        tree_mode=tree_mode, tree_types=tree_types,
+                                        tree_season=tree_season, tree_color=tree_color)
         element_path = output / "elements" / "tileset.json"
         if element_path.exists():
             element_tileset = json.loads(element_path.read_text(encoding="utf-8"))
@@ -549,8 +554,12 @@ def _output_lock(output):
 
 def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=None,
           bbox=None, tile_size=256.0, out_format="b3dm", building_style="futuristic", workers=0,
-          cesium_dir=None, include_elements=True):
+          cesium_dir=None, include_elements=True, tree_mode="all", tree_types=None,
+          tree_season="summer", tree_color="season"):
     from shp_tiles import _resolve_workers
+    tree_types = resolve_tree_types(tree_mode, tree_types)
+    tree_season = resolve_tree_season(tree_season)
+    tree_color = resolve_tree_color(tree_color)
     if not math.isfinite(tile_size) or tile_size <= 0:
         raise ValueError("tile_size must be positive and finite")
     _resolve_workers(workers, 1, 0)
@@ -568,16 +577,19 @@ def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=Non
         if output.exists() and (not output.is_dir() or (any(output.iterdir()) and not _is_scene_directory(output))):
             raise ValueError("输出目录已有其他数据，请选择空目录或已有 OSM 场景目录")
         return _publish(pbf_path, output, shp_path, height_field, clip_path, bbox,
-                        tile_size, out_format, building_style, workers, cesium_dir, include_elements)
+                        tile_size, out_format, building_style, workers, cesium_dir, include_elements,
+                        tree_mode, tree_types, tree_season, tree_color)
 
 
 def _publish(pbf_path, output, shp_path, height_field, clip_path, bbox,
-             tile_size, out_format, building_style, workers, cesium_dir, include_elements=True):
+             tile_size, out_format, building_style, workers, cesium_dir, include_elements=True,
+             tree_mode="all", tree_types=None, tree_season="summer", tree_color="season"):
     staging = output.with_name(output.name + ".staging-" + uuid.uuid4().hex)
     backup = output.with_name(output.name + ".previous-" + uuid.uuid4().hex)
     try:
         result = _build(pbf_path, staging, shp_path, height_field, clip_path, bbox,
-                        tile_size, out_format, building_style, workers, cesium_dir, include_elements)
+                        tile_size, out_format, building_style, workers, cesium_dir, include_elements,
+                        tree_mode, tree_types, tree_season, tree_color)
         result["peak_working_set_mb"] = _peak_memory_mb()
         (staging / "scene_report.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         (staging / "osm_scene_manifest.json").write_text(json.dumps({"generator": "osm_city_scene", "version": 1}), encoding="utf-8")
@@ -613,6 +625,10 @@ def main():
     parser.add_argument("--tile-size", type=float, default=256.0)
     parser.add_argument("--out-format", choices=("b3dm", "glb"), default="b3dm")
     parser.add_argument("--building-style", default="futuristic", choices=("white", "futuristic", "dark"))
+    parser.add_argument("--tree-mode", choices=tuple(TREE_MODES), default="all")
+    parser.add_argument("--tree-types")
+    parser.add_argument("--tree-season", choices=tuple(TREE_SEASONS), default="summer")
+    parser.add_argument("--tree-color", choices=tuple(TREE_COLOR_MODES), default="season")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--cesium-dir")
     parser.add_argument("--buildings-only", action="store_true",
@@ -623,7 +639,9 @@ def main():
           clip_path=args.clip, bbox=bbox, tile_size=args.tile_size,
           out_format=args.out_format, building_style=args.building_style,
           workers=args.workers, cesium_dir=args.cesium_dir,
-          include_elements=not args.buildings_only)
+          include_elements=not args.buildings_only,
+          tree_mode=args.tree_mode, tree_types=args.tree_types,
+          tree_season=args.tree_season, tree_color=args.tree_color)
 
 
 if __name__ == "__main__":

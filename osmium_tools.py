@@ -1,5 +1,6 @@
 """Portable Osmium task definitions and execution."""
 import argparse
+from collections import deque
 import json
 import os
 import shlex
@@ -83,7 +84,7 @@ def command_for(operation, inputs, parameter):
     elif command == "fileinfo":
         args.append("-e")
     elif command == "check-refs":
-        args.append("-r")
+        args += ["-r", "-i"]
     return args
 
 
@@ -123,11 +124,26 @@ def run(operation, inputs, parameter, output):
     environment = os.environ.copy()
     environment["PATH"] = str(executable.parent) + os.pathsep + environment.get("PATH", "")
     try:
-        result = subprocess.run([str(executable), *args], env=environment,
-                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        details = deque(maxlen=20)
+        with subprocess.Popen(
+                [str(executable), *args], env=environment,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as process:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                details.append(line.rstrip())
+            code = process.wait()
+        if operation == "引用检查" and code == 1:
+            raise RuntimeError("引用检查发现缺失的节点、路径或关系成员（退出码 1）。"
+                               "请查看上方缺失对象 ID 和统计，裁剪数据可能未保留完整关系成员。")
         # Osmium diff uses exit 1 to indicate differences.
-        if result.returncode and not (operation == "差异比较" and result.returncode == 1):
-            raise RuntimeError(f"Osmium 退出码 {result.returncode}")
+        if code and not (operation == "差异比较" and code == 1):
+            raise RuntimeError(f"Osmium 退出码 {code}\n" + "\n".join(details))
+        if operation == "引用检查":
+            print("引用检查通过，未发现缺失引用。", flush=True)
+        elif operation == "差异比较":
+            print("比较完成，发现差异。" if code == 1 else "比较完成，数据一致。", flush=True)
         if temporary:
             os.replace(temporary, destination)
             print(f"已输出 {destination}", flush=True)

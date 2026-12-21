@@ -19,6 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import process_tree
 from app_version import VERSION
+from tree_styles import TREE_COLOR_MODES, TREE_STYLES, TREE_MODES, TREE_SEASONS
 from task_spec import (
     BASE,
     GCJ_SCRIPT,
@@ -126,6 +127,10 @@ class App:
             "osm_workers": tk.StringVar(value="0"),
             "osm_buildings_only": tk.BooleanVar(value=False),
             "osm_building_style": tk.StringVar(value="冷白玻璃"),
+            "osm_tree_mode": tk.StringVar(value=TREE_MODES["all"]),
+            "osm_tree_types": tk.StringVar(value="round,spreading,oval,ginkgo,willow"),
+            "osm_tree_season": tk.StringVar(value=TREE_SEASONS["summer"]),
+            "osm_tree_color": tk.StringVar(value=TREE_COLOR_MODES["season"]),
             "out": tk.StringVar(),
             "height_field": tk.StringVar(value="Height"),
             "texture_rule": tk.StringVar(value="规则1：按楼层和面积"),
@@ -535,6 +540,44 @@ class App:
         ttk.Label(output, text="默认生成建筑、道路轨道、水面、绿地及设施要素。",
                   wraplength=480).grid(row=4, column=1, sticky="w", padx=4, pady=3)
 
+        tree_box = ttk.LabelFrame(output, text="树木类型", padding=5)
+        tree_box.grid(row=5, column=0, columnspan=3, sticky="ew", padx=4, pady=4)
+        self._osm_tree_mode = ttk.Combobox(
+            tree_box, textvariable=self.vars["osm_tree_mode"],
+            values=[TREE_MODES[key] for key in ("all", "custom")], state="readonly", width=18)
+        self._osm_tree_mode.grid(row=0, column=0, sticky="w", padx=4, pady=3)
+        self._osm_tree_season = ttk.Combobox(
+            tree_box, textvariable=self.vars["osm_tree_season"],
+            values=[TREE_SEASONS[key] for key in TREE_SEASONS], state="readonly", width=16)
+        self._osm_tree_season.grid(row=0, column=1, sticky="w", padx=4, pady=3)
+        self._osm_tree_color = ttk.Combobox(
+            tree_box, textvariable=self.vars["osm_tree_color"],
+            values=[TREE_COLOR_MODES[key] for key in TREE_COLOR_MODES],
+            state="readonly", width=12)
+        self._osm_tree_color.grid(row=0, column=2, sticky="w", padx=4, pady=3)
+        ttk.Label(tree_box, text="松树保持绿色，银杏秋季偏金黄").grid(
+            row=3, column=0, columnspan=4, sticky="w", padx=4, pady=2)
+        self._osm_tree_checks = {}
+        self._osm_tree_vars = {}
+        defaults = {"round", "spreading", "oval", "ginkgo", "willow"}
+        for index, (tree_id, label) in enumerate(TREE_STYLES.items()):
+            var = tk.BooleanVar(value=tree_id in defaults)
+            self._osm_tree_vars[tree_id] = var
+            check = ttk.Checkbutton(tree_box, text=label, variable=var)
+            check.grid(row=1 + index // 3, column=index % 3, sticky="w", padx=4, pady=2)
+            self._osm_tree_checks[tree_id] = check
+        self.vars["osm_tree_mode"].trace_add("write", lambda *_: self._sync_tree_controls())
+        self.vars["osm_tree_color"].trace_add("write", lambda *_: self._sync_tree_controls())
+        self._sync_tree_controls()
+
+    def _sync_tree_controls(self, locked=False):
+        seasonal = self.vars["osm_tree_color"].get() == TREE_COLOR_MODES["season"]
+        self._osm_tree_season.configure(state="readonly" if seasonal and not locked else "disabled")
+        mode = next((key for key, label in TREE_MODES.items()
+                     if label == self.vars["osm_tree_mode"].get()), "all")
+        for check in self._osm_tree_checks.values():
+            check.configure(state="normal" if mode == "custom" and not locked else "disabled")
+
     def _build_osgb_page(self, page):
         basic = ttk.LabelFrame(page, text="基本参数", padding=8)
         basic.pack(fill="x")
@@ -789,6 +832,10 @@ class App:
             w.configure(state="disabled" if locked else "normal")
         for rb in self._epsg_radios:
             rb.configure(state="disabled" if locked else "normal")
+        self._osm_tree_mode.configure(state="disabled" if locked else "readonly")
+        self._osm_tree_season.configure(state="disabled" if locked else "readonly")
+        self._osm_tree_color.configure(state="disabled" if locked else "readonly")
+        self._sync_tree_controls(locked=locked)
         try:
             self.notebook.state(["disabled"] if locked else ["!disabled"])
         except tk.TclError:
@@ -1145,6 +1192,14 @@ class App:
         v["mode"] = self.var_mode.get()
         if v["mode"] == "osm_city_scene":
             v["osm_building_style"] = BUILDING_STYLE_NAME.get(self.vars["osm_building_style"].get(), "futuristic")
+            v["osm_tree_mode"] = next((key for key, label in TREE_MODES.items()
+                                       if label == self.vars["osm_tree_mode"].get()), "all")
+            v["osm_tree_types"] = ",".join(
+                tree_id for tree_id, var in self._osm_tree_vars.items() if var.get())
+            v["osm_tree_season"] = next((key for key, label in TREE_SEASONS.items()
+                                         if label == self.vars["osm_tree_season"].get()), "summer")
+            v["osm_tree_color"] = next((key for key, label in TREE_COLOR_MODES.items()
+                                         if label == self.vars["osm_tree_color"].get()), "season")
         v["draco"] = self.var_draco.get()
         v["no_convert"] = self.var_no_convert.get()
         v["no_geo_fix"] = self.var_no_geo_fix.get()
