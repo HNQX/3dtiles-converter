@@ -7,6 +7,10 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
 jobs:
   release:
     # Windows 包内置便携 Python（含 tkinter 与全部依赖），解压双击即用，
