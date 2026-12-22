@@ -17,7 +17,7 @@ jobs:
     # 用户机器无需安装任何东西。用 Windows runner 跑官方安装器铺出完整运行时。
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Bundle portable Python
         shell: pwsh
