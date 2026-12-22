@@ -8,7 +8,9 @@ import math
 import os
 import sys
 
-from tree_styles import resolve_tree_color, resolve_tree_season, resolve_tree_types
+from tree_styles import (resolve_tree_color, resolve_tree_season, resolve_tree_types,
+                         resolve_plant_style, resolve_plant_types, resolve_grass_style,
+                         PLANT_STYLES, GRASS_STYLES)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -96,6 +98,9 @@ FIELDS = {
     "osm_tree_types": "round,spreading,oval,ginkgo,willow",
     "osm_tree_season": "summer",
     "osm_tree_color": "season",
+    "osm_plant_style": "mesh",
+    "osm_plant_types": "tree,shrub,flowers",
+    "osm_grass_style": "natural",
     "out": "",
     "height_field": "Height",
     "dem": "",
@@ -298,10 +303,23 @@ def build_osm_city_command(v, errors):
         resolve_tree_color(tree_color)
     except ValueError as exc:
         errors.append(f"树木颜色选择无效：{exc}")
+    plant_style = text(v, "osm_plant_style") or "mesh"
+    plant_style = next((key for key, label in PLANT_STYLES.items() if label == plant_style), plant_style)
+    plant_types = str(v.get("osm_plant_types", "tree,shrub,flowers"))
+    grass_style = text(v, "osm_grass_style") or "natural"
+    grass_style = next((key for key, label in GRASS_STYLES.items() if label == grass_style), grass_style)
+    try:
+        plant_style = resolve_plant_style(plant_style)
+        resolve_plant_types(plant_types)
+        resolve_grass_style(grass_style)
+    except (ValueError, TypeError) as exc:
+        errors.append(f"植物选项无效：{exc}")
     args = [PYTHON, "-u", OSM_CITY_SCRIPT, "--pbf", pbf, "--out", out,
             "--height-field", text(v, "osm_height_field") or "Height",
             "--building-style", style, "--out-format", "b3dm", "--tree-mode", tree_mode,
-            "--tree-season", tree_season, "--tree-color", tree_color]
+            "--tree-season", tree_season, "--tree-color", tree_color,
+            "--plant-style", plant_style, "--plant-types", plant_types,
+            "--grass-style", grass_style]
     if tree_mode == "custom":
         args += ["--tree-types", ",".join(selected)]
     if v.get("osm_buildings_only"):

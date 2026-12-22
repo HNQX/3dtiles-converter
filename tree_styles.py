@@ -86,3 +86,58 @@ def resolve_tree_types(mode="all", tree_types=None):
     if unknown:
         raise ValueError("未知树型：" + ", ".join(sorted(unknown)))
     return tuple(style for style in TREE_STYLES if style in selected)
+
+
+PLANT_STYLES = {"mesh": "立体树冠", "billboard": "交叉贴片植物", "both": "两种样式"}
+PLANT_REPRESENTATIONS = {"mesh", "billboard"}
+
+
+def resolve_plant_styles(style="mesh"):
+    """Return the selected plant representations in stable order."""
+    if isinstance(style, str):
+        style = [item.strip() for item in style.split(",") if item.strip()]
+    selected = set(style or ())
+    if not selected:
+        raise ValueError("植物样式至少选择一种")
+    if selected == {"both"}:
+        selected = set(PLANT_REPRESENTATIONS)
+    if "both" in selected:
+        raise ValueError("植物样式 both 不能与其他样式组合")
+    unknown = selected.difference(PLANT_REPRESENTATIONS)
+    if unknown:
+        raise ValueError("未知植物样式：" + ", ".join(sorted(unknown)))
+    return tuple(item for item in ("mesh", "billboard") if item in selected)
+
+
+def resolve_plant_style(style="mesh"):
+    """Return the legacy scalar style or the explicit combined mode."""
+    styles = resolve_plant_styles(style)
+    return "both" if len(styles) == 2 else styles[0]
+PLANT_TYPES = {"tree": "树木", "shrub": "灌木", "flowers": "花丛"}
+GRASS_STYLES = {"natural": "自然斑驳草地", "simple": "简洁草地"}
+
+
+def _resolve_choice(value, choices, label):
+    value = str(value or "").strip()
+    if value not in choices:
+        raise ValueError(f"{label}只能是" + ", ".join(choices))
+    return value
+
+
+
+def resolve_grass_style(style="natural"):
+    return _resolve_choice(style, GRASS_STYLES, "草地样式")
+
+
+def resolve_plant_types(plant_types=None):
+    if plant_types is None:
+        return tuple(PLANT_TYPES)
+    if isinstance(plant_types, str):
+        plant_types = [item.strip() for item in plant_types.split(",") if item.strip()]
+    selected = set(plant_types or ())
+    if not selected:
+        raise ValueError("植物类型至少选择一种")
+    unknown = selected.difference(PLANT_TYPES)
+    if unknown:
+        raise ValueError("未知植物类型：" + ", ".join(sorted(unknown)))
+    return tuple(kind for kind in PLANT_TYPES if kind in selected)

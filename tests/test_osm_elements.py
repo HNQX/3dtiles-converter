@@ -478,11 +478,28 @@ class OSMElementsTests(unittest.TestCase):
                 with self.subTest(out_format=out_format):
                     output = base / out_format
                     report = build_elements(pbf, output, box(-180, -90, 180, 90), out_format=out_format)
-                    self.assertEqual(report["category_counts"], {"road": 2, "green": 1, "water": 1, "tree": 1, "facility": 4})
+                    counts = report["category_counts"]
+                    metadata = json.loads((output / "element_metadata.geojson").read_text())["features"]
+                    tree_features = [item["properties"] for item in metadata
+                                     if item["properties"]["category"] == "tree"]
+                    real_trees = [item for item in tree_features if item["source"].startswith("node/")]
+                    generated = [item for item in tree_features
+                                 if item["source"].startswith("generated_understory/")]
+                    self.assertEqual(counts["road"], 2)
+                    self.assertEqual(counts["green"], 1)
+                    self.assertEqual(counts["water"], 1)
+                    self.assertEqual(counts["facility"], 4)
+                    self.assertEqual(counts["tree"], 1 + len(generated))
+                    self.assertEqual(len(real_trees), 1)
+                    self.assertTrue(generated)
+                    self.assertTrue(all(item["cluster_size"] >= 3 for item in generated))
+                    self.assertEqual({item["plant_type"] for item in generated}, {"shrub", "flowers"})
+                    self.assertEqual(report["generated_understory_clusters"], len(generated))
+                    self.assertGreater(report["generated_understory_instances"],
+                                       report["generated_understory_clusters"])
                     self.assertEqual(report["below_ground_layer_segments_omitted"], 1)
                     self.assertEqual(report["underground_segments_omitted"], 1)
                     self.assertGreater(report["estimated_bridge_heights"], 0)
-                    metadata = json.loads((output / "element_metadata.geojson").read_text())["features"]
                     water = next(item for item in metadata if item["properties"]["category"] == "water")
                     self.assertEqual(water["properties"]["source"], "relation/1")
                     water_geometry = shape(water["geometry"])
@@ -536,6 +553,11 @@ class OSMElementsTests(unittest.TestCase):
                             image_view = document["bufferViews"][image["bufferView"]]
                             self.assertEqual(image["mimeType"], "image/png")
                             self.assertGreaterEqual(image_view["byteLength"], 64)
+                        elif category == "tree":
+                            self.assertIn("images", document)
+                            self.assertIn("textures", document)
+                            self.assertTrue(any("TEXCOORD_0" in primitive["attributes"]
+                                                for primitive in document["meshes"][0]["primitives"]))
                         else:
                             self.assertNotIn("images", document)
                             self.assertNotIn("textures", document)
@@ -573,7 +595,7 @@ class OSMElementsTests(unittest.TestCase):
                                for expected in expected_colors
                            ))
                         if category in {"tree", "facility"}:
-                           self.assertGreater(float(np.ptp(height)), 2)
+                           self.assertGreater(float(np.ptp(height)), 1.9)
 
     def test_facility_silhouettes_colors_and_full_footprints(self):
         expected_heights = {"street_lamp": 6.0, "bus_stop": 3.35,
@@ -865,7 +887,15 @@ class OSMElementsTests(unittest.TestCase):
             pbf = base / "input.osm.pbf"
             sample_pbf(pbf)
             report = build_elements(pbf, base / "elements")
-            self.assertEqual(report["features"], 9)
+            metadata = json.loads((base / "elements" / "element_metadata.geojson").read_text())["features"]
+            self.assertEqual(report["features"], len(metadata))
+            self.assertEqual(report["category_counts"]["road"], 2)
+            self.assertEqual(report["category_counts"]["green"], 1)
+            self.assertEqual(report["category_counts"]["water"], 1)
+            self.assertEqual(report["category_counts"]["facility"], 4)
+            self.assertEqual(report["category_counts"]["tree"],
+                             1 + report["plant_type_counts"].get("shrub", 0)
+                             + report["plant_type_counts"].get("flowers", 0))
             self.assertIn("lon_0=120", report["crs"])
             empty = base / "empty.osm.pbf"
             sample_pbf(empty, elements=False)

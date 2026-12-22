@@ -73,7 +73,7 @@ jobs:
             $name = "bin/osmium/$file"
             if (!($zipList -match [regex]::Escape($name))) { throw "Release archive missing $name" }
           }
-          foreach ($name in @('osmium_tools.py', 'pbf_clip.py', 'tree_styles.py')) {
+          foreach ($name in @('osmium_tools.py', 'pbf_clip.py', 'tree_styles.py', 'tree_preview.py', 'vegetation_textures.py')) {
             if (!($zipList -match "Path = $([regex]::Escape($name))$")) { throw "Release archive missing $name" }
           }
           Move-Item $zip "$env:GITHUB_WORKSPACE\"

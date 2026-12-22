@@ -10,4 +10,6 @@ __pycache__/
 *.zip
 rel.json
 asset_url.txt
+# Desktop GUI task paths and local options
+/config.json
 .temp/

@@ -16,8 +16,10 @@ from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point
 from shapely.ops import split, substring, unary_union
 
 from build_3dtiles import ecef
-from tree_styles import (TREE_PALETTES, TREE_STYLES, resolve_tree_color,
-                         resolve_tree_season, resolve_tree_types)
+from tree_styles import (TREE_PALETTES, TREE_STYLES, PLANT_TYPES, resolve_tree_color,
+                         resolve_tree_season, resolve_tree_types,
+                         resolve_plant_style, resolve_plant_styles, resolve_plant_types, resolve_grass_style)
+from vegetation_textures import plant_texture, grass_texture
 from shp_tiles import _vertex_normals, write_b3dm, write_glb
 
 COLORS = {
@@ -284,13 +286,41 @@ def _input_extent(pbf_path):
                bounds[2] + 0.0001, bounds[3] + 0.0001), relation_outers
 
 
+@lru_cache(maxsize=8)
 def _ground_texture(kind):
-    """Return a small seamless procedural PNG for grass or water surfaces."""
-    import zlib
-
-    size = 64
+    """Return a seamless procedural PNG for grass, water, or tinted foliage."""
+    if kind == "green_natural":
+        return grass_texture()
+    if kind.startswith("plant_"):
+        return plant_texture(kind.removeprefix("plant_"))
+    size = 128 if kind == "foliage" else 64
     pixels = bytearray()
-    for y in range(size):
+    if kind == "foliage":
+        rng = np.random.default_rng(3827)
+        yy, xx = np.mgrid[:size, :size]
+        shade = np.full((size, size), 157.0)
+        # Wrapped distances let leaves and their shadows continue across tile edges.
+        for _ in range(150):
+            cx, cy = rng.uniform(0, size, 2)
+            angle = rng.uniform(0, 2 * math.pi)
+            major, minor = rng.uniform(4.0, 9.5), rng.uniform(1.8, 3.6)
+            cosine, sine = math.cos(angle), math.sin(angle)
+            for offset, tone, opacity in ((1.6, 83, .68), (0, rng.uniform(195, 255), 1)):
+                dx = (xx - cx - offset + size / 2) % size - size / 2
+                dy = (yy - cy - offset + size / 2) % size - size / 2
+                along = (dx * cosine + dy * sine) / major
+                across = (-dx * sine + dy * cosine) / minor
+                ellipse = along ** 2 + across ** 2
+                coverage = np.clip((1 - ellipse) * 4, 0, 1) * opacity
+                leaf_shade = tone - 27 * np.abs(across) + 10 * (1 - along)
+                shade = shade * (1 - coverage) + leaf_shade * coverage
+        rgba = np.empty((size, size, 4), dtype=np.uint8)
+        rgba[:, :, :3] = np.clip(shade, 0, 255).astype(np.uint8)[:, :, None]
+        rgba[:, :, 3] = 255
+        for row in rgba:
+            pixels.append(0)
+            pixels.extend(row.tobytes())
+    for y in range(size if kind != "foliage" else 0):
         pixels.append(0)
         for x in range(size):
             phase_x = 2 * math.pi * x / size
@@ -319,7 +349,7 @@ def _ground_texture(kind):
 
 
 def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
-    """Attach vertex colors and optional embedded ground texture to a writer result."""
+    """Attach vertex colors and optional embedded surface textures to a writer result."""
     data = path.read_bytes()
     offset = 0
     if data[:4] == b"b3dm":
@@ -355,8 +385,10 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
                                         "byteLength": len(image)})
         blob.extend(image)
         sampler_id = len(document.setdefault("samplers", []))
+        sprite = normalized_kind.startswith("plant_")
         document["samplers"].append({"magFilter": 9729, "minFilter": 9987,
-                                     "wrapS": 10497, "wrapT": 10497})
+                                     "wrapS": 33071 if sprite else 10497,
+                                     "wrapT": 33071 if sprite else 10497})
         image_id = len(document.setdefault("images", []))
         document["images"].append({"bufferView": image_view, "mimeType": "image/png"})
         texture_id = len(document.setdefault("textures", []))
@@ -367,8 +399,9 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
             "pbrMetallicRoughness": {
                 "baseColorTexture": {"index": texture_id},
                 "baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0,
-                "roughnessFactor": 0.88 if normalized_kind == "green" else 0.32},
-            "doubleSided": True})
+                "roughnessFactor": 0.88 if sprite or normalized_kind in {"green", "green_natural", "foliage"} else 0.32},
+            "doubleSided": True,
+            **({"alphaMode": "MASK", "alphaCutoff": 0.45} if sprite else {})})
     uv_accessor = None
     if texture_ranges:
         uv_data = np.asarray(texcoords, dtype="<f4").tobytes()
@@ -383,6 +416,9 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
     palette = list(SUBWAY_MATERIALS)
     for style, color in enumerate(palette):
         styles[np.all(np.isclose(srgb, color, atol=1e-7), axis=1)] = style
+    vertex_texture_materials = np.full(len(colors), -1, dtype=int)
+    for start, end, texture_kind in texture_ranges:
+        vertex_texture_materials[start:end] = texture_materials[texture_kind]
     primitives = []
     for primitive in document["meshes"][0]["primitives"]:
         index_accessor = document["accessors"][primitive["indices"]]
@@ -392,10 +428,9 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
         faces = np.frombuffer(blob, dtype=dtype, count=index_accessor["count"],
                               offset=index_offset).reshape(-1, 3).copy()
         face_styles = styles[faces[:, 0]]
-        face_materials = np.full(len(faces), -1, dtype=int)
-        for start, end, texture_kind in texture_ranges:
-            matching_faces = np.all((faces >= start) & (faces < end), axis=1)
-            face_materials[matching_faces] = texture_materials[texture_kind]
+        face_vertex_materials = vertex_texture_materials[faces]
+        face_materials = face_vertex_materials[:, 0].copy()
+        face_materials[np.any(face_vertex_materials != face_materials[:, None], axis=1)] = -1
         textured_faces = face_materials >= 0
         face_styles[textured_faces] = -2 - face_materials[textured_faces]
         for style in np.unique(face_styles):
@@ -1022,10 +1057,14 @@ def _append_tree_crown(vertices, triangles, x, y, rx, ry, profile, color, colors
     segments = 12
     start = len(vertices)
     vertices.append((x, y, profile[0][0]))
+    cluster_phase = rng.uniform(0, 2 * math.pi)
     for z, radius in profile[1:-1]:
         for index in range(segments):
             angle = 2 * math.pi * index / segments
-            jitter = rng.uniform(0.94, 1.0)
+            # Correlated lobes follow the crown vertically, forming small leaf clusters.
+            cluster = (0.9 + 0.075 * math.cos(3 * angle + cluster_phase)
+                       + 0.025 * math.cos(5 * angle - cluster_phase))
+            jitter = rng.uniform(0.94, 1.0) * cluster
             vertices.append((x + rx * radius * jitter * math.cos(angle),
                              y + ry * radius * jitter * math.sin(angle), z))
     top = len(vertices)
@@ -1045,8 +1084,46 @@ def _append_tree_crown(vertices, triangles, x, y, rx, ry, profile, color, colors
         colors.extend([color] * (len(vertices) - start))
 
 
+def _append_plant_sprite(vertices, triangles, x, y, colors, texture_ranges,
+                         uv_overrides, seed=0, plant_type="tree",
+                         season="summer", color_mode="season"):
+    """Append three crossed cards, with glTF double-sided material and exact UVs."""
+    if plant_type not in {"tree", "shrub", "flowers"}:
+        raise ValueError("Unknown plant type: " + str(plant_type))
+    season = resolve_tree_season(season)
+    color_mode = resolve_tree_color(color_mode)
+    rng = np.random.default_rng(seed)
+    scale = rng.uniform(.9, 1.1)
+    width, height = {"tree": (4.6, 7.2), "shrub": (2.3, 1.8),
+                     "flowers": (1.1, .85)}[plant_type]
+    width, height = width * scale, height * scale
+    palette_season = season
+    if season == "random":
+        mixed_seed = zlib.crc32(("season:" + str(seed)).encode("utf-8"))
+        palette_season = ("spring", "summer", "autumn")[mixed_seed % 3]
+    if color_mode != "season":
+        palette_season = {"green": "summer", "yellow_green": "spring", "yellow": "autumn"}[color_mode]
+    # A broadleaf sprite uses the same seasonal colors for every mesh-tree selection.
+    palette = TREE_PALETTES["round"][palette_season]
+    color = (1., 1., 1.) if plant_type == "flowers" else palette[seed % len(palette)]
+    rotation = rng.uniform(0, math.pi)
+    uv = ((0., 1.), (1., 1.), (1., 0.), (0., 0.))
+    for card in range(3):
+        angle = rotation + card * math.pi / 3
+        dx, dy = math.cos(angle) * width / 2, math.sin(angle) * width / 2
+        start = len(vertices)
+        vertices.extend(((x - dx, y - dy, .16), (x + dx, y + dy, .16),
+                         (x + dx, y + dy, height + .16),
+                         (x - dx, y - dy, height + .16)))
+        triangles.extend(((start, start + 1, start + 2), (start, start + 2, start + 3)))
+        colors.extend([color] * 4)
+        uv_overrides.append((start, uv))
+        texture_ranges.append((start, start + 4, "plant_" + plant_type))
+    return height + .16
+
+
 def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="round",
-                 season="summer", color_mode="season"):
+                 season="summer", color_mode="season", texture_ranges=None):
     """Build a stylized tree and return its actual height."""
     if tree_type not in TREE_STYLES:
         raise ValueError("未知树型：" + str(tree_type))
@@ -1081,8 +1158,11 @@ def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="roun
         profile = profile or ((0, 0), (.12, .55), (.32, .9), (.55, 1),
                               (.78, .84), (.94, .43), (1, 0))
         rings = [(bottom + (top - bottom) * level, radius) for level, radius in profile]
+        crown_start = len(vertices)
         _append_tree_crown(vertices, triangles, dx, dy, rx, ry, rings,
                            color, colors, rng)
+        if texture_ranges is not None:
+            texture_ranges.append((crown_start, len(vertices), "foliage"))
 
 
     if tree_type == "round":
@@ -1143,9 +1223,13 @@ def _scatter_green_trees(features, building_geometries, stats):
         first_x = math.ceil(min_x / spacing) * spacing
         first_y = math.ceil(min_y / spacing) * spacing
         planted = 0
-        for x in np.arange(first_x, max_x, spacing):
-            for y in np.arange(first_y, max_y, spacing):
-                point = Point(float(x), float(y))
+        for column, x in enumerate(np.arange(first_x, max_x, spacing)):
+            for row, y in enumerate(np.arange(first_y, max_y, spacing)):
+                # Break the grid pattern while keeping a deterministic layout.
+                seed = zlib.crc32(f"{source}:{column}:{row}".encode("utf-8"))
+                rng = np.random.default_rng(seed)
+                point = Point(float(x + rng.uniform(-spacing * 0.28, spacing * 0.28)),
+                              float(y + rng.uniform(-spacing * 0.28, spacing * 0.28)))
                 if not planting_area.covers(point):
                     continue
                 cell = (round(point.x / 3.0), round(point.y / 3.0))
@@ -1171,8 +1255,66 @@ def _scatter_green_trees(features, building_geometries, stats):
     return features
 
 
+def _scatter_green_understory(features, building_geometries, stats, plant_pool):
+    """Add offset clusters of flowers and shrubs inside green areas."""
+    green_features = [feature for feature in features if feature[0] == "green"]
+    understory_pool = tuple(kind for kind in plant_pool if kind in {"shrub", "flowers"})
+    if not green_features or not understory_pool:
+        return features
+    obstacles = list(building_geometries)
+    obstacles.extend(feature[1] for feature in features if feature[0] in {"road", "water", "waterway"})
+    obstacle_tree = STRtree(obstacles) if obstacles else None
+    generated = []
+    for _, geometry, _, source, _, tags, _, _ in green_features:
+        if tags.get("natural") in {"wood", "scrub"} or tags.get("landuse") == "forest":
+            continue
+        planting_area = geometry.buffer(-1.0)
+        if planting_area.is_empty or planting_area.area < 80:
+            continue
+        min_x, min_y, max_x, max_y = planting_area.bounds
+        spacing = 7.5
+        first_x = math.ceil(min_x / spacing) * spacing
+        first_y = math.ceil(min_y / spacing) * spacing
+        for column, x in enumerate(np.arange(first_x, max_x, spacing)):
+            for row, y in enumerate(np.arange(first_y, max_y, spacing)):
+                seed = zlib.crc32(f"understory:{source}:{column}:{row}".encode("utf-8"))
+                rng = np.random.default_rng(seed)
+                center = Point(float(x + rng.uniform(-2.0, 2.0)), float(y + rng.uniform(-2.0, 2.0)))
+                if not planting_area.covers(center):
+                    continue
+                cluster = center.buffer(float(rng.uniform(1.8, 3.0)))
+                if obstacle_tree is not None and len(obstacle_tree.query(cluster, predicate="intersects")):
+                    continue
+                plant_type = understory_pool[seed % len(understory_pool)]
+                offsets = []
+                for _ in range(12 if plant_type == "shrub" else 24):
+                    angle = rng.uniform(0, 2 * math.pi)
+                    radius = math.sqrt(rng.uniform(0, 1)) * 2.2
+                    dx, dy = math.cos(angle) * radius, math.sin(angle) * radius
+                    footprint = Point(center.x + dx, center.y + dy).buffer(
+                        1.27 if plant_type == "shrub" else .61)
+                    if not planting_area.covers(footprint):
+                        continue
+                    if obstacle_tree is not None and len(obstacle_tree.query(footprint, predicate="intersects")):
+                        continue
+                    offsets.append((dx, dy))
+                if len(offsets) < 3:
+                    continue
+                generated.append(("tree", center, 1.0,
+                                  f"generated_understory/{source}/{column}_{row}", None,
+                                  {"natural": plant_type, "geometry_estimated": "true",
+                                   "plant_cluster": "true", "cluster_offsets": json.dumps(offsets)}, None, None))
+    if generated:
+        features.extend(generated)
+        stats["tree"] += len(generated)
+        stats["generated_understory_clusters"] += len(generated)
+        stats["generated_understory_instances"] += sum(len(json.loads(feature[5]["cluster_offsets"])) for feature in generated)
+    return features
+
+
 def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_format="b3dm", building_footprints=None,
-                   tree_mode="all", tree_types=None, tree_season="summer", tree_color="season"):
+                   tree_mode="all", tree_types=None, tree_season="summer", tree_color="season",
+                   plant_style="mesh", plant_types=None, grass_style="natural"):
     """Build per-category tilesets from OSM data clipped to WGS84 clip_geometry."""
     if out_format not in {"b3dm", "glb"}:
         raise ValueError("out_format must be b3dm or glb")
@@ -1181,6 +1323,10 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     tree_pool = resolve_tree_types(tree_mode, tree_types)
     tree_season = resolve_tree_season(tree_season)
     tree_color = resolve_tree_color(tree_color)
+    plant_style = resolve_plant_style(plant_style)
+    plant_styles = resolve_plant_styles(plant_style)
+    plant_pool = resolve_plant_types(plant_types)
+    grass_style = resolve_grass_style(grass_style)
     extent, relation_outer_ways = _input_extent(pbf_path)
     if clip_geometry is None:
         clip_geometry = extent
@@ -1189,7 +1335,9 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     if clip_geometry.is_empty:
         return {"features": 0, "feature_count": 0, "tiles": 0, "category_counts": {},
                 "metadata": None, "tileset": None, "category_tilesets": {},
-                "estimated_widths": 0, "estimated_bridge_heights": 0}
+                "estimated_widths": 0, "estimated_bridge_heights": 0,
+                "plant_style": plant_style, "plant_types": list(plant_pool),
+                "grass_style": grass_style}
     west, south, east, north = clip_geometry.bounds
     lon0, lat0 = (west + east) / 2, (south + north) / 2
     crs = CRS.from_proj4(f"+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m")
@@ -1340,6 +1488,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
 
     Handler().apply_file(str(pbf_path), locations=True, idx="flex_mem")
     features = _scatter_green_trees(features, building_geometries, stats)
+    features = _scatter_green_understory(features, building_geometries, stats, plant_pool)
     # Carry bridge approaches over the complete OSM road-node graph.
     road_graph = defaultdict(list)
     bridge_nodes = {}
@@ -1426,7 +1575,9 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
         return {**dict(stats), "features": 0, "feature_count": 0, "tiles": 0,
                 "category_counts": {}, "metadata": None, "tileset": None, "category_tilesets": {},
                 "crs": crs.to_string(), "estimated_widths": stats["width_estimates"],
-                "estimated_bridge_heights": stats["bridge_height_estimates"]}
+                "estimated_bridge_heights": stats["bridge_height_estimates"],
+                "plant_style": plant_style, "plant_types": list(plant_pool),
+                "grass_style": grass_style}
 
     grouped = defaultdict(list)
     for feature_index, (kind, geometry, _height_value, _source, _facility_type_value, _tags, _centerline, _profile) in enumerate(features):
@@ -1445,6 +1596,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     tile_number = 0
     for (kind, _cell_x, _cell_y), indexes in sorted(grouped.items()):
         vertices, triangles, vertex_colors, texture_ranges = [], [], [], []
+        uv_overrides = []
         for feature_index in indexes:
             feature_kind, geometry, height, source, facility_type, tags, centerline, profile = features[feature_index]
             subway_station = feature_kind == "transit" and _subway_station(tags)
@@ -1476,14 +1628,37 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 if feature_kind == "tree":
                     tree_seed = zlib.crc32(source.encode("utf-8"))
                     tree_type = tree_pool[tree_seed % len(tree_pool)]
-                    height = _append_tree(vertices, triangles, x, y, vertex_colors,
-                                          seed=tree_seed, tree_type=tree_type,
-                                          season=tree_season,
-                                          color_mode=tree_color)
+                    plant_type = "tree"
+                    height = 0.0
+                    is_understory = source.startswith("generated_understory/")
+                    # Both styles may coexist in the scene, never on one instance.
+                    instance_style = ("billboard" if is_understory else
+                                      plant_styles[tree_seed % len(plant_styles)])
+                    if instance_style == "billboard":
+                        if is_understory:
+                            plant_type = tags["natural"]
+                        elif source.startswith("generated_tree/"):
+                            plant_type = plant_pool[tree_seed % len(plant_pool)]
+                    if instance_style == "billboard":
+                        offsets = json.loads(tags["cluster_offsets"]) if is_understory else [(0.0, 0.0)]
+                        height = max(_append_plant_sprite(
+                            vertices, triangles, x + dx, y + dy, vertex_colors, texture_ranges,
+                            uv_overrides, seed=(tree_seed + index) & 0xffffffff, plant_type=plant_type,
+                            season=tree_season, color_mode=tree_color)
+                            for index, (dx, dy) in enumerate(offsets))
+                    if instance_style == "mesh":
+                        mesh_height = _append_tree(vertices, triangles, x, y, vertex_colors,
+                                                   seed=tree_seed, tree_type=tree_type,
+                                                   season=tree_season, color_mode=tree_color,
+                                                   texture_ranges=texture_ranges)
+                        height = max(height, mesh_height)
                 else:
                     height = _append_facility(vertices, triangles, x, y, facility_type, vertex_colors,
                                               sport_type=tags.get("sport"))
                 radius = 2.0 if feature_kind == "tree" else _facility_radius(facility_type)
+                if feature_kind == "tree" and instance_style == "billboard":
+                    sprite_radius = {"tree": 2.53, "shrub": 1.27, "flowers": .61}[plant_type]
+                    radius = sprite_radius + (2.2 if is_understory else 0.0)
                 rendered_geometry = Point(x, y).buffer(radius)
             else:
                 rendered_geometry = geometry
@@ -1526,6 +1701,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                                   vertex_colors, COLORS["transit"])
                 elif isinstance(geometry, (Polygon, MultiPolygon)):
                     texture_kind = feature_kind if feature_kind in {"green", "water", "waterway"} else None
+                    if texture_kind == "green" and grass_style == "natural":
+                        texture_kind = "green_natural"
                     _append_polygon(vertices, triangles, geometry, height, vertex_colors, texture_kind, texture_ranges)
             vertex_colors.extend([COLORS[kind]] * (len(vertices) - len(vertex_colors)))
             metadata_geom = _metric_geometry(rendered_geometry, inverse)
@@ -1537,10 +1714,20 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                           **({"geometry_estimated": True, "tree_source": "park_scatter"} if source.startswith("generated_tree/") else {}),
                           **({"facility_type": facility_type} if facility_type else {}),
                           "height_m": float(height)}
+            if feature_kind == "green":
+                properties["grass_style"] = grass_style
             if feature_kind == "tree":
-                properties.update(tree_type=tree_type, tree_type_name=TREE_STYLES[tree_type],
-                                  tree_season=tree_season,
-                                  tree_color="green" if tree_type == "pine" and tree_color != "season" else tree_color)
+                if instance_style == "mesh":
+                    properties.update(tree_type=tree_type, tree_type_name=TREE_STYLES[tree_type])
+                else:
+                    properties.update(tree_type=plant_type, tree_type_name=PLANT_TYPES[plant_type])
+                if source.startswith("generated_understory/"):
+                    properties.update(plant_cluster=True, cluster_size=len(offsets), geometry_estimated=True)
+                properties.update(plant_style=instance_style, plant_styles=[instance_style],
+                                  selected_plant_styles=list(plant_styles),
+                                  plant_type=plant_type, plant_types=list(plant_pool),
+                                  grass_style=grass_style, tree_season=tree_season,
+                                  tree_color="green" if instance_style == "mesh" and tree_type == "pine" and tree_color != "season" else tree_color)
             if subway_station:
                 station_point = geometry.representative_point()
                 station_lon, station_lat = inverse.transform(station_point.x, station_point.y)
@@ -1562,7 +1749,18 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
         indices = np.asarray(triangles, dtype=np.uint32)
         normals = _vertex_normals(positions, indices).astype(np.float32)
         colors = np.asarray(vertex_colors, dtype=np.float32)
-        texcoords = np.asarray(positions_metric[:, :2] / 8.0, dtype=np.float32) if texture_ranges else None
+        texcoords = None
+        if texture_ranges:
+            texcoords = np.asarray(positions_metric[:, :2] / 8.0, dtype=np.float32)
+            if kind == "tree":
+                # Include height so vertical crown faces retain leaf detail. Subtract
+                # a tile origin before casting to preserve precision in projected CRSs.
+                local = positions_metric - positions_metric[0]
+                texcoords = np.column_stack((local[:, 0] + .61 * local[:, 1],
+                                             local[:, 2] + .23 * local[:, 0] - .37 * local[:, 1]))
+                texcoords = np.asarray(texcoords / .7, dtype=np.float32)
+            for start, sprite_uvs in uv_overrides:
+                texcoords[start:start + len(sprite_uvs)] = sprite_uvs
         name = f"{kind}_{tile_number:05d}.{out_format}"
         content_path = output / name
         if out_format == "b3dm":
@@ -1600,12 +1798,22 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     (output / "element_metadata.geojson").write_text(json.dumps(
         {"type": "FeatureCollection", "features": metadata_features}, ensure_ascii=False), encoding="utf-8")
     counts = dict(Counter(kind for kind, *_ in features))
-    tree_counts = dict(Counter(feature["properties"]["tree_type"] for feature in metadata_features
-                               if feature["properties"]["category"] == "tree"))
+    tree_counts = dict(Counter(
+        feature["properties"]["tree_type"]
+        for feature in metadata_features
+        if feature["properties"]["category"] == "tree"
+        and "mesh" in feature["properties"].get(
+            "plant_styles", [feature["properties"].get("plant_style")])
+    ))
     if tree_counts:
         print("树木模型 " + "、".join(f"{TREE_STYLES[style]} {count} 株"
                                    for style, count in tree_counts.items()), flush=True)
-    dict.update(stats, {"tree_mode": tree_mode, "tree_types": list(tree_pool),
+    plant_counts = dict(Counter(feature["properties"]["plant_type"] for feature in metadata_features
+                                if feature["properties"]["category"] == "tree"))
+    dict.update(stats, {"plant_style": plant_style, "plant_types": list(plant_pool),
+                  "plant_type_counts": plant_counts,
+                  "grass_style": grass_style,
+                  "tree_mode": tree_mode, "tree_types": list(tree_pool),
                   "tree_season": tree_season, "tree_color": tree_color,
                   "tree_type_counts": tree_counts,
                   "features": len(features), "feature_count": len(features), "tiles": tile_number,

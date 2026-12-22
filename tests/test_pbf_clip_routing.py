@@ -46,7 +46,8 @@ class PbfClipRoutingTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         try:
-            app = build_3dtiles_gui.App(root)
+            with tempfile.TemporaryDirectory() as config_directory:
+                app = build_3dtiles_gui.App(root, config_path=Path(config_directory) / "config.json")
             app.notebook.select(app.notebook.index("end") - 1)
             root.update()
             self.assertEqual(app.var_mode.get(), "pbf_clip")
@@ -67,7 +68,8 @@ class PbfClipRoutingTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         try:
-            app = build_3dtiles_gui.App(root)
+            with tempfile.TemporaryDirectory() as config_directory:
+                app = build_3dtiles_gui.App(root, config_path=Path(config_directory) / "config.json")
             for operation in list(OPERATIONS) * 2:
                 app.vars["osmium_operation"].set(operation)
                 root.update_idletasks()

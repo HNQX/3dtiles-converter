@@ -20,7 +20,9 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from tree_styles import (TREE_COLOR_MODES, TREE_MODES, TREE_SEASONS,
-                         resolve_tree_color, resolve_tree_season, resolve_tree_types)
+                         resolve_tree_color, resolve_tree_season, resolve_tree_types,
+                         resolve_plant_style, resolve_plant_types, resolve_grass_style,
+                         PLANT_STYLES, PLANT_TYPES, GRASS_STYLES)
 from shp_tiles import build_features, _futuristic_morphology
 from osm_scene_elements import build_elements, is_underground, load_primary_ground_road_footprints
 
@@ -353,7 +355,8 @@ def _mesh_statistics(out_dir):
 def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=None,
           bbox=None, tile_size=256.0, out_format="b3dm", building_style="futuristic", workers=0,
           cesium_dir=None, include_elements=True, tree_mode="all", tree_types=None,
-          tree_season="summer", tree_color="season"):
+          tree_season="summer", tree_color="season", plant_style="mesh", plant_types=None,
+          grass_style="natural"):
     started = time.perf_counter()
     if bbox is not None and (len(bbox) != 4 or not all(math.isfinite(float(v)) for v in bbox)
                              or not -180 <= bbox[0] < bbox[2] <= 180 or not -90 <= bbox[1] < bbox[3] <= 90):
@@ -418,7 +421,9 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
                                         tile_size=tile_size, out_format=out_format,
                                         building_footprints=[f["geometry"] for f in features],
                                         tree_mode=tree_mode, tree_types=tree_types,
-                                        tree_season=tree_season, tree_color=tree_color)
+                                        tree_season=tree_season, tree_color=tree_color,
+                                        plant_style=plant_style, plant_types=plant_types,
+                                        grass_style=grass_style)
         element_path = output / "elements" / "tileset.json"
         if element_path.exists():
             element_tileset = json.loads(element_path.read_text(encoding="utf-8"))
@@ -555,11 +560,15 @@ def _output_lock(output):
 def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=None,
           bbox=None, tile_size=256.0, out_format="b3dm", building_style="futuristic", workers=0,
           cesium_dir=None, include_elements=True, tree_mode="all", tree_types=None,
-          tree_season="summer", tree_color="season"):
+          tree_season="summer", tree_color="season", plant_style="mesh", plant_types=None,
+          grass_style="natural"):
     from shp_tiles import _resolve_workers
     tree_types = resolve_tree_types(tree_mode, tree_types)
     tree_season = resolve_tree_season(tree_season)
     tree_color = resolve_tree_color(tree_color)
+    plant_style = resolve_plant_style(plant_style)
+    plant_types = resolve_plant_types(plant_types)
+    grass_style = resolve_grass_style(grass_style)
     if not math.isfinite(tile_size) or tile_size <= 0:
         raise ValueError("tile_size must be positive and finite")
     _resolve_workers(workers, 1, 0)
@@ -578,18 +587,21 @@ def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=Non
             raise ValueError("输出目录已有其他数据，请选择空目录或已有 OSM 场景目录")
         return _publish(pbf_path, output, shp_path, height_field, clip_path, bbox,
                         tile_size, out_format, building_style, workers, cesium_dir, include_elements,
-                        tree_mode, tree_types, tree_season, tree_color)
+                        tree_mode, tree_types, tree_season, tree_color,
+                        plant_style, plant_types, grass_style)
 
 
 def _publish(pbf_path, output, shp_path, height_field, clip_path, bbox,
              tile_size, out_format, building_style, workers, cesium_dir, include_elements=True,
-             tree_mode="all", tree_types=None, tree_season="summer", tree_color="season"):
+             tree_mode="all", tree_types=None, tree_season="summer", tree_color="season",
+             plant_style="mesh", plant_types=None, grass_style="natural"):
     staging = output.with_name(output.name + ".staging-" + uuid.uuid4().hex)
     backup = output.with_name(output.name + ".previous-" + uuid.uuid4().hex)
     try:
         result = _build(pbf_path, staging, shp_path, height_field, clip_path, bbox,
                         tile_size, out_format, building_style, workers, cesium_dir, include_elements,
-                        tree_mode, tree_types, tree_season, tree_color)
+                        tree_mode, tree_types, tree_season, tree_color,
+                        plant_style, plant_types, grass_style)
         result["peak_working_set_mb"] = _peak_memory_mb()
         (staging / "scene_report.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         (staging / "osm_scene_manifest.json").write_text(json.dumps({"generator": "osm_city_scene", "version": 1}), encoding="utf-8")
@@ -629,6 +641,9 @@ def main():
     parser.add_argument("--tree-types")
     parser.add_argument("--tree-season", choices=tuple(TREE_SEASONS), default="summer")
     parser.add_argument("--tree-color", choices=tuple(TREE_COLOR_MODES), default="season")
+    parser.add_argument("--plant-style", choices=tuple(PLANT_STYLES), default="mesh")
+    parser.add_argument("--plant-types")
+    parser.add_argument("--grass-style", choices=tuple(GRASS_STYLES), default="natural")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--cesium-dir")
     parser.add_argument("--buildings-only", action="store_true",
@@ -641,7 +656,9 @@ def main():
           workers=args.workers, cesium_dir=args.cesium_dir,
           include_elements=not args.buildings_only,
           tree_mode=args.tree_mode, tree_types=args.tree_types,
-          tree_season=args.tree_season, tree_color=args.tree_color)
+          tree_season=args.tree_season, tree_color=args.tree_color,
+          plant_style=args.plant_style, plant_types=args.plant_types,
+          grass_style=args.grass_style)
 
 
 if __name__ == "__main__":

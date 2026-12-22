@@ -6,11 +6,14 @@
 """
 
 import contextlib
+import copy
 import io
+import json
 import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -19,7 +22,8 @@ from tkinter import filedialog, messagebox, ttk
 
 import process_tree
 from app_version import VERSION
-from tree_styles import TREE_COLOR_MODES, TREE_STYLES, TREE_MODES, TREE_SEASONS
+from tree_styles import (TREE_COLOR_MODES, TREE_STYLES, TREE_MODES, TREE_SEASONS,
+                         PLANT_STYLES, PLANT_TYPES, GRASS_STYLES, resolve_plant_style)
 from task_spec import (
     BASE,
     GCJ_SCRIPT,
@@ -100,8 +104,10 @@ TERRAIN_DETAILS = {
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, config_path=None):
         self.root = root
+        self.config_path = os.fspath(config_path) if config_path is not None else os.path.join(BASE, "config.json")
+        self._restoring_config = False
         self.proc = None
         self.cancelled = False
         self.done = True
@@ -131,6 +137,9 @@ class App:
             "osm_tree_types": tk.StringVar(value="round,spreading,oval,ginkgo,willow"),
             "osm_tree_season": tk.StringVar(value=TREE_SEASONS["summer"]),
             "osm_tree_color": tk.StringVar(value=TREE_COLOR_MODES["season"]),
+            "osm_plant_style": tk.StringVar(value=PLANT_STYLES["mesh"]),
+            "osm_plant_types": tk.StringVar(value=",".join(PLANT_TYPES)),
+            "osm_grass_style": tk.StringVar(value=GRASS_STYLES["natural"]),
             "out": tk.StringVar(),
             "height_field": tk.StringVar(value="Height"),
             "texture_rule": tk.StringVar(value="规则1：按楼层和面积"),
@@ -193,6 +202,230 @@ class App:
         self._poll_log()
         self._tick()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._config_defaults = self._snapshot_config()
+        try:
+            self._load_config()
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, UnicodeError) as exc:
+            self._append_log(f"[加载配置失败] {self.config_path}：{exc}\n", "err")
+
+    # ---------- 配置 ----------
+
+    def _config_options(self):
+        return {name[4:]: value for name, value in vars(self).items()
+                if name.startswith("var_") and name != "var_mode"
+                and isinstance(value, tk.Variable)}
+
+    def _config_selections(self):
+        return {"osm_tree_types": self._osm_tree_vars,
+                "osm_plant_types": self._osm_plant_vars}
+
+    def _snapshot_config(self):
+        from osmium_tools import OPERATIONS
+        operations = {
+            operation: {
+                "clip_pbf_out": self._osmium_outputs.get(operation, ""),
+                "osmium_parameter": self._osmium_operation_values.get(operation, {}).get("osmium_parameter", ""),
+                "osmium_secondary": self._osmium_operation_values.get(operation, {}).get("osmium_secondary", ""),
+            }
+            for operation in OPERATIONS
+        }
+        operations[self.vars["osmium_operation"].get()] = {
+            key: self.vars[key].get()
+            for key in ("clip_pbf_out", "osmium_parameter", "osmium_secondary")}
+        return {
+            "version": 1,
+            "mode": self.var_mode.get(),
+            "vars": {key: variable.get() for key, variable in self.vars.items()},
+            "options": {key: variable.get() for key, variable in self._config_options().items()},
+            "selections": {
+                key: {name: variable.get() for name, variable in variables.items()}
+                for key, variables in self._config_selections().items()},
+            "advanced": [toggle.get() for toggle, _content, _button in self._advanced_sections],
+            "osmium_operations": operations,
+        }
+
+    def _validate_config(self, document):
+        if not isinstance(document, dict):
+            raise ValueError("配置必须是 JSON 对象")
+        version = document.get("version", 1)
+        if type(version) is not int or version != 1:
+            raise ValueError("不支持的配置版本")
+        result = copy.deepcopy(self._config_defaults)
+        mode = document.get("mode", result["mode"])
+        if not isinstance(mode, str) or mode not in self._tab_modes.values():
+            raise ValueError("配置中的转换模式无效")
+        result["mode"] = mode
+        for section in ("vars", "options"):
+            values = document.get(section, {})
+            if not isinstance(values, dict):
+                raise ValueError(f"配置中的 {section} 必须是对象")
+            for key, default in result[section].items():
+                if key not in values:
+                    continue
+                value = values[key]
+                if type(value) is not type(default):
+                    raise ValueError(f"配置字段 {section}.{key} 类型无效")
+                result[section][key] = value
+        choices = {key: tuple(self.widgets[key][0].cget("values"))
+                   for key in self._readonly}
+        choices.update({
+            "osm_tree_mode": tuple(TREE_MODES.values()),
+            "osm_tree_season": tuple(TREE_SEASONS.values()),
+            "osm_tree_color": tuple(TREE_COLOR_MODES.values()),
+            "osm_plant_style": (*PLANT_STYLES.values(), *PLANT_STYLES),
+            "osm_grass_style": tuple(GRASS_STYLES.values()),
+        })
+        for key, allowed in choices.items():
+            if result["vars"][key] not in allowed:
+                raise ValueError(f"配置字段 {key} 的选项无效")
+        if result["options"]["epsg"] not in ("4326", "3857"):
+            raise ValueError("配置中的目标坐标系无效")
+        selections = document.get("selections", {})
+        if not isinstance(selections, dict):
+            raise ValueError("配置中的 selections 必须是对象")
+        for key, defaults in result["selections"].items():
+            selected = selections.get(key, {})
+            if not isinstance(selected, dict):
+                raise ValueError(f"配置中的 selections.{key} 必须是对象")
+            for name in defaults:
+                if name in selected:
+                    if type(selected[name]) is not bool:
+                        raise ValueError(f"配置中的 {key}.{name} 必须是布尔值")
+                    defaults[name] = selected[name]
+            # 早期配置可能只保存了逗号分隔的类型列表。
+            if key not in selections and key in document.get("vars", {}):
+                names = result["vars"][key].split(",") if result["vars"][key] else []
+                if any(name not in defaults for name in names):
+                    raise ValueError(f"配置中的 {key} 含有未知类型")
+                result["selections"][key] = {name: name in names for name in defaults}
+        advanced = document.get("advanced", result["advanced"])
+        if not isinstance(advanced, list) or any(type(value) is not bool for value in advanced):
+            raise ValueError("配置中的 advanced 必须是布尔值列表")
+        result["advanced"][:len(advanced)] = advanced[:len(result["advanced"])]
+        operations = document.get("osmium_operations", {})
+        if not isinstance(operations, dict):
+            raise ValueError("配置中的 osmium_operations 必须是对象")
+        for operation, defaults in result["osmium_operations"].items():
+            values = operations.get(operation, {})
+            if not isinstance(values, dict):
+                raise ValueError(f"配置中的 {operation} 参数必须是对象")
+            for key in defaults:
+                if key in values:
+                    if not isinstance(values[key], str):
+                        raise ValueError(f"配置中的 {operation}.{key} 必须是字符串")
+                    defaults[key] = values[key]
+        return result
+
+    def _ensure_config_unlocked(self):
+        if getattr(self, "_form_locked", False) or not self.done:
+            raise RuntimeError("转换运行中不能加载配置")
+
+    def _restore_config(self, config):
+        self._restoring_config = True
+        try:
+            self._osmium_outputs = {
+                operation: values["clip_pbf_out"]
+                for operation, values in config["osmium_operations"].items()}
+            self._osmium_operation_values = {
+                operation: {key: values[key] for key in ("osmium_parameter", "osmium_secondary")}
+                for operation, values in config["osmium_operations"].items()}
+            self.vars["osmium_operation"].set(config["vars"]["osmium_operation"])
+            for key, variable in self.vars.items():
+                variable.set(config["vars"][key])
+            for key, variable in self._config_options().items():
+                variable.set(config["options"][key])
+            for key, variables in self._config_selections().items():
+                for name, variable in variables.items():
+                    variable.set(config["selections"][key][name])
+            for expanded, (toggle, content, _button) in zip(config["advanced"], self._advanced_sections):
+                toggle.set(expanded)
+                if expanded:
+                    content.pack(fill="x", pady=(8, 0))
+                else:
+                    content.pack_forget()
+            self.var_mode.set(config["mode"])
+            tab = next(tab for tab, mode in self._tab_modes.items() if mode == config["mode"])
+            self.notebook.select(tab)
+            self._auto_out = ""
+            self._gcj_auto = ""
+            self.meta_var.set("")
+            for key in ("height_field", "osm_height_field"):
+                for combo in self.widgets.get(key, []):
+                    value = self.vars[key].get()
+                    combo.configure(values=[value] if value else [])
+            self._apply_mode()
+            self._sync_plant_controls()
+            self._on_terr_format()
+            self._sync_calc_btns()
+        finally:
+            self._restoring_config = False
+        return config
+
+    def _apply_config(self, document):
+        self._ensure_config_unlocked()
+        return self._restore_config(self._validate_config(document))
+
+    @staticmethod
+    def _write_config(path, document):
+        path = os.path.abspath(os.fspath(path))
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                             dir=os.path.dirname(path), prefix=".config-",
+                                             suffix=".tmp", delete=False) as stream:
+                temporary = stream.name
+                json.dump(document, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def _save_config(self, path=None):
+        document = self._snapshot_config()
+        self._write_config(self.config_path if path is None else path, document)
+        return document
+
+    def _load_config(self, path=None):
+        self._ensure_config_unlocked()
+        source = self.config_path if path is None else os.fspath(path)
+        with open(source, encoding="utf-8-sig") as stream:
+            config = self._validate_config(json.load(stream))
+        if os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(self.config_path)):
+            self._write_config(self.config_path, config)
+        return self._restore_config(config)
+
+    def _save_config_dialog(self):
+        if getattr(self, "_form_locked", False):
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="保存配置", initialfile="config.json",
+            initialdir=os.path.dirname(os.path.abspath(self.config_path)),
+            defaultextension=".json", filetypes=[("JSON 配置", "*.json"), ("所有文件", "*.*")])
+        if path:
+            try:
+                self._save_config(path)
+                self.status_var.set(f"已保存配置：{path}")
+            except (OSError, ValueError, TypeError) as exc:
+                messagebox.showerror("保存配置失败", str(exc), parent=self.root)
+
+    def _load_config_dialog(self):
+        if getattr(self, "_form_locked", False) or not self.done:
+            return
+        path = filedialog.askopenfilename(
+            parent=self.root, title="加载配置",
+            initialdir=os.path.dirname(os.path.abspath(self.config_path)),
+            filetypes=[("JSON 配置", "*.json"), ("所有文件", "*.*")])
+        if path:
+            try:
+                self._load_config(path)
+                self.status_var.set(f"已加载配置：{path}")
+            except (OSError, ValueError, TypeError, UnicodeError) as exc:
+                messagebox.showerror("加载配置失败", str(exc), parent=self.root)
 
     # ---------- 界面 ----------
 
@@ -259,6 +492,10 @@ class App:
         ttk.Label(header, text="3D Tiles 转换工具", style="Title.TLabel").pack(side="left")
         self.version_label = ttk.Label(header, text=f"v{VERSION}", style="Version.TLabel")
         self.version_label.pack(side="left", padx=(12, 0), anchor="s", pady=(0, 4))
+        self.save_config_btn = ttk.Button(header, text="保存配置", command=self._save_config_dialog)
+        self.save_config_btn.pack(side="right")
+        self.load_config_btn = ttk.Button(header, text="加载配置", command=self._load_config_dialog)
+        self.load_config_btn.pack(side="right", padx=(0, 8))
         self._advanced_sections = []
 
         # 左表单 / 右日志：日志占满整列高度，分隔条可拖动调宽
@@ -396,19 +633,21 @@ class App:
         self._osmium_rows = rows
         self._osmium_presets = presets
         self._osmium_outputs = {}
-        operation_values = {}
+        self._osmium_operation_values = {}
         operation_fields = ("osmium_parameter", "osmium_secondary")
         previous_operation = [None]
         def refresh(*_):
             from osmium_tools import form_for
             operation = self.vars["osmium_operation"].get()
             form = form_for(operation)
-            if previous_operation[0] is not None and previous_operation[0] != operation:
+            if (not self._restoring_config and previous_operation[0] is not None
+                    and previous_operation[0] != operation):
                 self._osmium_outputs[previous_operation[0]] = self.vars["clip_pbf_out"].get()
-                operation_values[previous_operation[0]] = {key: self.vars[key].get() for key in operation_fields}
+                self._osmium_operation_values[previous_operation[0]] = {
+                    key: self.vars[key].get() for key in operation_fields}
                 self.vars["clip_pbf_out"].set(self._osmium_outputs.get(operation, ""))
                 for key in operation_fields:
-                    self.vars[key].set(operation_values.get(operation, {}).get(key, ""))
+                    self.vars[key].set(self._osmium_operation_values.get(operation, {}).get(key, ""))
             previous_operation[0] = operation
             labels = {0: form["input"], 1: "裁剪 GeoJSON" if form["polygon"] else "",
                       2: form["parameter"], 3: form["output"], 5: form["secondary"]}
@@ -540,7 +779,7 @@ class App:
         ttk.Label(output, text="默认生成建筑、道路轨道、水面、绿地及设施要素。",
                   wraplength=480).grid(row=4, column=1, sticky="w", padx=4, pady=3)
 
-        tree_box = ttk.LabelFrame(output, text="树木类型", padding=5)
+        tree_box = ttk.LabelFrame(output, text="植物", padding=5)
         tree_box.grid(row=5, column=0, columnspan=3, sticky="ew", padx=4, pady=4)
         self._osm_tree_mode = ttk.Combobox(
             tree_box, textvariable=self.vars["osm_tree_mode"],
@@ -556,27 +795,127 @@ class App:
             state="readonly", width=12)
         self._osm_tree_color.grid(row=0, column=2, sticky="w", padx=4, pady=3)
         ttk.Label(tree_box, text="松树保持绿色，银杏秋季偏金黄").grid(
-            row=3, column=0, columnspan=4, sticky="w", padx=4, pady=2)
+            row=4, column=0, columnspan=4, sticky="w", padx=4, pady=2)
         self._osm_tree_checks = {}
+        self._osm_tree_previews = {}
         self._osm_tree_vars = {}
+        styles_box = ttk.Frame(tree_box)
+        styles_box.grid(row=0, column=3, sticky="w", padx=4, pady=3)
+        self._osm_plant_style_vars = {}
+        self._osm_plant_style_checks = {}
+        for style in ("mesh", "billboard"):
+            var = tk.BooleanVar(value=style == "mesh")
+            check = ttk.Checkbutton(styles_box, text=PLANT_STYLES[style], variable=var,
+                                    command=lambda selected_style=style: self._update_plant_style(selected_style))
+            check.pack(anchor="w")
+            self._osm_plant_style_vars[style] = var
+            self._osm_plant_style_checks[style] = check
+        plant_box = ttk.LabelFrame(output, text="草地", padding=5)
+        plant_box.grid(row=6, column=0, columnspan=3, sticky="ew", padx=4, pady=4)
+        self._osm_grass_style = ttk.Combobox(
+            plant_box, textvariable=self.vars["osm_grass_style"],
+            values=list(GRASS_STYLES.values()), state="readonly", width=18)
+        self._osm_grass_style.grid(row=0, column=0, sticky="w", padx=4, pady=3)
+        self._osm_grass_preview = ttk.Button(
+            plant_box, text="草地预览", command=self._preview_grass)
+        self._osm_grass_preview.grid(row=0, column=1, padx=4, pady=3)
+        self._osm_plant_checks = {}
+        self._osm_plant_vars = {}
+        self._osm_plant_previews = {}
+        for index, (kind, label) in enumerate(PLANT_TYPES.items()):
+            var = tk.BooleanVar(value=True)
+            self._osm_plant_vars[kind] = var
+            item = ttk.Frame(tree_box)
+            item.grid(row=1, column=index, sticky="w", padx=4, pady=3)
+            check = ttk.Checkbutton(item, text=label, variable=var,
+                                    command=self._sync_plant_controls)
+            check.pack(side="left")
+            preview = ttk.Button(item, text="预览", width=5,
+                                 command=lambda kind=kind: self._preview_plant(kind))
+            preview.pack(side="left", padx=(3, 0))
+            self._osm_plant_checks[kind] = check
+            self._osm_plant_previews[kind] = preview
+        self.vars["osm_plant_style"].trace_add("write", lambda *_: self._sync_plant_controls())
         defaults = {"round", "spreading", "oval", "ginkgo", "willow"}
         for index, (tree_id, label) in enumerate(TREE_STYLES.items()):
             var = tk.BooleanVar(value=tree_id in defaults)
             self._osm_tree_vars[tree_id] = var
-            check = ttk.Checkbutton(tree_box, text=label, variable=var)
-            check.grid(row=1 + index // 3, column=index % 3, sticky="w", padx=4, pady=2)
+            item = ttk.Frame(tree_box)
+            item.grid(row=2 + index // 3, column=index % 3, sticky="w", padx=4, pady=2)
+            check = ttk.Checkbutton(item, text=label, variable=var,
+                                    command=lambda selected_tree=tree_id: self._update_tree_selection(selected_tree))
+            check.pack(side="left")
+            preview = ttk.Button(item, text="预览", width=5,
+                                 command=lambda kind=tree_id: self._preview_tree(kind))
+            preview.pack(side="left", padx=(3, 0))
             self._osm_tree_checks[tree_id] = check
+            self._osm_tree_previews[tree_id] = preview
         self.vars["osm_tree_mode"].trace_add("write", lambda *_: self._sync_tree_controls())
         self.vars["osm_tree_color"].trace_add("write", lambda *_: self._sync_tree_controls())
+        self._sync_plant_controls()
+
+    def _plant_style(self):
+        value = self.vars["osm_plant_style"].get()
+        return resolve_plant_style(next((key for key, label in PLANT_STYLES.items()
+                                         if label == value), value))
+
+    def _update_plant_style(self, selected_style=None):
+        selected = [style for style, var in self._osm_plant_style_vars.items() if var.get()]
+        if selected:
+            self.vars["osm_plant_style"].set(PLANT_STYLES[resolve_plant_style(selected)])
+        self._sync_plant_controls()
+
+    def _update_tree_selection(self, selected_tree=None):
+        # Clicking any tree type enters custom mode so every type can be edited.
+        self.vars["osm_tree_mode"].set(TREE_MODES["custom"])
         self._sync_tree_controls()
 
-    def _sync_tree_controls(self, locked=False):
+    def _sync_tree_controls(self, locked=None):
+        if locked is None:
+            locked = getattr(self, "_form_locked", False)
+        billboard = self._plant_style() == "billboard"
+        self._osm_tree_mode.configure(state="disabled" if locked else "readonly")
+        self._osm_tree_color.configure(state="disabled" if locked else "readonly")
         seasonal = self.vars["osm_tree_color"].get() == TREE_COLOR_MODES["season"]
         self._osm_tree_season.configure(state="readonly" if seasonal and not locked else "disabled")
         mode = next((key for key, label in TREE_MODES.items()
                      if label == self.vars["osm_tree_mode"].get()), "all")
         for check in self._osm_tree_checks.values():
-            check.configure(state="normal" if mode == "custom" and not locked else "disabled")
+            check.configure(state="disabled" if locked else "normal")
+        for preview in self._osm_tree_previews.values():
+            preview.configure(state="disabled" if locked or billboard else "normal")
+
+    def _sync_plant_controls(self):
+        locked = getattr(self, "_form_locked", False)
+        style = self._plant_style()
+        billboard = style in ("billboard", "both")
+        for key, check in self._osm_plant_style_checks.items():
+            self._osm_plant_style_vars[key].set(style in (key, "both"))
+            check.configure(state="disabled" if locked else "normal")
+        self._osm_grass_style.configure(state="disabled" if locked else "readonly")
+        self._osm_grass_preview.configure(state="disabled" if locked else "normal")
+        for control in (*self._osm_plant_checks.values(), *self._osm_plant_previews.values()):
+            control.configure(state="normal" if billboard and not locked else "disabled")
+        if not self._restoring_config:
+            self.vars["osm_plant_types"].set(",".join(
+                kind for kind, var in self._osm_plant_vars.items() if var.get()))
+        self._sync_tree_controls()
+
+    def _preview_tree(self, tree_type):
+        season = next((key for key, label in TREE_SEASONS.items() if label == self.vars["osm_tree_season"].get()), "summer")
+        color_mode = next((key for key, label in TREE_COLOR_MODES.items() if label == self.vars["osm_tree_color"].get()), "season")
+        from tree_preview import show_tree_preview
+        show_tree_preview(self.root, tree_type, season, color_mode)
+
+    def _preview_grass(self):
+        style = next((key for key, label in GRASS_STYLES.items() if label == self.vars["osm_grass_style"].get()), "natural")
+        from tree_preview import show_grass_preview
+        show_grass_preview(self.root, style)
+    def _preview_plant(self, plant_type):
+        season = next((key for key, label in TREE_SEASONS.items() if label == self.vars["osm_tree_season"].get()), "summer")
+        color_mode = next((key for key, label in TREE_COLOR_MODES.items() if label == self.vars["osm_tree_color"].get()), "season")
+        from tree_preview import show_plant_preview
+        show_plant_preview(self.root, plant_type, season, color_mode)
 
     def _build_osgb_page(self, page):
         basic = ttk.LabelFrame(page, text="基本参数", padding=8)
@@ -706,7 +1045,8 @@ class App:
         if self.var_mode.get() != "terrain" and not self.widgets.get("terr_format"):
             return
         hm = TERRAIN_FORMAT_NAME.get(self.vars["terr_format"].get()) == "heightmap"
-        if hm and TERRAIN_GRID_NAME.get(self.vars["terr_grid"].get()) != "65":
+        if (not self._restoring_config and hm
+                and TERRAIN_GRID_NAME.get(self.vars["terr_grid"].get()) != "65"):
             self.vars["terr_grid"].set(TERRAIN_GRIDS[0][0])
             self.status_var.set("heightmap 固定 65×65 网格，已自动改回")
         for w in self.widgets.get("terr_grid", []):
@@ -804,7 +1144,7 @@ class App:
                 w.configure(state="disabled" if native else "normal")
         self.chk_draco.configure(state="disabled" if native else "normal")
         self.chk_convert.configure(state="disabled" if native else "normal")
-        if native and self.var_no_convert.get():
+        if native and self.var_no_convert.get() and not self._restoring_config:
             self.var_no_convert.set(False)
             self.status_var.set("纯 Python 引擎一步出瓦片，已取消「只预处理」")
         for ts in self.widgets.get("tile_size", []):
@@ -835,7 +1175,10 @@ class App:
         self._osm_tree_mode.configure(state="disabled" if locked else "readonly")
         self._osm_tree_season.configure(state="disabled" if locked else "readonly")
         self._osm_tree_color.configure(state="disabled" if locked else "readonly")
-        self._sync_tree_controls(locked=locked)
+        self._form_locked = locked
+        self.save_config_btn.configure(state="disabled" if locked else "normal")
+        self.load_config_btn.configure(state="disabled" if locked else "normal")
+        self._sync_plant_controls()
         try:
             self.notebook.state(["disabled"] if locked else ["!disabled"])
         except tk.TclError:
@@ -900,6 +1243,8 @@ class App:
             mode = self._tab_modes[self.notebook.select()]
         except (tk.TclError, KeyError):
             return
+        if self._restoring_config or mode == self.var_mode.get():
+            return
         self.var_mode.set(mode)
         self._apply_mode()
 
@@ -907,12 +1252,13 @@ class App:
         mode = self.var_mode.get()
         if mode in ("shp", "osgb"):
             cur = self.vars["tool_args"].get().strip()
-            if not cur or cur == TOOL_ARGS["osgb" if mode == "shp" else "shp"]:
+            if (not self._restoring_config
+                    and (not cur or cur == TOOL_ARGS["osgb" if mode == "shp" else "shp"])):
                 self.vars["tool_args"].set(TOOL_ARGS[mode])
             for hl in self._hints.get("tool_args", []):
                 hl.configure(text=self.TOOL_ARGS_HINT[mode])
             self.hint_var.set(self.HINTS[mode])
-            if mode == "osgb":
+            if mode == "osgb" and not self._restoring_config:
                 # OSGB 只有转换器一条路：残留的 native 选择会让启动直接报错
                 if ENGINE_NAME.get(self.vars["engine"].get(), "auto") == "native":
                     self.vars["engine"].set(ENGINES[0][0])
@@ -926,6 +1272,8 @@ class App:
 
     def _gcj_auto_out(self):
         """输入/目标坐标系变化时自动补输出名；用户改过的自定义输出不覆盖。"""
+        if self._restoring_config:
+            return
         src = self.vars["tif_in"].get().strip()
         if not src:
             return
@@ -1200,6 +1548,10 @@ class App:
                                          if label == self.vars["osm_tree_season"].get()), "summer")
             v["osm_tree_color"] = next((key for key, label in TREE_COLOR_MODES.items()
                                          if label == self.vars["osm_tree_color"].get()), "season")
+            v["osm_plant_style"] = self._plant_style()
+            v["osm_plant_types"] = ",".join(k for k, var in self._osm_plant_vars.items() if var.get())
+            v["osm_grass_style"] = next((key for key, label in GRASS_STYLES.items()
+                                          if label == self.vars["osm_grass_style"].get()), "natural")
         v["draco"] = self.var_draco.get()
         v["no_convert"] = self.var_no_convert.get()
         v["no_geo_fix"] = self.var_no_geo_fix.get()
@@ -1237,6 +1589,10 @@ class App:
             return
 
         self._clear_log()
+        try:
+            self._save_config()
+        except (OSError, ValueError, TypeError) as exc:
+            self._append_log(f"[保存配置失败] {exc}\n", "err")
         self._append_log(" ".join(f'"{a}"' if " " in a else a for a in args[2:]) + "\n\n")
         self.cancelled = False
         self.done = False
@@ -1474,6 +1830,10 @@ class App:
             self.proc.kill()  # 整棵进程树一起终止，不留后台转换器
         if self.web_proc and self.web_proc.poll() is None:
             self.web_proc.kill()
+        try:
+            self._save_config()
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("保存配置失败", str(exc), parent=self.root)
         self.root.destroy()
 
 

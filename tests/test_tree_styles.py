@@ -1,7 +1,9 @@
 """Tree selection and generated mesh regressions."""
 import json
 from pathlib import Path
+import struct
 import tempfile
+import zlib
 import unittest
 from unittest import mock
 
@@ -9,7 +11,7 @@ import numpy as np
 import osmium
 
 import osm_city_scene as scene
-from osm_scene_elements import _append_tree, build_elements
+from osm_scene_elements import _append_tree, _ground_texture, build_elements
 from tests.test_osm_elements import read_mesh
 from tree_styles import (TREE_COLOR_MODES, TREE_PALETTES, TREE_SEASONS, TREE_STYLES,
                          resolve_tree_color, resolve_tree_season, resolve_tree_types)
@@ -35,8 +37,13 @@ class TreeStyleTests(unittest.TestCase):
         for style in TREE_STYLES:
             meshes = []
             for _ in range(2):
-                vertices, triangles, colors = [], [], []
-                height = _append_tree(vertices, triangles, 0, 0, colors, seed=123, tree_type=style)
+                vertices, triangles, colors, texture_ranges = [], [], [], []
+                height = _append_tree(vertices, triangles, 0, 0, colors, seed=123,
+                                      tree_type=style, texture_ranges=texture_ranges)
+                self.assertTrue(texture_ranges)
+                self.assertEqual(texture_ranges[0][0], 18)
+                self.assertEqual(texture_ranges[-1][1], len(vertices))
+                self.assertTrue(all(kind == "foliage" for _, _, kind in texture_ranges))
                 points = np.asarray(vertices)
                 indices = np.asarray(triangles)
                 self.assertTrue(np.isfinite(points).all())
@@ -51,6 +58,93 @@ class TreeStyleTests(unittest.TestCase):
             self.assertEqual(meshes[0], meshes[1])
             silhouettes.add((len(vertices), round(height, 3), round(np.ptp(points[:, 0]), 3)))
         self.assertEqual(len(silhouettes), len(TREE_STYLES))
+
+    def test_foliage_png_is_deterministic_grayscale_with_leaf_contrast(self):
+        image = _ground_texture("foliage")
+        _ground_texture.cache_clear()
+        self.assertEqual(image, _ground_texture("foliage"))
+        self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+        width, height, depth, color_type = struct.unpack_from(">IIBB", image, 16)
+        self.assertEqual((width, height, depth, color_type), (128, 128, 8, 6))
+        offset, compressed = 8, bytearray()
+        while offset < len(image):
+            length = struct.unpack_from(">I", image, offset)[0]
+            kind = image[offset + 4:offset + 8]
+            payload = image[offset + 8:offset + 8 + length]
+            checksum = struct.unpack_from(">I", image, offset + 8 + length)[0]
+            self.assertEqual(checksum, zlib.crc32(kind + payload) & 0xffffffff)
+            if kind == b"IDAT":
+                compressed.extend(payload)
+            offset += length + 12
+        rows = np.frombuffer(zlib.decompress(compressed), dtype=np.uint8).reshape(height, 1 + width * 4)
+        self.assertTrue((rows[:, 0] == 0).all())
+        pixels = rows[:, 1:].reshape(height, width, 4)
+        self.assertTrue((pixels[:, :, 0] == pixels[:, :, 1]).all())
+        self.assertTrue((pixels[:, :, 0] == pixels[:, :, 2]).all())
+        self.assertTrue((pixels[:, :, 3] == 255).all())
+        self.assertGreater(float(pixels[:, :, 0].std()), 25)
+        self.assertGreater(int(np.ptp(pixels[:, :, 0])), 120)
+
+    def test_tree_exports_embed_foliage_uv_and_keep_trunk_plain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pbf = root / "tree.osm.pbf"
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                writer.add_node(osmium.osm.mutable.Node(id=1, location=(120, 31),
+                                                       tags={"natural": "tree"}))
+            for out_format in ("b3dm", "glb"):
+                with self.subTest(out_format=out_format):
+                    output = root / out_format
+                    build_elements(pbf, output, out_format=out_format,
+                                   tree_mode="custom", tree_types="round",
+                                   tree_season="autumn", tree_color="yellow")
+                    path = next(output.glob("tree_*." + out_format))
+                    data = path.read_bytes()
+                    if out_format == "b3dm":
+                        header = struct.unpack_from("<7I", data)
+                        data = data[28 + sum(header[3:7]):]
+                    json_size = struct.unpack_from("<I", data, 12)[0]
+                    document = json.loads(data[20:20 + json_size])
+                    blob = data[28 + json_size:]
+
+                    def accessor(index):
+                        item = document["accessors"][index]
+                        view = document["bufferViews"][item["bufferView"]]
+                        width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3}[item["type"]]
+                        dtype = {5126: "<f4", 5125: "<u4", 5123: "<u2"}[item["componentType"]]
+                        offset = view.get("byteOffset", 0) + item.get("byteOffset", 0)
+                        return np.frombuffer(blob, dtype=dtype, count=item["count"] * width,
+                                             offset=offset).reshape(-1, width)
+
+                    primitives = document["meshes"][0]["primitives"]
+                    self.assertEqual(len(primitives), 2)
+                    for primitive in primitives:
+                        material = document["materials"][primitive["material"]]
+                        faces = accessor(primitive["indices"]).reshape(-1, 3)
+                        positions = accessor(primitive["attributes"]["POSITION"])
+                        self.assertTrue(np.isfinite(positions).all())
+                        self.assertLess(int(faces.max()), len(positions))
+                        areas = np.linalg.norm(np.cross(positions[faces[:, 1]] - positions[faces[:, 0]],
+                                                        positions[faces[:, 2]] - positions[faces[:, 0]]), axis=1)
+                        self.assertTrue((areas > 1e-8).all())
+                        if material.get("name") == "foliage_surface":
+                            self.assertTrue((faces >= 18).all())
+                            uv = accessor(primitive["attributes"]["TEXCOORD_0"])
+                            self.assertTrue(np.isfinite(uv).all())
+                            self.assertLess(float(np.abs(uv).max()), 20)
+                            edges = uv[faces[:, 1:]] - uv[faces[:, :1]]
+                            uv_areas = np.abs(edges[:, 0, 0] * edges[:, 1, 1]
+                                              - edges[:, 0, 1] * edges[:, 1, 0])
+                            self.assertTrue((uv_areas > 1e-7).all())
+                            texture_id = material["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+                            image_id = document["textures"][texture_id]["source"]
+                            view = document["bufferViews"][document["images"][image_id]["bufferView"]]
+                            start = view.get("byteOffset", 0)
+                            self.assertEqual(blob[start:start + view["byteLength"]], _ground_texture("foliage"))
+                        else:
+                            self.assertTrue((faces < 18).all())
+                            self.assertNotIn("TEXCOORD_0", primitive["attributes"])
+                            self.assertNotIn("baseColorTexture", material["pbrMetallicRoughness"])
 
     def test_color_modes_change_crowns_without_changing_geometry(self):
         geometries = []
@@ -121,16 +215,27 @@ class TreeStyleTests(unittest.TestCase):
                 trees = [feature["properties"] for feature in metadata["features"]
                          if feature["properties"]["category"] == "tree"]
                 self.assertTrue(any(tree["source"].startswith("node/") for tree in trees))
-                self.assertTrue(any(tree["source"].startswith("generated_tree/") for tree in trees))
-                types = {tree["tree_type"] for tree in trees}
+                self.assertTrue(any(tree["source"].startswith("generated_understory/") for tree in trees))
+                real_trees = [tree for tree in trees if tree["source"].startswith("node/")]
+                generated_trees = [tree for tree in trees if tree["source"].startswith("generated_understory/")]
+                self.assertEqual(len(real_trees), 1)
+                self.assertTrue(generated_trees)
+                generated_types = {tree["plant_type"] for tree in generated_trees}
+                self.assertTrue(generated_types)
+                self.assertLessEqual(generated_types, {"shrub", "flowers"})
+                selectable_trees = [tree for tree in trees if tree.get("tree_type") in TREE_STYLES]
+                types = {tree["tree_type"] for tree in selectable_trees}
                 self.assertLessEqual(types, set(pool.split(",")) if pool else set(TREE_STYLES))
                 if pool is None:
                     self.assertEqual(types, set(TREE_STYLES))
                 if pool == "willow":
                     self.assertEqual(types, {"willow"})
-                for tree in trees:
+                for tree in real_trees:
                     self.assertEqual(tree["tree_type_name"], TREE_STYLES[tree["tree_type"]])
                     self.assertGreater(tree["height_m"], 4)
+                generated_types = {tree["plant_type"] for tree in generated_trees}
+                self.assertTrue(generated_types)
+                self.assertLessEqual(generated_types, {"shrub", "flowers"})
 
     def test_build_validates_before_creating_output_and_forwards_selection(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -138,14 +243,17 @@ class TreeStyleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scene.build("unused", output, tree_mode="custom", tree_types="")
             self.assertFalse(output.exists())
-            for options in ({"tree_color": "blue"}, {"tree_season": "winter"}):
+            for options in ({"tree_color": "blue"}, {"tree_season": "winter"},
+                            {"plant_style": "unknown"}, {"plant_types": ""},
+                            {"plant_types": "missing"}, {"grass_style": "unknown"}):
                 with self.assertRaises(ValueError):
                     scene.build("unused", output, **options)
                 self.assertFalse(output.exists())
             with mock.patch.object(scene, "_publish", return_value={}) as publish:
                 scene.build("unused", output, tree_mode="custom", tree_types="willow,round")
-            self.assertEqual(publish.call_args.args[-4:],
-                             ("custom", ("round", "willow"), "summer", "season"))
+            self.assertEqual(publish.call_args.args[-7:],
+                             ("custom", ("round", "willow"), "summer", "season",
+                              "mesh", ("tree", "shrub", "flowers"), "natural"))
 
 
 if __name__ == "__main__":

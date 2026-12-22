@@ -41,8 +41,8 @@ class DesktopGuiTests(unittest.TestCase):
         import build_3dtiles_gui as gui
 
         cls.gui = gui
-        cls.app = gui.App(cls.root)
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.app = gui.App(cls.root, config_path=os.path.join(cls.tmp.name, "config.json"))
         cls.shp = os.path.join(cls.tmp.name, "bldg.shp")
         make_shp(cls.shp)
         # gcj 分派测试只验证命令行拼装，build_command 仅检查文件存在
@@ -64,7 +64,125 @@ class DesktopGuiTests(unittest.TestCase):
         self.app.vars["engine"].set(self.gui.ENGINES[0][0])
         self.app.vars["out_format"].set(self.gui.FORMATS[0][0])
         self.app._apply_mode()
+        from tree_styles import PLANT_STYLES, GRASS_STYLES
+        self.app.vars["osm_plant_style"].set(PLANT_STYLES["mesh"])
+        self.app.vars["osm_grass_style"].set(GRASS_STYLES["natural"])
+        for var in self.app._osm_plant_vars.values():
+            var.set(True)
+        self.app._sync_plant_controls()
         self.app.root.update()
+
+    def test_plant_and_grass_controls_and_serialization(self):
+        from tree_styles import GRASS_STYLES, PLANT_STYLES
+
+        self.assertEqual(set(self.app._osm_plant_checks), {"tree", "shrub", "flowers"})
+        self.assertEqual(self.app.vars["osm_plant_style"].get(), PLANT_STYLES["mesh"])
+        self.assertEqual(self.app.vars["osm_grass_style"].get(), GRASS_STYLES["natural"])
+        self.app.vars["osm_plant_style"].set(PLANT_STYLES["billboard"])
+        self.app._osm_plant_vars["tree"].set(False)
+        self.app._osm_plant_vars["shrub"].set(True)
+        self.app._sync_plant_controls()
+        self.assertFalse(self.app._osm_plant_checks["tree"].instate(["disabled"]))
+        self.app.notebook.select(1)
+        self.app.root.update()
+        values = self.app._values()
+        self.assertEqual(values["osm_plant_style"], "billboard")
+        self.assertEqual(values["osm_plant_types"], "shrub,flowers")
+        self.assertEqual(values["osm_grass_style"], "natural")
+
+    def test_tree_controls_remain_clickable_in_billboard_and_all_modes(self):
+        from tree_styles import PLANT_STYLES, TREE_MODES
+
+        self.app.vars["osm_tree_mode"].set(TREE_MODES["all"])
+        self.app.vars["osm_plant_style"].set(PLANT_STYLES["billboard"])
+        self.app._sync_plant_controls()
+        check = self.app._osm_tree_checks["pine"]
+        self.assertFalse(check.instate(["disabled"]))
+        self.app._osm_tree_vars["pine"].set(True)
+        check.invoke()
+        self.assertEqual(self.app.vars["osm_tree_mode"].get(), TREE_MODES["custom"])
+        self.assertFalse(self.app._osm_tree_vars["pine"].get())
+        self.assertTrue(all(not item.instate(["disabled"])
+                            for item in self.app._osm_tree_checks.values()))
+
+    def test_plant_and_grass_preview_dispatch(self):
+        with mock.patch("tree_preview.show_plant_preview") as plant, \
+             mock.patch("tree_preview.show_grass_preview") as grass:
+            self.app._preview_plant("tree")
+            self.app._preview_grass()
+        plant.assert_called_once()
+        self.assertEqual(plant.call_args.args[1], "tree")
+        grass.assert_called_once_with(self.root, "natural")
+    def test_tree_preview_buttons_follow_mode_and_lock(self):
+        from tree_styles import TREE_MODES, TREE_STYLES
+
+        self.app.vars["osm_tree_mode"].set(TREE_MODES["all"])
+        self.assertEqual(set(self.app._osm_tree_previews), set(TREE_STYLES))
+        for tree_type, button in self.app._osm_tree_previews.items():
+            self.assertFalse(button.instate(["disabled"]))
+            self.assertFalse(self.app._osm_tree_checks[tree_type].instate(["disabled"]))
+            self.assertEqual(button.master, self.app._osm_tree_checks[tree_type].master)
+        try:
+            self.app._set_form_locked(True)
+            self.assertTrue(all(button.instate(["disabled"])
+                                for button in self.app._osm_tree_previews.values()))
+        finally:
+            self.app._set_form_locked(False)
+        self.assertTrue(all(not button.instate(["disabled"])
+                            for button in self.app._osm_tree_previews.values()))
+
+    def test_tree_preview_passes_selected_season_and_color(self):
+        from tree_styles import TREE_COLOR_MODES, TREE_SEASONS
+
+        self.app.vars["osm_tree_season"].set(TREE_SEASONS["autumn"])
+        self.app.vars["osm_tree_color"].set(TREE_COLOR_MODES["yellow"])
+        try:
+            with mock.patch("tree_preview.show_tree_preview") as preview:
+                self.app._osm_tree_previews["pine"].invoke()
+            preview.assert_called_once_with(self.root, "pine", "autumn", "yellow")
+        finally:
+            self.app.vars["osm_tree_season"].set(TREE_SEASONS["summer"])
+            self.app.vars["osm_tree_color"].set(TREE_COLOR_MODES["season"])
+
+    def test_tree_preview_mesh_projection_and_dialog(self):
+        import numpy as np
+        import tree_preview
+        from osm_scene_elements import _append_tree
+
+        vertices, triangles, colors = tree_preview.build_preview_mesh("ginkgo", "autumn", "season")
+        expected_vertices, expected_triangles, expected_colors = [], [], []
+        _append_tree(expected_vertices, expected_triangles, 0, 0, expected_colors,
+                     seed=0, tree_type="ginkgo", season="autumn", color_mode="season")
+        np.testing.assert_array_equal(vertices, expected_vertices)
+        np.testing.assert_array_equal(triangles, expected_triangles)
+        np.testing.assert_array_equal(colors, expected_colors)
+        polygons = tree_preview.project_preview_mesh(vertices, triangles, colors, 420, 400)
+        self.assertEqual(len(polygons), len(triangles))
+        for points, color in polygons:
+            self.assertTrue(np.isfinite(points).all())
+            self.assertTrue(all(0 <= x <= 420 for x in points[::2]))
+            self.assertTrue(all(0 <= y <= 400 for y in points[1::2]))
+            self.assertRegex(color, r"^#[0-9a-f]{6}$")
+        green = tree_preview.build_preview_mesh("pine", "autumn", "green")
+        yellow = tree_preview.build_preview_mesh("pine", "autumn", "yellow")
+        np.testing.assert_array_equal(green[2], yellow[2])
+        self.root.deiconify()
+        dialog = tree_preview.show_tree_preview(self.root, "ginkgo", "autumn", "season")
+        try:
+            dialog.geometry("360x420")
+            dialog.update()
+            frame = dialog.winfo_children()[0]
+            for widget in frame.winfo_children():
+                self.assertTrue(widget.winfo_ismapped())
+                self.assertGreater(widget.winfo_width(), 1)
+                self.assertLessEqual(widget.winfo_x() + widget.winfo_width(), frame.winfo_width())
+                self.assertLessEqual(widget.winfo_y() + widget.winfo_height(), frame.winfo_height())
+            canvas = next(widget for widget in frame.winfo_children()
+                          if isinstance(widget, self.gui.tk.Canvas))
+            self.assertEqual(len(canvas.find_withtag("mesh")), len(triangles))
+        finally:
+            dialog.destroy()
+            self.root.withdraw()
 
     def test_visible_km_and_tool_args_no_overlap(self):
         # 每个字段放在独立行容器内，SHP 可视距离在常用输出组中，
@@ -431,11 +549,11 @@ class DesktopGuiTests(unittest.TestCase):
         self.app._set_form_locked(False)
         self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "normal")
         self.app.vars["osm_tree_mode"].set(TREE_MODES["all"])
-        self.assertTrue(self.app._osm_tree_vars["pine"].get())
-        self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "disabled")
         self.app._osm_tree_vars["pine"].set(False)
-        self.app.vars["osm_tree_mode"].set(TREE_MODES["custom"])
         self.assertEqual(str(self.app._osm_tree_checks["pine"].cget("state")), "normal")
+        self.app._osm_tree_checks["pine"].invoke()
+        self.assertEqual(self.app.vars["osm_tree_mode"].get(), TREE_MODES["custom"])
+        self.assertTrue(self.app._osm_tree_vars["pine"].get())
 class OsmCityCommandTests(unittest.TestCase):
     def test_optional_inputs_and_range_validation(self):
         with tempfile.TemporaryDirectory() as directory:
