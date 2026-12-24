@@ -24,7 +24,7 @@ from tree_styles import (TREE_COLOR_MODES, TREE_MODES, TREE_SEASONS,
                          resolve_plant_style, resolve_plant_types, resolve_grass_style,
                          PLANT_STYLES, PLANT_TYPES, GRASS_STYLES)
 from shp_tiles import build_features, _futuristic_morphology
-from osm_scene_elements import build_elements, is_underground, load_primary_ground_road_footprints
+from osm_scene_elements import CITY_LAYERS, STREET_LAYERS, build_elements, is_underground, load_primary_ground_road_footprints
 
 
 def transform(function, geometry):
@@ -445,15 +445,34 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
                         "boundingVolume": {"region": region}, "geometricError": error,
                         "refine": "ADD", "children": children}}
     (output / "tileset.json").write_text(json.dumps(root_tileset, ensure_ascii=False, indent=2), encoding="utf-8")
-    (output / "scene_layers.json").write_text(json.dumps({"layers": layers}, ensure_ascii=False, indent=2), encoding="utf-8")
+    selectors = {kind: {"name": name, "osm_tags": [rule]}
+                 for kind, (name, rule, _) in CITY_LAYERS.items()}
+    selectors.update({kind: {"name": name, "osm_tags": tags}
+                      for kind, (name, tags) in STREET_LAYERS.items()})
+    selectors.update({"pier": {"osm_tags": ["man_made=pier"]},
+                      "barrier": {"osm_tags": ["barrier=retaining_wall", "barrier=fence", "barrier=hedge"]},
+                      "paved": {"osm_tags": ["area:highway=pedestrian", "highway=pedestrian + area=yes"]}})
+    for layer in layers:
+        definition = selectors.setdefault(layer["id"], {})
+        definition.setdefault("name", layer["name"])
+        layer["default_visible"] = True
+    (output / "scene_layers.json").write_text(json.dumps(
+        {"schema_version": 1, "layers": layers, "selectors": selectors},
+        ensure_ascii=False, indent=2), encoding="utf-8")
     dict.update(stats, building_result)
-    stats["buildings"] = {**building_result, **_mesh_statistics(output / "tile"), "features": len(features)}
+    building_mesh_stats = _mesh_statistics(output / "tile")
+    element_mesh_stats = _mesh_statistics(output / "elements") if (output / "elements").exists() else {}
+    stats["buildings"] = {**building_result, **building_mesh_stats, "features": len(features)}
     stats["elements"] = element_result
     stats["building_features"] = len(features)
     stats["element_features"] = element_result.get("feature_count", element_result.get("features", 0))
     stats["features"] = len(features) + stats["element_features"]
     stats["tiles"] = sum(1 for path in output.rglob("*") if path.suffix in (".b3dm", ".glb"))
-    dict.update(stats, _mesh_statistics(output))
+    stats.update({
+        "triangles": building_mesh_stats.get("triangles", 0) + element_mesh_stats.get("triangles", 0),
+        "line_segments": building_mesh_stats.get("line_segments", 0) + element_mesh_stats.get("line_segments", 0),
+        "tile_bytes": building_mesh_stats.get("tile_bytes", 0) + element_mesh_stats.get("tile_bytes", 0),
+    })
     stats["height_sources"] = dict(Counter(p["height_source"] for p in props))
     stats["function_classes"] = dict(Counter(p["function"] for p in props))
     stats["morphology_classes"] = dict(Counter(p["morphology"] for p in props))
@@ -482,6 +501,7 @@ def _element_layers(output, element_root, element_result=None):
     if layer_map:
         names = {"road": "道路", "rail": "轨道", "water": "水面", "waterway": "河道",
                  "green": "绿地", "paved": "铺装场地", "tree": "树木", "facility": "城市设施",
+                 "pier": "码头", "barrier": "护岸与围栏",
                  "transit": "轨道交通设施", "sport": "运动场地", "parking": "停车场"}
         for category, count in sorted(layer_map.items()):
             category_path = output / "elements" / f"{category}.tileset.json"
@@ -494,7 +514,7 @@ def _element_layers(output, element_root, element_result=None):
                 "geometricError": element_root.get("geometricError", 0),
                 "root": {**element_root, "children": category_children}
             }, ensure_ascii=False, indent=2), encoding="utf-8")
-            layers.append({"id": category, "name": names.get(category, category),
+            layers.append({"id": category, "name": names.get(category, CITY_LAYERS.get(category, STREET_LAYERS.get(category, (category,)))[0]),
                            "uri": f"elements/{category_path.name}", "count": count,
                            "metadata": "elements/element_metadata.geojson"})
         return layers

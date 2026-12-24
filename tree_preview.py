@@ -85,15 +85,29 @@ def show_tree_preview(parent, tree_type, season="summer", color_mode="season"):
     return dialog
 
 
-def plant_preview_texture(plant_type, season="summer", color_mode="season"):
-    """Use the production sprite builder's deterministic color for the preview."""
+def build_plant_preview_mesh(plant_type, season="summer", color_mode="season"):
+    """Generate the production plant geometry for the preview canvas."""
     from osm_scene_elements import _append_plant_sprite
-    from vegetation_textures import tinted_plant_texture
 
-    colors = []
-    _append_plant_sprite([], [], 0, 0, colors, [], [], seed=0, plant_type=plant_type,
-                         season=season, color_mode=color_mode)
-    return tinted_plant_texture(plant_type, tuple(colors[0]))
+    vertices, triangles, colors = [], [], []
+    _append_plant_sprite(vertices, triangles, 0, 0, colors, [], [], seed=0,
+                         plant_type=plant_type, season=season, color_mode=color_mode)
+    return (np.asarray(vertices, dtype=float), np.asarray(triangles, dtype=int),
+            np.asarray(colors, dtype=float))
+
+
+def plant_preview_texture(plant_type, season="summer", color_mode="season"):
+    """Return the production texture associated with a plant geometry preview."""
+    from osm_scene_elements import _ground_texture
+    from vegetation_textures import tinted_texture
+
+    texture_kind = {"tree": "plant_tree", "shrub": "foliage",
+                    "flowers": "foliage", "rock": "rock_surface"}[plant_type]
+    texture = _ground_texture(texture_kind)
+    if plant_type == "tree":
+        _, _, colors = build_plant_preview_mesh(plant_type, season, color_mode)
+        return tinted_texture(texture, tuple(colors[0]))
+    return texture
 
 
 def _show_texture_preview(parent, title, label, png, background, detail=""):
@@ -108,8 +122,14 @@ def _show_texture_preview(parent, title, label, png, background, detail=""):
     ttk.Label(frame, text=label, font=("Microsoft YaHei UI", 13, "bold")).grid(
         row=0, column=0, sticky="w", pady=(0, 10))
     image = tk.PhotoImage(master=dialog, data=base64.b64encode(png).decode("ascii"), format="png")
-    if image.width() < 256:
-        image = image.zoom(max(1, 256 // image.width()))
+    source_width, source_height = image.width(), image.height()
+    factor = max((source_width + 299) // 300, (source_height + 279) // 280)
+    if factor > 1:
+        image = image.subsample(factor, factor)
+    else:
+        factor = min(300 // source_width, 280 // source_height)
+        if factor > 1:
+            image = image.zoom(factor, factor)
     canvas = tk.Canvas(frame, width=300, height=280, background=background,
                        highlightthickness=0)
     canvas.grid(row=1, column=0, sticky="nsew")
@@ -124,20 +144,52 @@ def _show_texture_preview(parent, title, label, png, background, detail=""):
 
 
 def show_plant_preview(parent, plant_type, season="summer", color_mode="season"):
-    """Display the actual alpha-masked sprite with its exported seasonal tint."""
-    png = plant_preview_texture(plant_type, season, color_mode)
+    """Display the production plant geometry with directional lighting."""
+    if plant_type == "tree":
+        color_label = TREE_SEASONS[season] if color_mode == "season" else TREE_COLOR_MODES[color_mode]
+        return _show_texture_preview(parent, f"植物预览 · {PLANT_TYPES[plant_type]}",
+                                     PLANT_TYPES[plant_type],
+                                     plant_preview_texture(plant_type, season, color_mode),
+                                     "#eef3f7", color_label)
+    vertices, triangles, colors = build_plant_preview_mesh(plant_type, season, color_mode)
+    dialog = tk.Toplevel(parent)
+    dialog.title(f"植物预览 · {PLANT_TYPES[plant_type]}")
+    dialog.transient(parent)
+    dialog.minsize(360, 420)
+    frame = ttk.Frame(dialog, padding=14)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(2, weight=1)
+    ttk.Label(frame, text=PLANT_TYPES[plant_type]).grid(row=0, column=0, sticky="w")
     color_label = TREE_SEASONS[season] if color_mode == "season" else TREE_COLOR_MODES[color_mode]
-    detail = "花瓣原色" if plant_type == "flowers" else color_label
-    return _show_texture_preview(parent, f"植物预览 · {PLANT_TYPES[plant_type]}",
-                                 PLANT_TYPES[plant_type], png, "#eef3f7", detail)
+    ttk.Label(frame, text="几何预览").grid(row=1, column=0, sticky="w", pady=(5, 8))
+    canvas = tk.Canvas(frame, width=420, height=400, background="#eef3f7",
+                       highlightthickness=0)
+    canvas.grid(row=2, column=0, sticky="nsew")
+
+    def draw(event):
+        canvas.delete("mesh")
+        for points, fill in project_preview_mesh(vertices, triangles, colors,
+                                                 event.width, event.height):
+            canvas.create_polygon(points, fill=fill, outline=fill, width=0.4, tags="mesh")
+
+    canvas.bind("<Configure>", draw)
+    ttk.Label(frame, text="此预览显示导出使用的闭合植物几何。",
+              wraplength=320).grid(row=3, column=0, sticky="w", pady=(10, 8))
+    ttk.Button(frame, text="关闭", command=dialog.destroy).grid(row=4, column=0, sticky="e")
+    dialog.bind("<Escape>", lambda _event: dialog.destroy())
+    return dialog
+
+
+def grass_preview_texture(style="natural"):
+    """Return the same PNG embedded by the scene exporter."""
+    from osm_scene_elements import _ground_texture, grass_texture_kind
+
+    return _ground_texture(grass_texture_kind(style))
 
 
 def show_grass_preview(parent, style="natural"):
-    """Display the same grass texture embedded by the scene exporter."""
-    from osm_scene_elements import _ground_texture
-
     style = resolve_grass_style(style)
-    kind = "green_natural" if style == "natural" else "green"
     return _show_texture_preview(parent, f"草地预览 · {GRASS_STYLES[style]}",
-                                 GRASS_STYLES[style], _ground_texture(kind), "#eef3f7")
+                                 GRASS_STYLES[style], grass_preview_texture(style), "#eef3f7")
 

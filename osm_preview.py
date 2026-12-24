@@ -148,9 +148,18 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
                 const item = await loadTileset(layer.uri, layer.id, layer);
                 const label = document.createElement('label');
                 const toggle = document.createElement('input');
-                toggle.type = 'checkbox'; toggle.checked = true;
+                const key = `osm-layers:${location.pathname}:${layer.id}`;
+                toggle.type = 'checkbox';
+                toggle.dataset.layerId = layer.id;
+                toggle.checked = layer.default_visible !== false;
+                try {
+                    const saved = localStorage.getItem(key);
+                    if (saved !== null) toggle.checked = saved === 'true';
+                } catch (error) { /* Storage is optional. */ }
+                item.show = toggle.checked;
                 toggle.onchange = () => {
                     item.show = toggle.checked;
+                    try { localStorage.setItem(key, String(toggle.checked)); } catch (error) { /* Storage is optional. */ }
                     viewer.scene.requestRender();
                 };
                 label.append(toggle, document.createTextNode(`${layer.name} (${layer.count})`));

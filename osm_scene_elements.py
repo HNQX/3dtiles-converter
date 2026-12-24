@@ -5,6 +5,7 @@ import json
 import heapq
 import math
 import struct
+import time
 import zlib
 from pathlib import Path
 
@@ -19,10 +20,38 @@ from build_3dtiles import ecef
 from tree_styles import (TREE_PALETTES, TREE_STYLES, PLANT_TYPES, resolve_tree_color,
                          resolve_tree_season, resolve_tree_types,
                          resolve_plant_style, resolve_plant_styles, resolve_plant_types, resolve_grass_style)
-from vegetation_textures import plant_texture, grass_texture
+from vegetation_textures import plant_texture, grass_texture, asset_texture, _png
 from shp_tiles import _vertex_normals, write_b3dm, write_glb
 
+BARRIERS = {"retaining_wall": (.35, 1.2, (.48, .45, .40)),
+            "fence": (.12, 1.15, (.32, .34, .35)),
+            "hedge": (.65, .9, (.25, .40, .19))}
+# Stable IDs used by the renderer and published layer selector catalog.
+CITY_LAYERS = {
+    "playground": ("\u513f\u7ae5\u6e38\u4e50\u573a", "leisure=playground", (.47, .40, .29)),
+    "golf_course": ("\u9ad8\u5c14\u592b\u7403\u573a", "leisure=golf_course", (.28, .44, .20)),
+    "bench": ("\u957f\u6905", "amenity=bench", (.46, .29, .16)),
+    "waste_basket": ("\u5783\u573e\u6876", "amenity=waste_basket", (.26, .35, .29)),
+    "bicycle_parking": ("\u81ea\u884c\u8f66\u505c\u653e\u70b9", "amenity=bicycle_parking", (.45, .48, .50)),
+    "marina": ("\u6e38\u8247\u6cca\u4f4d\u533a", "leisure=marina", (.19, .37, .46)),
+    "farmland": ("\u519c\u7530", "landuse=farmland", (.42, .38, .20)),
+    "orchard": ("\u679c\u56ed", "landuse=orchard", (.30, .42, .23)),
+    "wetland": ("\u6e7f\u5730", "natural=wetland", (.32, .40, .29)),
+    "beach": ("\u6c99\u6ee9", "natural=beach", (.68, .59, .40)),
+}
+CITY_POINTS = {"playground": 2.2, "bench": 1.15, "waste_basket": .4, "bicycle_parking": 1.45}
+STREET_LAYERS = {
+    "tree_row": ("\u6811\u5217", ["natural=tree_row"]),
+    "crossing": ("\u8fc7\u8857\u6807\u7ebf", ["highway=crossing", "footway=crossing", "cycleway=crossing"]),
+    "traffic_signals": ("\u4ea4\u901a\u4fe1\u53f7\u706f", ["highway=traffic_signals"]),
+}
+CITY_POINTS["traffic_signals"] = .45
+CITY_AREAS = set(CITY_LAYERS) - {"bench", "waste_basket"}
+CITY_TAGS = {tuple(rule.split("=")): kind for kind, (_, rule, _) in CITY_LAYERS.items()}
 COLORS = {
+    **{kind: style[2] for kind, style in CITY_LAYERS.items()},
+    "tree_row": (.30, .48, .23), "crossing": (.96, .95, .87), "traffic_signals": (.30, .33, .35),
+    "pier": (.53, .43, .31), "barrier": (.48, .45, .40),
     "road": (0.22, 0.24, 0.25), "rail": (0.26, 0.22, 0.19),
     "water": (0.12, 0.45, 0.72), "waterway": (0.12, 0.45, 0.72),
     "green": (0.24, 0.48, 0.22), "paved": (0.48, 0.47, 0.43),
@@ -47,6 +76,8 @@ def _subway_station(tags):
                  or is_underground(tags)))
 
 
+PATH_HIGHWAYS = {"footway", "path", "pedestrian", "cycleway", "track", "steps"}
+ROAD_GROUND_TOP = 0.145
 ROAD_WIDTH = {"motorway": 12, "trunk": 9, "primary": 7, "secondary": 6,
               "tertiary": 5, "residential": 4, "service": 3, "footway": 1.5,
               "path": 1.2, "cycleway": 2.0, "track": 2.5}
@@ -91,7 +122,7 @@ def _facility_radius(facility_type):
             "subway_entrance": 3.0, "parking": 1.0, "sport": 2.5}[facility_type]
 
 
-AREA_KINDS = {"water", "green", "paved", "sport", "parking", "transit"}
+AREA_KINDS = {"water", "green", "paved", "sport", "parking", "transit", "pier"} | CITY_AREAS
 
 
 def _transit_type(tags):
@@ -106,6 +137,14 @@ def _transit_type(tags):
 
 
 def _kind(tags):
+    if tags.get("natural") == "tree_row":
+        return "tree_row"
+    if tags.get("highway") in {"traffic_signals", "crossing"}:
+        return "traffic_signals" if tags["highway"] == "traffic_signals" else "crossing"
+    for key in ("leisure", "amenity", "landuse", "natural"):
+        kind = CITY_TAGS.get((key, tags.get(key)))
+        if kind:
+            return kind
     if _facility_type(tags):
         return "facility"
     if _transit_type(tags):
@@ -116,6 +155,13 @@ def _kind(tags):
         return "parking"
     if tags.get("railway") in {"rail", "light_rail", "subway", "tram", "narrow_gauge"}:
         return "rail"
+    if tags.get("area") != "no" and (tags.get("area:highway") == "pedestrian"
+            or (tags.get("highway") == "pedestrian" and tags.get("area") == "yes")):
+        return "paved"
+    if tags.get("man_made") == "pier":
+        return "pier"
+    if tags.get("barrier") in BARRIERS:
+        return "barrier"
     if tags.get("highway"):
         return "road"
     if tags.get("natural") == "tree":
@@ -181,7 +227,8 @@ def _height(tags, stats):
         return max(0.35, _number(tags.get("min_height")) or 0.0)
     bridge = tags.get("bridge") not in (None, "no", "false", "0")
     elevated = tags.get("location") in {"overground", "elevated"}
-    layered_road = bool(tags.get("highway")) and layer is not None and layer > 0
+    pedestrian = tags.get("highway") in PATH_HIGHWAYS
+    layered_road = bool(tags.get("highway")) and not pedestrian and layer is not None and layer > 0
     if bridge or elevated or layered_road:
         stats["bridge_height_estimates"] += 1
         return max(4.5, (layer or 1) * 4.0)
@@ -194,7 +241,9 @@ def _metric_geometry(geometry, project):
 
 def _feature_geometry(kind, geometry, tags, project, clip, stats):
     metric = _metric_geometry(geometry, project)
-    if kind in {"road", "rail", "waterway"} or (kind == "transit" and metric.geom_type in {"LineString", "MultiLineString"}):
+    if kind == "tree_row":
+        return _polygonal(metric.buffer(1.5, cap_style="round").intersection(clip))
+    if kind in {"road", "rail", "waterway"} or (kind in {"transit", "pier", "barrier"} and metric.geom_type in {"LineString", "MultiLineString"}):
         width = _positive(tags.get("width"))
         lanes = _positive(tags.get("lanes"))
         if width is None:
@@ -202,7 +251,8 @@ def _feature_geometry(kind, geometry, tags, project, clip, stats):
                 width = lanes * 3.2 if lanes else ROAD_WIDTH.get(tags.get("highway"), 3.5)
                 stats["width_estimates"] += int(lanes is None)
             else:
-                width = {"waterway": 5.0, "rail": 3.2, "transit": 4.0}[kind]
+                width = (BARRIERS[tags["barrier"]][0] if kind == "barrier" else
+                         {"waterway": 5.0, "rail": 3.2, "transit": 4.0, "pier": 2.5}[kind])
                 stats["width_estimates"] += 1
         result = metric.buffer(width / 2, cap_style="round" if kind in {"road", "waterway"} else "flat")
     else:
@@ -286,15 +336,58 @@ def _input_extent(pbf_path):
                bounds[2] + 0.0001, bounds[3] + 0.0001), relation_outers
 
 
-@lru_cache(maxsize=8)
+def grass_texture_kind(style="natural"):
+    style = resolve_grass_style(style)
+    return "green_realistic" if style == "realistic" else ("green" if style == "simple" else f"green_{style}")
+
+
+@lru_cache(maxsize=None)
 def _ground_texture(kind):
-    """Return a seamless procedural PNG for grass, water, or tinted foliage."""
-    if kind == "green_natural":
-        return grass_texture()
+    """Return an embedded vegetation surface for grass, water, or foliage."""
+    if kind == "green_realistic":
+        return asset_texture("grass004-natural-1k.png")
+    if kind.startswith("green_"):
+        return grass_texture(kind.removeprefix("green_"))
     if kind.startswith("plant_"):
-        return plant_texture(kind.removeprefix("plant_"))
-    size = 128 if kind == "foliage" else 64
+        plant_kind = kind.removeprefix("plant_")
+        if plant_kind == "flowers":
+            return asset_texture("flowers-natural.png")
+        if plant_kind == "shrub":
+            return asset_texture("shrub-natural.png")
+        if plant_kind == "rock":
+            return asset_texture("rock-natural.png")
+        return plant_texture(plant_kind)
+    if kind == "rock_surface":
+        rng = np.random.default_rng(8173)
+        grain = rng.normal(0, 9, (64, 64))
+        yy, xx = np.mgrid[:64, :64]
+        grain += 7 * np.sin(2 * math.pi * (xx * 3 + yy * 2) / 64)
+        rgba = np.full((64, 64, 4), 255, dtype=np.uint8)
+        rgba[:, :, :3] = np.clip(np.array([148, 143, 132]) + grain[:, :, None], 0, 255)
+        return _png(rgba)
+    size = 128 if kind in {"foliage", "foliage_willow"} else 64
     pixels = bytearray()
+    if kind == "foliage_willow":
+        rng = np.random.default_rng(9417)
+        yy, xx = np.mgrid[:size, :size]
+        shade = np.full((size, size), 209.0)
+        # Narrow, tapered leaves roughly follow V, which tracks crown height.
+        # Keep the map neutral so the seasonal vertex palette controls color.
+        for _ in range(310):
+            cx, cy = rng.uniform(0, size, 2)
+            angle = rng.uniform(-.55, .55)
+            length, width = rng.uniform(3.5, 7), rng.uniform(.75, 1.55)
+            dx = (xx - cx + size / 2) % size - size / 2
+            dy = (yy - cy + size / 2) % size - size / 2
+            sine, cosine = math.sin(angle), math.cos(angle)
+            along = (dy * cosine + dx * sine) / length
+            across = (dx * cosine - dy * sine) / width
+            coverage = np.clip((1 - np.abs(along) - .8 * across ** 2) * 5, 0, 1)
+            tone = rng.uniform(179, 254) - 18 * np.abs(across)
+            shade += (tone - shade) * coverage
+        rgba = np.full((size, size, 4), 255, dtype=np.uint8)
+        rgba[:, :, :3] = np.clip(shade, 0, 255).astype(np.uint8)[:, :, None]
+        return _png(rgba)
     if kind == "foliage":
         rng = np.random.default_rng(3827)
         yy, xx = np.mgrid[:size, :size]
@@ -315,7 +408,9 @@ def _ground_texture(kind):
                 leaf_shade = tone - 27 * np.abs(across) + 10 * (1 - along)
                 shade = shade * (1 - coverage) + leaf_shade * coverage
         rgba = np.empty((size, size, 4), dtype=np.uint8)
-        rgba[:, :, :3] = np.clip(shade, 0, 255).astype(np.uint8)[:, :, None]
+        # Keep the leaf detail close to white because vertex colors already
+        # provide the canopy albedo. Strong baked shadows darken it twice.
+        rgba[:, :, :3] = np.clip(225 + (shade - 157) * 1.8, 0, 255).astype(np.uint8)[:, :, None]
         rgba[:, :, 3] = 255
         for row in rgba:
             pixels.append(0)
@@ -334,12 +429,14 @@ def _ground_texture(kind):
                                max(0, min(255, int(116 + wave + fleck))),
                                max(0, min(255, int(55 + wave * 0.6 + fleck * 0.5))), 255))
             else:
-                ripple = (math.sin(phase_x * 3 + math.sin(phase_y * 2) * 0.5) * 10
-                          + math.sin(phase_y * 7 + phase_x * 2) * 3)
-                glint = max(0, math.sin(phase_x * 5 + phase_y * 2)) * 12
-                pixels.extend((max(0, min(255, int(37 + ripple * 0.35))),
-                               max(0, min(255, int(113 + ripple + glint))),
-                               max(0, min(255, int(158 + ripple + glint))), 255))
+                broad = math.sin(phase_x + phase_y * 2) * 2.0
+                ripple = (math.sin(phase_x * 9 + phase_y * 4 + math.sin(phase_y * 3)) * 2.5
+                          + math.sin(phase_x * 17 - phase_y * 11) * 1.4
+                          + math.cos(phase_x * 23 + phase_y * 19) * .8)
+                glint = max(0, ripple - 2.0) ** 2 * .7
+                pixels.extend((int(48 + broad + ripple * .55 + glint),
+                               int(98 + broad + ripple + glint),
+                               int(108 + broad + ripple * 1.2 + glint), 255))
     def chunk(kind_code, payload):
         return (struct.pack(">I", len(payload)) + kind_code + payload
                 + struct.pack(">I", zlib.crc32(kind_code + payload) & 0xffffffff))
@@ -394,14 +491,15 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
         texture_id = len(document.setdefault("textures", []))
         document["textures"].append({"sampler": sampler_id, "source": image_id})
         texture_materials[texture_kind] = len(document["materials"])
+        matte = sprite or normalized_kind in {"green", "foliage", "foliage_willow"} or normalized_kind.startswith("green_")
         document["materials"].append({
             "name": normalized_kind + "_surface",
             "pbrMetallicRoughness": {
                 "baseColorTexture": {"index": texture_id},
                 "baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0,
-                "roughnessFactor": 0.88 if sprite or normalized_kind in {"green", "green_natural", "foliage"} else 0.32},
+                "roughnessFactor": 0.88 if matte else 0.62},
             "doubleSided": True,
-            **({"alphaMode": "MASK", "alphaCutoff": 0.45} if sprite else {})})
+            **({"alphaMode": "MASK", "alphaCutoff": 0.35} if sprite else {})})
     uv_accessor = None
     if texture_ranges:
         uv_data = np.asarray(texcoords, dtype="<f4").tobytes()
@@ -673,12 +771,57 @@ def _append_profile_solid(vertices, triangles, polygon, centerline, profile, col
                 top_a = elevation(a[0], a[1])
                 top_b = elevation(b[0], b[1])
                 base = len(vertices)
-                vertices.extend([(a[0], a[1], max(0.0, top_a - thickness)),
-                                 (b[0], b[1], max(0.0, top_b - thickness)),
+                vertices.extend([(a[0], a[1], max(0.0, top_a - thickness) if thickness is not None else 0.0),
+                                 (b[0], b[1], max(0.0, top_b - thickness) if thickness is not None else 0.0),
                                  (b[0], b[1], top_b), (a[0], a[1], top_a)])
                 triangles.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
     colors.extend([color] * (len(vertices) - start))
 
+
+
+def _add_path_approaches(features, road_records, path_ends, path_bridge_ends,
+                         path_bridge_refs, bridge_nodes, ramps):
+    """Infer a short approach only on an unambiguous path continuing a footbridge."""
+    node_ways = Counter(ref for refs, _, _ in road_records.values() for ref in set(refs))
+
+    def inward(index, end):
+        line = features[index][6]
+        distance = min(5.0, line.length)
+        endpoint, sample = ((0, distance) if end == 0 else (line.length, line.length - distance))
+        a, b = line.interpolate(endpoint), line.interpolate(sample)
+        return (b.x - a.x, b.y - a.y)
+
+    for ref, bridge_ends in path_bridge_ends.items():
+        # A node shared by multiple decks or by a motor road is not a known landing.
+        if len(bridge_ends) != 1 or node_ways[ref] != 2 or len(path_ends[ref]) != 1:
+            continue
+        bridge_index, bridge_end = bridge_ends[0]
+        index, end, other_ref = path_ends[ref][0]
+        tags = features[index][5]
+        if tags.get("footway") in {"crossing", "sidewalk"} or tags.get("cycleway") == "crossing":
+            continue
+        a, b = inward(bridge_index, bridge_end), inward(index, end)
+        # From the junction the deck and its approach should point in opposite
+        # directions, allowing bends but not perpendicular trails along the bank.
+        if (tags.get("highway") != "steps"
+                and a[0] * b[0] + a[1] * b[1] >= -0.25 * math.hypot(*a) * math.hypot(*b)):
+            continue
+        refs, offsets, _ = road_records[features[index][3]]
+        origin = offsets[0 if end == 0 else -1]
+        ordered = zip(refs[1:], offsets[1:]) if end == 0 else zip(refs[-2::-1], offsets[-2::-1])
+        limit = abs(offsets[-1] - offsets[0])
+        for node, offset in ordered:
+            if node_ways[node] > 1:
+                limit = abs(offset - origin)
+                break
+        if limit <= 0:
+            continue
+        deck = bridge_nodes[ref]
+        length = min(limit, max(6.0, (deck - ROAD_GROUND_TOP) * 6.0))
+        targets = ()
+        if other_ref in path_bridge_refs and abs(offsets[-1] - offsets[0]) <= length:
+            targets = ((bridge_nodes[other_ref], limit),)
+        ramps[index].append(((origin,), (0.0,), deck, length, targets))
 
 
 def _road_junction_masks(features, road_records):
@@ -712,6 +855,25 @@ def _road_junction_masks(features, road_records):
     return {index: unary_union(parts) for index, parts in masks.items()}
 
 
+def _append_bridge_supports(vertices, triangles, centerline, footprint, height, colors,
+                            profile, pedestrian):
+    # Short footbridges span between their banks; model supports for longer decks.
+    if pedestrian:
+        count = max(0, math.ceil(centerline.length / 30.0) - 1)
+        distances = (centerline.length * (index + 1) / (count + 1) for index in range(count))
+    else:
+        distances = np.arange(14.0, centerline.length, 30.0)
+    for distance in distances:
+        point = centerline.interpolate(distance)
+        pier = point.buffer(0.38 if pedestrian else 0.65, quad_segs=5).intersection(footprint)
+        if not pier.is_empty:
+            deck_top = (_profile_value(profile["line"], point.coords[0], profile["ends"])
+                        if profile else height + 0.28)
+            if deck_top > 0.6:
+                _append_solid(vertices, triangles, pier, 0.0, deck_top - 0.44,
+                              colors, (0.57, 0.58, 0.56))
+
+
 def _append_road(vertices, triangles, centerline, footprint, height, tags, colors,
                  profile=None, marking_mask=None):
     """Build a clipped road deck with metric lane markings and bridge supports."""
@@ -730,7 +892,7 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
     is_bridge = tags.get("bridge") not in (None, "no", "false", "0") or tags.get("location") in {"overground", "elevated"}
     if profile:
         _append_profile_solid(vertices, triangles, footprint, profile["line"], profile["ends"],
-                              colors, surface)
+                              colors, surface, thickness=None if profile.get("path_approach") else 0.45)
     elif is_bridge:
         _append_solid(vertices, triangles, footprint, max(0.0, deck_top - 0.45), deck_top,
                       colors, surface)
@@ -739,7 +901,10 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
 
     if profile and len(vertices) > vertex_start:
         deck_top = max(vertex[2] for vertex in vertices[vertex_start:])
-    if road_type in {"footway", "path", "cycleway", "track", "pedestrian", "steps"}:
+    if height > 1:
+        _append_bridge_supports(vertices, triangles, centerline, footprint, height, colors,
+                                profile, road_type in PATH_HIGHWAYS)
+    if road_type in PATH_HIGHWAYS:
         return deck_top
 
     tagged_lanes = _positive(tags.get("lanes"))
@@ -802,16 +967,6 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
             _append_polygon(vertices, triangles, marking_geometry, deck_top + 0.012)
         colors.extend([marking_color] * (len(vertices) - start))
 
-    if height > 1:
-        for distance in np.arange(14.0, centerline.length, 30.0):
-            point = centerline.interpolate(distance)
-            pier = point.buffer(0.65, quad_segs=5).intersection(footprint)
-            if not pier.is_empty:
-                pier_top = (_profile_value(profile["line"], point.coords[0], profile["ends"]) - 0.28
-                            if profile else height - 0.28)
-                if pier_top > 0.15:
-                    _append_solid(vertices, triangles, pier, 0.0, pier_top,
-                                  colors, (0.57, 0.58, 0.56))
     return deck_top
 
 
@@ -948,6 +1103,90 @@ def _append_box(vertices, triangles, x, y, z, length, width, height, angle=0.0):
                       (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)))
 
 
+def _append_city_model(vertices, triangles, colors, kind, x, y):
+    steel, wood, accent = (.35, .38, .40), (.55, .34, .18), (.82, .46, .19)
+    top = 0.
+
+    def part(dx, dy, z, length, width, height, color):
+        nonlocal top
+        start = len(vertices)
+        _append_box(vertices, triangles, x + dx, y + dy, z, length, width, height)
+        colors.extend([color] * (len(vertices) - start))
+        top = max(top, z + height)
+
+    if kind == "traffic_signals":
+        part(0, 0, .08, .095, .095, 3.22, steel)
+        part(0, 0, 2.55, .28, .22, .76, (.10, .11, .12))
+        for index, color in enumerate(((.72, .12, .09), (.67, .47, .11), (.15, .54, .23))):
+            part(0, -.115, 3.09 - index * .22, .17, .025, .14, color)
+    elif kind == "bench":
+        part(0, 0, .48, 1.8, .48, .08, wood)
+        part(0, .20, .61, 1.8, .08, .32, wood)
+        for dx in (-.65, .65):
+            part(dx, 0, .10, .09, .44, .38, steel)
+            part(dx, .20, .52, .09, .08, .35, steel)
+    elif kind == "waste_basket":
+        part(0, 0, .10, .43, .43, .68, (.23, .34, .28))
+        part(0, 0, .78, .49, .49, .07, steel)
+    elif kind == "bicycle_parking":
+        for dx in (-.8, 0, .8):
+            for dy in (-.30, .30):
+                part(dx, dy, .10, .07, .07, .75, steel)
+            part(dx, 0, .85, .07, .67, .07, steel)
+    elif kind == "playground":
+        for dx in (-1.4, 1.4):
+            for dy in (-.6, .6):
+                part(dx, dy, .10, .09, .09, 2.16, steel)
+        part(0, 0, 2.22, 2.9, .10, .12, accent)
+        for dx in (-.67, .67):
+            for side in (-.19, .19):
+                part(dx + side, 0, .57, .025, .025, 1.65, steel)
+            part(dx, 0, .53, .44, .27, .07, wood)
+    return top
+
+
+def _marked_crossing(tags):
+    marking = tags.get("crossing:markings")
+    if marking in {"no", "none"} or tags.get("crossing") == "unmarked":
+        return False
+    return bool(marking or tags.get("crossing") in {"marked", "zebra"})
+
+
+def _crossing_stripes(line, footprint):
+    """Lay short, evenly spaced bars along a mapped across-road axis."""
+    if line.length < .8:
+        return Polygon()
+    count = max(2, min(28, math.ceil(line.length / .65)))
+    bars = []
+    for i in range(count):
+        d = line.length * (i + .5) / count
+        a = line.interpolate(d - .16)
+        b = line.interpolate(d + .16)
+        bars.append(LineString([a, b]).buffer(1.15, cap_style="flat"))
+    return _polygonal(unary_union(bars).intersection(footprint))
+
+
+def _append_city_area(vertices, triangles, colors, kind, geometry):
+    # Keep large area models bounded. Use only the clipped mapped footprint.
+    surface = {"marina": .065, "playground": .105}.get(kind, .075)
+    start = len(vertices)
+    _append_polygon(vertices, triangles, geometry, surface)
+    colors.extend([COLORS[kind]] * (len(vertices) - start))
+    top = surface
+    point = geometry.representative_point()
+    if kind in CITY_POINTS and geometry.covers(point.buffer(CITY_POINTS[kind])):
+        top = max(top, _append_city_model(vertices, triangles, colors, kind, point.x, point.y))
+    if kind == "golf_course":
+        # A stylized green and a bunker. Their positions are not surveyed.
+        for offset, radius, color in ((0, 9, (.39, .57, .23)), (14, 4, (.72, .63, .43))):
+            patch = Point(point.x + offset, point.y).buffer(radius, quad_segs=8).intersection(geometry)
+            start = len(vertices)
+            _append_polygon(vertices, triangles, patch, surface + .015)
+            colors.extend([color] * (len(vertices) - start))
+        top += .015
+    return top
+
+
 def _append_facility(vertices, triangles, x, y, facility_type, colors=None, sport_type=None):
     """Append recognizable street furniture, optionally coloring each solid part."""
     steel = (0.13, 0.19, 0.25)
@@ -1052,9 +1291,9 @@ def _append_facility(vertices, triangles, x, y, facility_type, colors=None, spor
     return 3.08
 
 
-def _append_tree_crown(vertices, triangles, x, y, rx, ry, profile, color, colors, rng):
+def _append_tree_crown(vertices, triangles, x, y, rx, ry, profile, color, colors, rng,
+                       segments=12):
     """Append a closed crown from ascending (height, relative radius) rings."""
-    segments = 12
     start = len(vertices)
     vertices.append((x, y, profile[0][0]))
     cluster_phase = rng.uniform(0, 2 * math.pi)
@@ -1087,39 +1326,81 @@ def _append_tree_crown(vertices, triangles, x, y, rx, ry, profile, color, colors
 def _append_plant_sprite(vertices, triangles, x, y, colors, texture_ranges,
                          uv_overrides, seed=0, plant_type="tree",
                          season="summer", color_mode="season"):
-    """Append three crossed cards, with glTF double-sided material and exact UVs."""
-    if plant_type not in {"tree", "shrub", "flowers"}:
+    """Append a tree billboard or a compact closed volume for understory plants."""
+    if plant_type not in {"tree", "shrub", "flowers", "rock"}:
         raise ValueError("Unknown plant type: " + str(plant_type))
     season = resolve_tree_season(season)
     color_mode = resolve_tree_color(color_mode)
     rng = np.random.default_rng(seed)
     scale = rng.uniform(.9, 1.1)
-    width, height = {"tree": (4.6, 7.2), "shrub": (2.3, 1.8),
-                     "flowers": (1.1, .85)}[plant_type]
-    width, height = width * scale, height * scale
     palette_season = season
     if season == "random":
         mixed_seed = zlib.crc32(("season:" + str(seed)).encode("utf-8"))
         palette_season = ("spring", "summer", "autumn")[mixed_seed % 3]
     if color_mode != "season":
         palette_season = {"green": "summer", "yellow_green": "spring", "yellow": "autumn"}[color_mode]
-    # A broadleaf sprite uses the same seasonal colors for every mesh-tree selection.
-    palette = TREE_PALETTES["round"][palette_season]
-    color = (1., 1., 1.) if plant_type == "flowers" else palette[seed % len(palette)]
-    rotation = rng.uniform(0, math.pi)
-    uv = ((0., 1.), (1., 1.), (1., 0.), (0., 0.))
-    for card in range(3):
-        angle = rotation + card * math.pi / 3
-        dx, dy = math.cos(angle) * width / 2, math.sin(angle) * width / 2
+
+    # Trees retain the inexpensive billboard representation used at city scale.
+    if plant_type == "tree":
+        width, height = 4.6 * scale, 7.2 * scale
+        color = TREE_PALETTES["round"][palette_season][seed % len(TREE_PALETTES["round"][palette_season])]
+        rotation = rng.uniform(0, math.pi)
+        uv = ((0., 1.), (1., 1.), (1., 0.), (0., 0.))
+        for card in range(3):
+            angle = rotation + card * math.pi / 3
+            dx, dy = math.cos(angle) * width / 2, math.sin(angle) * width / 2
+            start = len(vertices)
+            vertices.extend(((x - dx, y - dy, .16), (x + dx, y + dy, .16),
+                             (x + dx, y + dy, height + .16),
+                             (x - dx, y - dy, height + .16)))
+            triangles.extend(((start, start + 1, start + 2), (start, start + 2, start + 3)))
+            colors.extend([color] * 4)
+            uv_overrides.append((start, uv))
+            texture_ranges.append((start, start + 4, "plant_tree"))
+        return height + .16
+
+    # Closed low-poly crowns give shrubs, flowers, and rocks real top area and volume.
+    # Opaque foliage and rock surfaces avoid the holes caused by side-view alpha cards.
+    base = .16
+
+    def crown(cx, cy, crown_rx, crown_ry, profiles, color, texture_kind, segments):
         start = len(vertices)
-        vertices.extend(((x - dx, y - dy, .16), (x + dx, y + dy, .16),
-                         (x + dx, y + dy, height + .16),
-                         (x - dx, y - dy, height + .16)))
-        triangles.extend(((start, start + 1, start + 2), (start, start + 2, start + 3)))
-        colors.extend([color] * 4)
-        uv_overrides.append((start, uv))
-        texture_ranges.append((start, start + 4, "plant_" + plant_type))
-    return height + .16
+        _append_tree_crown(vertices, triangles, cx, cy, crown_rx, crown_ry,
+                           profiles, color, colors, rng, segments=segments)
+        texture_ranges.append((start, len(vertices), texture_kind))
+
+    if plant_type == "shrub":
+        height = 1.8 * scale
+        profiles = ((base, 0.28), (base + height * .16, .78),
+                    (base + height * .52, 1.0), (base + height * .84, .72),
+                    (base + height, 0.08))
+        # A middle-bright natural green remains legible against the foliage texture.
+        crown(x, y, 1.15 * scale, .90 * scale, profiles,
+              (0.28, 0.58, 0.22), "foliage", 8)
+    elif plant_type == "flowers":
+        height = .56 * scale
+        base_profiles = ((base, .12), (base + height * .30, .72),
+                         (base + height * .78, 1.0), (base + height, .12))
+        crown(x, y, .48 * scale, .42 * scale, base_profiles,
+              (0.28, 0.58, 0.22), "foliage", 6)
+        # Three small closed flower heads keep the flower cluster inexpensive.
+        head_profiles = ((base + height * .72, .14),
+                         (base + height * .88, .78), (base + height + .12, .12))
+        for dx, dy, color in (
+                (-.22, -.08, (.98, .92, .68)),
+                (.22, -.02, (.96, .96, .86)),
+                (.02, .18, (.98, .88, .62))):
+            crown(x + dx * scale, y + dy * scale, .16 * scale, .14 * scale,
+                  head_profiles, color, "foliage", 4)
+        height += .12
+    else:
+        height = .72 * scale
+        profiles = ((base, .22), (base + height * .18, .82),
+                    (base + height * .55, 1.0), (base + height * .86, .68),
+                    (base + height, .18))
+        crown(x, y, .72 * scale, .52 * scale, profiles,
+              (1., 1., 1.), "rock_surface", 8)
+    return base + height
 
 
 def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="round",
@@ -1151,7 +1432,7 @@ def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="roun
         palette = TREE_PALETTES[tree_type][("spring", "summer", "autumn")[color_index]]
     palette_index = 0
 
-    def crown(dx, dy, rx, ry, bottom, top, profile=None):
+    def crown(dx, dy, rx, ry, bottom, top, profile=None, segments=12):
         nonlocal palette_index
         color = palette[palette_index % len(palette)]
         palette_index += 1
@@ -1160,9 +1441,10 @@ def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="roun
         rings = [(bottom + (top - bottom) * level, radius) for level, radius in profile]
         crown_start = len(vertices)
         _append_tree_crown(vertices, triangles, dx, dy, rx, ry, rings,
-                           color, colors, rng)
+                           color, colors, rng, segments=segments)
         if texture_ranges is not None:
-            texture_ranges.append((crown_start, len(vertices), "foliage"))
+            texture_ranges.append((crown_start, len(vertices),
+                                   "foliage_willow" if tree_type == "willow" else "foliage"))
 
 
     if tree_type == "round":
@@ -1179,11 +1461,18 @@ def _append_tree(vertices, triangles, x, y, colors=None, seed=0, tree_type="roun
         crown(0, 0, 1.8, 1.2, 2.6, 6.8,
               profile=((0, 0), (.12, .2), (.4, .65), (.7, 1), (.9, .86), (1, 0)))
     elif tree_type == "willow":
-        crown(0, 0, 1.65, 1.55, 3.2, 6.0)
-        for index in range(7):
-            angle = 2 * math.pi * index / 7
-            crown(1.28 * math.cos(angle), 1.28 * math.sin(angle), .6, .6,
-                  1.3 + rng.uniform(0, .3), 5.1)
+        # A low, broad crown keeps the willow readable from above. The old
+        # collection of 28 narrow crown strands looked like stiff rods.
+        crown(0, 0, 1.85, 1.72, 3.2, 5.7,
+              profile=((0, 0), (.12, .45), (.32, .82), (.55, 1),
+                       (.78, .9), (.94, .48), (1, 0)))
+        for index in range(16):
+            angle = 2 * math.pi * index / 16 + rng.uniform(-.08, .08)
+            radial = rng.uniform(1.35, 1.85)
+            crown(radial * math.cos(angle), radial * math.sin(angle),
+                  rng.uniform(.075, .12), rng.uniform(.075, .12),
+                  rng.uniform(1.25, 2.1), rng.uniform(4.1, 4.85),
+                  profile=((0, 0), (.15, .38), (.45, .7), (.78, 1), (1, 0)), segments=6)
     else:
         for radius, bottom, top in ((1.5, 1.9, 4.3), (1.2, 3.3, 5.6), (.85, 4.7, 7.0)):
             crown(0, 0, radius, radius, bottom, top,
@@ -1272,14 +1561,14 @@ def _scatter_green_understory(features, building_geometries, stats, plant_pool):
         if planting_area.is_empty or planting_area.area < 80:
             continue
         min_x, min_y, max_x, max_y = planting_area.bounds
-        spacing = 7.5
+        spacing = 24.0
         first_x = math.ceil(min_x / spacing) * spacing
         first_y = math.ceil(min_y / spacing) * spacing
         for column, x in enumerate(np.arange(first_x, max_x, spacing)):
             for row, y in enumerate(np.arange(first_y, max_y, spacing)):
                 seed = zlib.crc32(f"understory:{source}:{column}:{row}".encode("utf-8"))
                 rng = np.random.default_rng(seed)
-                center = Point(float(x + rng.uniform(-2.0, 2.0)), float(y + rng.uniform(-2.0, 2.0)))
+                center = Point(float(x + rng.uniform(-6.0, 6.0)), float(y + rng.uniform(-6.0, 6.0)))
                 if not planting_area.covers(center):
                     continue
                 cluster = center.buffer(float(rng.uniform(1.8, 3.0)))
@@ -1287,7 +1576,7 @@ def _scatter_green_understory(features, building_geometries, stats, plant_pool):
                     continue
                 plant_type = understory_pool[seed % len(understory_pool)]
                 offsets = []
-                for _ in range(12 if plant_type == "shrub" else 24):
+                for _ in range(3 if plant_type == "shrub" else 5):
                     angle = rng.uniform(0, 2 * math.pi)
                     radius = math.sqrt(rng.uniform(0, 1)) * 2.2
                     dx, dy = math.cos(angle) * radius, math.sin(angle) * radius
@@ -1298,7 +1587,7 @@ def _scatter_green_understory(features, building_geometries, stats, plant_pool):
                     if obstacle_tree is not None and len(obstacle_tree.query(footprint, predicate="intersects")):
                         continue
                     offsets.append((dx, dy))
-                if len(offsets) < 3:
+                if len(offsets) < 2:
                     continue
                 generated.append(("tree", center, 1.0,
                                   f"generated_understory/{source}/{column}_{row}", None,
@@ -1354,6 +1643,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     relation_ids = set()
     subway_routes = defaultdict(set)
     subway_station_nodes = {}
+    crossing_nodes = []
 
     class Handler(osmium.SimpleHandler):
         def _add(self, tags, geometry, source):
@@ -1363,8 +1653,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             height = _height(tags, stats)
             if height is None:
                 return
-            centerline = _metric_geometry(geometry, project) if kind in {"road", "rail"} else None
-            point_model = isinstance(geometry, Point) and kind in {"tree", "facility", "transit", "parking", "sport"}
+            centerline = _metric_geometry(geometry, project) if kind in {"road", "rail", "barrier", "tree_row"} else None
+            point_model = isinstance(geometry, Point) and kind in ({"tree", "facility", "transit", "parking", "sport"} | CITY_POINTS.keys())
             if isinstance(geometry, Point):
                 geom = _metric_geometry(geometry, project).intersection(metric_clip)
             else:
@@ -1373,7 +1663,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 return
             if building_tree is not None and not point_model and not _subway_station(tags) and (
                     kind in {"green", "paved", "sport", "parking", "transit"}
-                    or (kind == "rail" and tags.get("railway") != "subway")):
+                    or kind in CITY_AREAS or (kind == "rail" and tags.get("railway") != "subway")):
                 nearby_buildings = building_tree.query(geom)
                 if len(nearby_buildings):
                     local_buildings = unary_union([building_geometries[index] for index in nearby_buildings])
@@ -1382,7 +1672,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                         return
             facility_type = (_facility_type(tags) if kind == "facility" else
                              _transit_type(tags) if kind == "transit" else kind if kind in {"parking", "sport"} else None)
-            facility_buffer = _facility_radius(facility_type) if point_model and facility_type else 0
+            facility_buffer = CITY_POINTS.get(kind, 0) if not facility_type else _facility_radius(facility_type)
             if point_model and not metric_clip.covers(geom.buffer(2.0 if kind == "tree" else facility_buffer)):
                 stats["boundary_points_omitted"] += 1
                 return
@@ -1395,6 +1685,10 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                     return
             if height == 0.15:
                 height = {"green": 0.04, "water": 0.06, "waterway": 0.06, "paved": 0.08, "road": 0.025, "rail": 0.16, "sport": 0.09, "parking": 0.10, "transit": 0.35}.get(kind, height)
+            if kind == "pier" and height == .15:
+                height = _positive(tags.get("min_height")) or .45
+            if kind == "barrier":
+                height += _positive(tags.get("height")) or BARRIERS[tags["barrier"]][1]
             if kind == "transit" and _subway_station(tags):
                 height = -0.45
             if point_model and kind == "sport":
@@ -1419,11 +1713,11 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 return
             polygonal_kind = kind in AREA_KINDS
             closed = len(way.nodes) >= 4 and way.nodes[0].ref == way.nodes[-1].ref
-            if polygonal_kind and closed:
+            if polygonal_kind and closed and not (kind == "pier" and tags.get("area") == "no"):
                 return
             if kind == "water" and tags.get("waterway"):
                 tags = {**tags, "natural": "", "waterway": "river"}
-            elif kind not in {"road", "rail", "waterway", "transit"}:
+            elif kind not in {"road", "rail", "waterway", "transit", "pier", "barrier", "tree_row"}:
                 return
             try:
                 geometry = from_wkb(factory.create_linestring(way))
@@ -1440,7 +1734,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                     bridge = (tags.get("bridge") not in (None, "no", "false", "0")
                               or tags.get("location") in {"overground", "elevated"}
                               or (_number(tags.get("layer")) is not None
-                                  and _number(tags.get("layer")) > 0))
+                                  and _number(tags.get("layer")) > 0
+                                  and tags.get("highway") not in PATH_HIGHWAYS))
                     road_records[source] = (refs, offsets, bridge)
             except (RuntimeError, ValueError, TypeError):
                 stats["geometry_assembly_failures"] += 1
@@ -1451,7 +1746,11 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                     and node.location.valid()):
                 subway_station_nodes[tags["wikidata"]] = (
                     tags.get("name"), Point(node.location.lon, node.location.lat))
-            if not node.location.valid() or _kind(tags) not in {"tree", "facility", "transit", "sport", "parking"}:
+            if node.location.valid() and _kind(tags) == "crossing" and _marked_crossing(tags):
+                point = _metric_geometry(Point(node.location.lon, node.location.lat), project)
+                if metric_clip.covers(point):
+                    crossing_nodes.append((point, f"node/{node.id}", tags))
+            if not node.location.valid() or _kind(tags) not in ({"tree", "facility", "transit", "sport", "parking"} | CITY_POINTS.keys()):
                 return
             try:
                 self._add(tags, Point(node.location.lon, node.location.lat), f"node/{node.id}")
@@ -1461,7 +1760,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
         def area(self, area):
             tags = dict(area.tags)
             kind = _kind(tags)
-            if kind not in AREA_KINDS:
+            if kind not in AREA_KINDS or (kind == "pier" and tags.get("area") == "no"):
                 return
             try:
                 is_relation = not area.from_way()
@@ -1486,24 +1785,44 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             except (RuntimeError, ValueError, TypeError):
                 stats["geometry_assembly_failures"] += 1
 
+    phase_started = time.perf_counter()
     Handler().apply_file(str(pbf_path), locations=True, idx="flex_mem")
+    stats["phase_osm_parse_seconds"] = round(time.perf_counter() - phase_started, 3)
+    phase_started = time.perf_counter()
     features = _scatter_green_trees(features, building_geometries, stats)
     features = _scatter_green_understory(features, building_geometries, stats, plant_pool)
-    # Carry bridge approaches over the complete OSM road-node graph.
+    stats["phase_vegetation_scatter_seconds"] = round(time.perf_counter() - phase_started, 3)
+    # Keep motor-road ramp estimates out of paths and vice versa. Walking
+    # approaches use endpoint continuations rather than flooding a junction.
     road_graph = defaultdict(list)
     bridge_nodes = {}
+    motor_bridge_nodes = {}
     bridge_features = {}
     road_features = {}
+    path_ends = defaultdict(list)
+    path_bridge_ends = defaultdict(list)
+    path_bridge_refs = set()
     for index, feature in enumerate(features):
         kind, geometry, height, source, facility_type, tags, centerline, _ = feature
         if kind != "road" or source not in road_records:
             continue
         refs, offsets, bridge = road_records[source]
+        pedestrian = tags.get("highway") in PATH_HIGHWAYS
         if bridge:
             deck = height + (0.28 if height > 1 else 0.12)
             bridge_features[index] = (refs, offsets, deck)
-            for ref, offset in zip(refs, offsets):
+            for ref in refs:
                 bridge_nodes[ref] = max(bridge_nodes.get(ref, 0.0), deck)
+                if not pedestrian:
+                    motor_bridge_nodes[ref] = max(motor_bridge_nodes.get(ref, 0.0), deck)
+            if pedestrian:
+                path_bridge_refs.update(refs)
+                for end, ref in enumerate((refs[0], refs[-1])):
+                    path_bridge_ends[ref].append((index, end))
+        elif pedestrian:
+            if refs[0] != refs[-1]:
+                for end, ref in enumerate((refs[0], refs[-1])):
+                    path_ends[ref].append((index, end, refs[-1] if end == 0 else refs[0]))
         else:
             road_features[index] = (refs, offsets)
             for start_ref, end_ref, start_offset, end_offset in zip(
@@ -1514,8 +1833,9 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 road_graph[start_ref].append((end_ref, length, index))
                 road_graph[end_ref].append((start_ref, length, index))
     ramps = defaultdict(list)
-    for origin, deck in bridge_nodes.items():
-        ramp_length = max(35.0, (deck - 0.145) * 25.0)
+    for origin in motor_bridge_nodes:
+        deck = bridge_nodes[origin]
+        ramp_length = max(35.0, (deck - ROAD_GROUND_TOP) * 25.0)
         distances = {origin: 0.0}
         targets = {}
         queue = [(0.0, origin)]
@@ -1527,7 +1847,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             for other, length, index in road_graph[ref]:
                 touched.add(index)
                 candidate = distance + length
-                if other in bridge_nodes and other != origin:
+                if other in motor_bridge_nodes and other != origin:
                     if candidate < ramp_length:
                         targets[other] = min(targets.get(other, math.inf), candidate)
                     continue
@@ -1544,11 +1864,14 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             reachable_offsets, node_distances = zip(*reachable)
             ramps[index].append((reachable_offsets, node_distances, deck,
                                  ramp_length, target_heights))
+    _add_path_approaches(features, road_records, path_ends, path_bridge_ends,
+                         path_bridge_refs, bridge_nodes, ramps)
     for index, contributions in ramps.items():
         feature = features[index]
         features[index] = (*feature[:7], {
             "line": feature[6],
-            "ends": {"ground": 0.145, "ramps": contributions},
+            "ends": {"ground": ROAD_GROUND_TOP, "ramps": contributions},
+            "path_approach": feature[5].get("highway") in PATH_HIGHWAYS,
         })
 
     bridge_transition_features = 0
@@ -1568,7 +1891,9 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             bridge_transition_features += 1
     stats["bridge_level_transition_features"] = bridge_transition_features
 
+    phase_started = time.perf_counter()
     junction_masks = _road_junction_masks(features, road_records)
+    stats["phase_bridge_and_junction_seconds"] = round(time.perf_counter() - phase_started, 3)
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
     if not features:
@@ -1578,6 +1903,53 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 "estimated_bridge_heights": stats["bridge_height_estimates"],
                 "plant_style": plant_style, "plant_types": list(plant_pool),
                 "grass_style": grass_style}
+
+    # Overlay crossing paint after road profiles are known. Keep the original
+    # pedestrian paths in the road layer. Exclude bridges and approach ramps.
+    street_roads = [f for f in features if f[0] == "road" and f[2] <= .15 and f[7] is None
+                    and f[5].get("bridge") in (None, "no", "false", "0")
+                    and f[5].get("highway") not in PATH_HIGHWAYS]
+    street_tree = STRtree([f[1] for f in street_roads])
+    crossing_axes = []
+    explicit = []
+    for f in features:
+        if f[0] != "road" or not any(f[5].get(k) == "crossing" for k in ("footway", "cycleway")):
+            continue
+        if f[2] <= .15 and f[7] is None and f[5].get("bridge") in (None, "no", "false", "0"):
+            clipped = f[6].intersection(metric_clip)
+            if not clipped.is_empty:
+                explicit.append(clipped)
+            if _marked_crossing(f[5]):
+                crossing_axes.append((f[6], f[3], f[5], f[1]))
+    explicit_tree = STRtree(explicit)
+    for point, source, tags in crossing_nodes:
+        if len(explicit_tree.query(point.buffer(1.5), predicate="intersects")):
+            continue
+        candidates = [street_roads[i] for i in street_tree.query(point, predicate="intersects")]
+        if not candidates:
+            continue
+        road = min(candidates, key=lambda f: (f[6].distance(point), f[3]))
+        axis = road[6]
+        d = axis.project(point)
+        a, b = axis.interpolate(max(0, d - 1)), axis.interpolate(min(axis.length, d + 1))
+        span = a.distance(b)
+        if span < .01:
+            continue
+        dx, dy = 30 * (b.y - a.y) / span, 30 * (a.x - b.x) / span
+        line = LineString([(point.x - dx, point.y - dy), (point.x + dx, point.y + dy)])
+        crossing_axes.append((line, source, tags, road[1]))
+    for line, source, tags, footprint in crossing_axes:
+        roads = [street_roads[i][1] for i in street_tree.query(line, predicate="intersects")]
+        if not roads:
+            continue
+        footprint = footprint.intersection(unary_union(roads)).intersection(metric_clip)
+        for part in get_parts(line.intersection(footprint)):
+            if part.geom_type != "LineString":
+                continue
+            stripes = _crossing_stripes(part, footprint)
+            if not stripes.is_empty:
+                features.append(("crossing", stripes, .158, source, None, tags, None, None))
+                stats["crossing"] += 1
 
     grouped = defaultdict(list)
     for feature_index, (kind, geometry, _height_value, _source, _facility_type_value, _tags, _centerline, _profile) in enumerate(features):
@@ -1594,6 +1966,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     category_children = defaultdict(list)
     metadata_features = []
     tile_number = 0
+    phase_started = time.perf_counter()
     for (kind, _cell_x, _cell_y), indexes in sorted(grouped.items()):
         vertices, triangles, vertex_colors, texture_ranges = [], [], [], []
         uv_overrides = []
@@ -1641,21 +2014,28 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                             plant_type = plant_pool[tree_seed % len(plant_pool)]
                     if instance_style == "billboard":
                         offsets = json.loads(tags["cluster_offsets"]) if is_understory else [(0.0, 0.0)]
+                        rock_cluster = is_understory and plant_type == "shrub" and tree_seed % 5 == 0
                         height = max(_append_plant_sprite(
                             vertices, triangles, x + dx, y + dy, vertex_colors, texture_ranges,
-                            uv_overrides, seed=(tree_seed + index) & 0xffffffff, plant_type=plant_type,
+                            uv_overrides, seed=(tree_seed + index) & 0xffffffff,
+                            plant_type="rock" if rock_cluster and index == 0 else plant_type,
                             season=tree_season, color_mode=tree_color)
                             for index, (dx, dy) in enumerate(offsets))
+                        if rock_cluster:
+                            stats["generated_rock_instances"] += 1
                     if instance_style == "mesh":
                         mesh_height = _append_tree(vertices, triangles, x, y, vertex_colors,
                                                    seed=tree_seed, tree_type=tree_type,
                                                    season=tree_season, color_mode=tree_color,
                                                    texture_ranges=texture_ranges)
                         height = max(height, mesh_height)
+                elif feature_kind in CITY_POINTS:
+                    height = _append_city_model(vertices, triangles, vertex_colors, feature_kind, x, y)
                 else:
                     height = _append_facility(vertices, triangles, x, y, facility_type, vertex_colors,
                                               sport_type=tags.get("sport"))
-                radius = 2.0 if feature_kind == "tree" else _facility_radius(facility_type)
+                radius = (2.0 if feature_kind == "tree" else CITY_POINTS[feature_kind]
+                          if feature_kind in CITY_POINTS else _facility_radius(facility_type))
                 if feature_kind == "tree" and instance_style == "billboard":
                     sprite_radius = {"tree": 2.53, "shrub": 1.27, "flowers": .61}[plant_type]
                     radius = sprite_radius + (2.2 if is_understory else 0.0)
@@ -1667,6 +2047,29 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                                           vertex_colors, profile, junction_masks.get(feature_index))
                 elif feature_kind == "rail":
                     height = _append_rail(vertices, triangles, centerline, geometry, height, tags, vertex_colors)
+                elif feature_kind == "tree_row":
+                    start_vertex = len(vertices)
+                    for line in get_parts(centerline.intersection(geometry)):
+                        if line.geom_type != "LineString" or line.length < .6:
+                            continue
+                        count = max(1, math.ceil(line.length / 7))
+                        for index in range(count):
+                            at = line.interpolate(line.length * (index + .5) / count)
+                            footprint = at.buffer(1.4)
+                            if not metric_clip.covers(footprint) or (building_tree is not None and
+                                    len(building_tree.query(footprint, predicate="intersects"))):
+                                continue
+                            rng = np.random.default_rng(zlib.crc32(f"{source}/{index}".encode()))
+                            _append_cylinder(vertices, triangles, at.x, at.y, .11, 2.4, 6)
+                            vertex_colors.extend([(.35, .25, .17)] * 14)
+                            _append_tree_crown(vertices, triangles, at.x, at.y, 1.3, 1.25,
+                                               ((1.8, 0), (2.45, .9), (3.15, 1), (4.4, 0)),
+                                               COLORS["tree_row"], vertex_colors, rng, segments=8)
+                    if len(vertices) == start_vertex:
+                        continue
+                    height = 4.4
+                elif feature_kind in CITY_AREAS:
+                    height = _append_city_area(vertices, triangles, vertex_colors, feature_kind, geometry)
                 elif feature_kind == "sport":
                     _append_sport(vertices, triangles, geometry, height, vertex_colors)
                 elif feature_kind == "parking":
@@ -1696,24 +2099,49 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                             start = len(vertices)
                             _append_polygon(vertices, triangles, marking, height + 0.015)
                             vertex_colors.extend([(0.93, 0.93, 0.86)] * (len(vertices) - start))
+                elif feature_kind == "pier":
+                    _append_solid(vertices, triangles, geometry, height - .22, height,
+                                  vertex_colors, COLORS["pier"])
+                elif feature_kind == "barrier":
+                    subtype = tags["barrier"]
+                    thickness = _positive(tags.get("height")) or BARRIERS[subtype][1]
+                    bottom = height - thickness
+                    color = BARRIERS[subtype][2]
+                    if subtype == "fence":
+                        rail_size = min(.08, thickness * .1)
+                        for top in (bottom + thickness * .25, height):
+                            _append_solid(vertices, triangles, geometry, top - rail_size, top,
+                                          vertex_colors, color)
+                        for line in get_parts(centerline.intersection(geometry)):
+                            if line.geom_type != "LineString" or line.length <= 0:
+                                continue
+                            count = max(1, math.ceil(line.length / 2.5))
+                            for index in range(count + 1):
+                                point = line.interpolate(line.length * index / count)
+                                post = geometry.intersection(point.buffer(.105, quad_segs=2))
+                                _append_solid(vertices, triangles, post, bottom, height, vertex_colors, color)
+                    else:
+                        _append_solid(vertices, triangles, geometry, bottom, height, vertex_colors, color)
                 elif feature_kind == "transit":
                     _append_solid(vertices, triangles, geometry, max(0.05, height - 0.3), height,
                                   vertex_colors, COLORS["transit"])
                 elif isinstance(geometry, (Polygon, MultiPolygon)):
                     texture_kind = feature_kind if feature_kind in {"green", "water", "waterway"} else None
-                    if texture_kind == "green" and grass_style == "natural":
-                        texture_kind = "green_natural"
+                    if texture_kind == "green":
+                        texture_kind = grass_texture_kind(grass_style)
                     _append_polygon(vertices, triangles, geometry, height, vertex_colors, texture_kind, texture_ranges)
             vertex_colors.extend([COLORS[kind]] * (len(vertices) - len(vertex_colors)))
             metadata_geom = _metric_geometry(rendered_geometry, inverse)
             source_type, source_id = source.split("/", 1)
             properties = {"source": source, "source_type": source_type,
                           "source_id": source_id, "category": feature_kind,
-                          **{key: tags[key] for key in ("name", "ref", "railway", "sport", "parking", "bridge", "layer", "gauge", "highway", "lanes", "width", "surface", "oneway", "maxspeed") if key in tags},
+                          **{key: tags[key] for key in ("name", "ref", "railway", "sport", "parking", "bridge", "layer", "gauge", "highway", "lanes", "width", "surface", "oneway", "maxspeed", "man_made", "barrier", "area:highway", "leisure", "amenity", "natural", "landuse", "capacity", "crossing", "crossing:markings", "footway", "cycleway") if key in tags},
                           **({"geometry_estimated": True} if feature_kind == "sport" and source.startswith("node/") else {}),
                           **({"geometry_estimated": True, "tree_source": "park_scatter"} if source.startswith("generated_tree/") else {}),
                           **({"facility_type": facility_type} if facility_type else {}),
                           "height_m": float(height)}
+            if feature_kind in CITY_LAYERS or feature_kind in STREET_LAYERS:
+                properties["model_estimated"] = True
             if feature_kind == "green":
                 properties["grass_style"] = grass_style
             if feature_kind == "tree":
@@ -1722,7 +2150,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                 else:
                     properties.update(tree_type=plant_type, tree_type_name=PLANT_TYPES[plant_type])
                 if source.startswith("generated_understory/"):
-                    properties.update(plant_cluster=True, cluster_size=len(offsets), geometry_estimated=True)
+                    properties.update(plant_cluster=True, cluster_size=len(offsets), geometry_estimated=True,
+                                      rock_instances=int(rock_cluster))
                 properties.update(plant_style=instance_style, plant_styles=[instance_style],
                                   selected_plant_styles=list(plant_styles),
                                   plant_type=plant_type, plant_types=list(plant_pool),
@@ -1781,6 +2210,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
         category_children[kind].append(child)
         tile_number += 1
 
+    stats["phase_tile_mesh_seconds"] = round(time.perf_counter() - phase_started, 3)
     root_region = [min(child["boundingVolume"]["region"][i] for child in children)
                    if i in {0, 1, 4} else max(child["boundingVolume"]["region"][i] for child in children)
                    for i in range(6)]

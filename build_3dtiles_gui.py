@@ -392,11 +392,10 @@ class App:
 
     def _load_config(self, path=None):
         self._ensure_config_unlocked()
-        source = self.config_path if path is None else os.fspath(path)
+        source = os.path.abspath(os.fspath(self.config_path if path is None else path))
         with open(source, encoding="utf-8-sig") as stream:
             config = self._validate_config(json.load(stream))
-        if os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(self.config_path)):
-            self._write_config(self.config_path, config)
+        self.config_path = source
         return self._restore_config(config)
 
     def _save_config_dialog(self):
@@ -409,6 +408,7 @@ class App:
         if path:
             try:
                 self._save_config(path)
+                self.config_path = os.path.abspath(path)
                 self.status_var.set(f"已保存配置：{path}")
             except (OSError, ValueError, TypeError) as exc:
                 messagebox.showerror("保存配置失败", str(exc), parent=self.root)

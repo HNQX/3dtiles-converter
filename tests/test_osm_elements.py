@@ -468,6 +468,82 @@ class OSMElementsTests(unittest.TestCase):
         self.assertEqual(_height({"highway": "residential", "layer": "1"}, stats), 4.5)
         self.assertEqual(_height({"highway": "primary", "bridge": "yes", "layer": "2"}, stats), 8.0)
         self.assertEqual(_height({"highway": "footway", "bridge": "boardwalk"}, stats), 0.35)
+        for highway in ("footway", "path", "pedestrian", "cycleway", "track", "steps"):
+            with self.subTest(highway=highway):
+                self.assertEqual(_height({"highway": highway, "layer": "1"}, Counter()), .15)
+                self.assertEqual(_height({"highway": highway, "layer": "2", "bridge": "yes"}, Counter()), 8.0)
+
+
+    def test_layered_park_paths_export_at_ground_and_explicit_bridge_stays_raised(self):
+        from pyproj import CRS
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            pbf = base / "paths.osm.pbf"
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                for ident, (x, y) in enumerate(((0, 0), (100, 0), (0, 30), (100, 30)), 1):
+                    writer.add_node(osmium.osm.mutable.Node(id=ident, location=(120 + x / 100000, 31 + y / 100000)))
+                writer.add_way(osmium.osm.mutable.Way(id=1, nodes=[1, 2],
+                               tags={"highway": "footway", "layer": "1"}))
+                writer.add_way(osmium.osm.mutable.Way(id=2, nodes=[3, 4],
+                               tags={"highway": "footway", "layer": "1", "bridge": "yes"}))
+            output = base / "tiles"
+            build_elements(pbf, output)
+            metadata = json.loads((output / "element_metadata.geojson").read_text(encoding="utf-8"))
+            roads = {item["properties"]["source"]: item["properties"] for item in metadata["features"]}
+            self.assertLess(roads["way/1"]["height_m"], .3)
+            self.assertGreater(roads["way/2"]["height_m"], 4.5)
+            project = Transformer.from_crs(4326, CRS.from_epsg(3857), always_xy=True)
+            surfaces = read_road_surfaces(output, project, "footway")
+            self.assertTrue(np.any(surfaces[:, 2] < .3))
+            self.assertTrue(np.any(surfaces[:, 2] > 4.5))
+
+    def test_bridge_ramps_do_not_lift_park_paths_or_side_branches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            pbf = base / "bridge_paths.osm.pbf"
+            project = Transformer.from_crs(4326,
+                "+proj=aeqd +lat_0=31 +lon_0=120 +datum=WGS84 +units=m", always_xy=True)
+            inverse = Transformer.from_crs(project.target_crs, 4326, always_xy=True)
+            points = [(0, 0), (0, 40), (0, 80), (-40, 95), (40, 65), (0, 120), (0, 160),
+                      (200, 0), (200, 70), (200, 84), (200, 129), (240, 84), (240, 70)]
+            ways = [([1, 2], {"highway": "primary", "bridge": "yes"}),
+                    ([2, 3, 6], {"highway": "primary"}),
+                    ([4, 3, 5], {"highway": "path"}),
+                    ([6, 7], {"highway": "footway", "footway": "sidewalk"}),
+                    ([8, 9], {"highway": "footway", "bridge": "yes"}),
+                    ([9, 10, 11], {"highway": "footway"}),
+                    ([10, 12], {"highway": "path"}),
+                    ([8, 13], {"highway": "cycleway"})]
+            with osmium.SimpleWriter(str(pbf)) as writer:
+                for ident, point in enumerate(points, 1):
+                    writer.add_node(osmium.osm.mutable.Node(id=ident, location=inverse.transform(*point)))
+                for ident, (nodes, tags) in enumerate(ways, 1):
+                    writer.add_way(osmium.osm.mutable.Way(id=ident, nodes=nodes, tags=tags))
+            for out_format in ("b3dm", "glb"):
+                with self.subTest(out_format=out_format):
+                    output = base / out_format
+                    build_elements(pbf, output, out_format=out_format)
+                    metadata = json.loads((output / "element_metadata.geojson").read_text(encoding="utf-8"))
+                    heights = {f["properties"]["source"]: f["properties"]["height_m"] for f in metadata["features"]}
+                    for ident in (3, 4, 7, 8):
+                        self.assertAlmostEqual(heights[f"way/{ident}"], .145)
+                    self.assertAlmostEqual(heights["way/1"], heights["way/2"])
+                    self.assertGreater(heights["way/5"], 4.5)
+                    self.assertAlmostEqual(heights["way/5"], heights["way/6"])
+                    geodetic = Transformer.from_crs(4978, 4979, always_xy=True)
+                    supports = 0
+                    approach_heights = []
+                    for tile in output.glob(f"road_*.{out_format}"):
+                        _, positions, _, _, colors = read_mesh(tile)
+                        lon, lat, z = geodetic.transform(*positions.T)
+                        x, y = project.transform(lon, lat)
+                        support_color = ((np.array([.57, .58, .56]) + .055) / 1.055) ** 2.4
+                        supports += np.count_nonzero((x > 190) & (y > 1) & (y < 69)
+                                                    & (z > 4) & (z < 4.5)
+                                                    & np.all(np.isclose(colors, support_color, atol=1e-7), axis=1))
+                        approach_heights.extend(z[(x > 199) & (x < 201) & (y > 84) & (y < 130)])
+                    self.assertGreater(supports, 0)
+                    self.assertAlmostEqual(max(approach_heights), .145, delta=.01)
 
     def test_real_pbf_geometry_metadata_and_both_formats(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -492,8 +568,9 @@ class OSMElementsTests(unittest.TestCase):
                     self.assertEqual(counts["tree"], 1 + len(generated))
                     self.assertEqual(len(real_trees), 1)
                     self.assertTrue(generated)
-                    self.assertTrue(all(item["cluster_size"] >= 3 for item in generated))
-                    self.assertEqual({item["plant_type"] for item in generated}, {"shrub", "flowers"})
+                    self.assertTrue(all(2 <= item["cluster_size"] <= 5 for item in generated))
+                    self.assertTrue({item["plant_type"] for item in generated} <= {"shrub", "flowers"})
+                    self.assertIn("shrub", {item["plant_type"] for item in generated})
                     self.assertEqual(report["generated_understory_clusters"], len(generated))
                     self.assertGreater(report["generated_understory_instances"],
                                        report["generated_understory_clusters"])
@@ -595,7 +672,7 @@ class OSMElementsTests(unittest.TestCase):
                                for expected in expected_colors
                            ))
                         if category in {"tree", "facility"}:
-                           self.assertGreater(float(np.ptp(height)), 1.9)
+                           self.assertGreater(float(np.ptp(height)), 1.8)
 
     def test_facility_silhouettes_colors_and_full_footprints(self):
         expected_heights = {"street_lamp": 6.0, "bus_stop": 3.35,

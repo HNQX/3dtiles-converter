@@ -4,15 +4,18 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import warnings
 import zlib
 
 import numpy as np
 import osmium
+from rasterio.errors import NotGeoreferencedWarning
+from rasterio.io import MemoryFile
 
 import osm_city_scene as scene
 from osm_scene_elements import _append_plant_sprite, _ground_texture
-from vegetation_textures import grass_texture, plant_texture, tinted_plant_texture
-from tree_preview import plant_preview_texture
+from vegetation_textures import grass_texture, plant_texture, tinted_plant_texture, tinted_texture
+from tree_preview import build_plant_preview_mesh, plant_preview_texture, project_preview_mesh
 
 
 def png_pixels(data):
@@ -66,25 +69,52 @@ class VegetationTextureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plant_texture("missing")
 
-    def test_preview_uses_exported_tints_and_alpha_cutoff(self):
-        for kind in ("tree", "shrub", "flowers"):
-            expected = []
-            for season in ("spring", "summer", "autumn"):
-                colors = []
-                _append_plant_sprite([], [], 0, 0, colors, [], [], seed=0,
-                                     plant_type=kind, season=season)
-                data = plant_preview_texture(kind, season)
-                self.assertEqual(data, tinted_plant_texture(kind, tuple(colors[0])))
-                rgba = png_pixels(data)
-                original = png_pixels(plant_texture(kind))
-                self.assertTrue(np.array_equal(rgba[:, :, 3] == 255, original[:, :, 3] >= .45 * 255))
-                self.assertEqual(set(np.unique(rgba[:, :, 3])), {0, 255})
-                if kind == "flowers":
-                    self.assertTrue(np.array_equal(rgba[:, :, :3], original[:, :, :3]))
-                else:
-                    self.assertTrue(np.all(rgba[:, :, :3] <= original[:, :, :3]))
-                expected.append(data)
-            self.assertEqual(len(set(expected)), 1 if kind == "flowers" else 3)
+    def test_preview_uses_production_geometry_and_tree_alpha(self):
+        expected = []
+        for season in ("spring", "summer", "autumn"):
+            vertices, triangles, colors = build_plant_preview_mesh("tree", season)
+            data = plant_preview_texture("tree", season)
+            self.assertEqual(data, tinted_texture(_ground_texture("plant_tree"), tuple(colors[0])))
+            rgba = png_pixels(data)
+            original = png_pixels(_ground_texture("plant_tree"))
+            self.assertTrue(np.array_equal(rgba[:, :, 3] == 255, original[:, :, 3] >= .35 * 255))
+            self.assertEqual(set(np.unique(rgba[:, :, 3])), {0, 255})
+            expected.append(data)
+        self.assertEqual(len(set(expected)), 3)
+        for kind in ("shrub", "flowers", "rock"):
+            vertices, triangles, colors = [], [], []
+            _append_plant_sprite(vertices, triangles, 0, 0, colors, [], [], seed=0,
+                                 plant_type=kind)
+            preview = build_plant_preview_mesh(kind)
+            for actual, expected in zip(preview, (vertices, triangles, colors)):
+                self.assertTrue(np.array_equal(actual, expected))
+            self.assertTrue(project_preview_mesh(*preview, 420, 400))
+            texture_kind = "rock_surface" if kind == "rock" else "foliage"
+            self.assertEqual(plant_preview_texture(kind), _ground_texture(texture_kind))
+
+    def test_understory_is_sparse_deterministic_and_clear_of_paths(self):
+        from collections import Counter
+        from shapely.geometry import box, Point
+        from osm_scene_elements import _scatter_green_understory
+
+        lawn = box(0, 0, 240, 240)
+        path = box(115, 0, 125, 240)
+        features = [("green", lawn, .04, "way/lawn", None, {}, None, None),
+                    ("road", path, .025, "way/path", None, {"highway": "footway"}, None, None)]
+        stats = Counter()
+        first = _scatter_green_understory(list(features), [], stats, ("shrub", "flowers"))
+        second = _scatter_green_understory(list(features), [], Counter(), ("shrub", "flowers"))
+        self.assertEqual(first, second)
+        self.assertGreater(stats["generated_understory_clusters"], 10)
+        self.assertLess(stats["generated_understory_instances"], 550)
+        for feature in first[2:]:
+            kind = feature[5]["natural"]
+            offsets = json.loads(feature[5]["cluster_offsets"])
+            self.assertLessEqual(len(offsets), 3 if kind == "shrub" else 5)
+            for dx, dy in offsets:
+                footprint = Point(feature[1].x + dx, feature[1].y + dy).buffer(1.27 if kind == "shrub" else .61)
+                self.assertTrue(lawn.covers(footprint))
+                self.assertFalse(path.intersects(footprint))
 
     def test_natural_grass_seamless_mottled_and_deterministic(self):
         self.assertEqual(grass_texture(), grass_texture())
@@ -100,7 +130,7 @@ class VegetationTextureTests(unittest.TestCase):
 
     def test_cards_exact_uvs_season_tints_and_sizes(self):
         heights = []
-        for kind in ("tree", "shrub", "flowers"):
+        for kind in ("tree",):
             seasonal_colors = []
             for season in ("spring", "summer", "autumn"):
                 vertices, triangles, colors, ranges, overrides = [], [], [], [], []
@@ -117,10 +147,60 @@ class VegetationTextureTests(unittest.TestCase):
                     self.assertEqual([value[1] for value in uv], [1., 1., 0., 0.])
                     self.assertLess(vertices[start][2], vertices[start + 2][2])
                 seasonal_colors.append(colors[0])
-            self.assertEqual(len(set(seasonal_colors)), 1 if kind == "flowers" else 3)
+            self.assertEqual(len(set(seasonal_colors)), 3 if kind == "tree" else 1)
             heights.append(height)
-        self.assertGreater(heights[0], heights[1])
-        self.assertGreater(heights[1], heights[2])
+
+    def test_understory_closed_top_area_normals_and_face_budget(self):
+        from collections import Counter
+
+        for kind, radius in (("shrub", 1.27), ("flowers", .61), ("rock", 1.27)):
+            for seed in range(5):
+                vertices, triangles, colors, ranges, overrides = [], [], [], [], []
+                height = _append_plant_sprite(vertices, triangles, 10, 20, colors, ranges, overrides,
+                                              seed=seed, plant_type=kind)
+                points = np.asarray(vertices)
+                faces = points[np.asarray(triangles)]
+                normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
+                self.assertTrue(np.all(np.linalg.norm(normals, axis=1) > 1e-8))
+                self.assertGreater(np.sum(np.maximum(normals[:, 2], 0)) / 2, .15)
+                self.assertGreater(np.sum(np.einsum('ij,ij->i', faces[:, 0],
+                                                   np.cross(faces[:, 1], faces[:, 2]))) / 6, 0)
+                edges = Counter(tuple(sorted(edge)) for face in triangles
+                                for edge in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])))
+                self.assertEqual(set(edges.values()), {2})
+                self.assertLessEqual(len(triangles), 60)
+                self.assertEqual(len(vertices), len(colors))
+                self.assertAlmostEqual(height, points[:, 2].max())
+                self.assertLessEqual(np.linalg.norm(points[:, :2] - (10, 20), axis=1).max(), radius)
+                self.assertFalse(overrides)
+                self.assertEqual({entry[2] for entry in ranges},
+                                 {"rock_surface" if kind == "rock" else "foliage"})
+
+    def test_willow_texture_is_deterministic_and_distinct(self):
+        image = _ground_texture("foliage_willow")
+        _ground_texture.cache_clear()
+        self.assertEqual(image, _ground_texture("foliage_willow"))
+        self.assertNotEqual(image, _ground_texture("foliage"))
+        rgba = png_pixels(image)
+        self.assertEqual(rgba.shape, (128, 128, 4))
+        self.assertTrue(np.all(rgba[:, :, 3] == 255))
+        self.assertTrue(np.array_equal(rgba[:, :, 0], rgba[:, :, 1]))
+        self.assertGreater(float(rgba[:, :, 1].std()), 10)
+
+    def test_realistic_grass_color_detail_and_opacity(self):
+        image = _ground_texture("green_realistic")
+        self.assertLess(len(image), 3_000_000)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NotGeoreferencedWarning)
+            with MemoryFile(image) as buffer, buffer.open() as dataset:
+                rgba = dataset.read().transpose(1, 2, 0)
+        self.assertEqual(rgba.shape, (1024, 1024, 4))
+        self.assertTrue(np.all(rgba[:, :, 3] == 255))
+        mean = rgba[:, :, :3].mean(axis=(0, 1))
+        for value, lower, upper in zip(mean, (120, 130, 75), (140, 150, 95)):
+            self.assertGreater(value, lower)
+            self.assertLess(value, upper)
+        self.assertGreater(rgba[:, :, 1].std(), 15)
 
     def test_combined_style_exports_distinct_mesh_and_billboard_instances(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -219,27 +299,33 @@ class VegetationTextureTests(unittest.TestCase):
                     for primitive in document["meshes"][0]["primitives"]:
                         material = document["materials"][primitive["material"]]
                         observed.add(material["name"])
-                        self.assertEqual(material["alphaMode"], "MASK")
-                        self.assertEqual(material["alphaCutoff"], .45)
+                        tree_billboard = material["name"] == "plant_tree_surface"
+                        self.assertEqual(material.get("alphaMode", "OPAQUE"),
+                                         "MASK" if tree_billboard else "OPAQUE")
+                        self.assertNotIn("KHR_materials_unlit", material.get("extensions", {}))
+                        self.assertNotIn("emissiveFactor", material)
                         self.assertTrue(material["doubleSided"])
                         texture_index = material["pbrMetallicRoughness"]["baseColorTexture"]["index"]
                         texture = document["textures"][texture_index]
                         sampler = document["samplers"][texture["sampler"]]
-                        self.assertEqual((sampler["wrapS"], sampler["wrapT"]), (33071, 33071))
+                        wrap = 33071 if tree_billboard else 10497
+                        self.assertEqual((sampler["wrapS"], sampler["wrapT"]), (wrap, wrap))
                         view = document["bufferViews"][document["images"][texture["source"]]["bufferView"]]
                         offset = view.get("byteOffset", 0)
                         rgba = png_pixels(blob[offset:offset + view["byteLength"]])
-                        self.assertTrue(np.any(rgba[:, :, 3] == 0))
                         self.assertTrue(np.any(rgba[:, :, 3] == 255))
-                        uv = accessor(document, blob, primitive["attributes"]["TEXCOORD_0"])
-                        self.assertEqual(set(map(tuple, uv)), {(0., 0.), (0., 1.), (1., 0.), (1., 1.)})
                         indices = accessor(document, blob, primitive["indices"]).ravel()
+                        uv = accessor(document, blob, primitive["attributes"]["TEXCOORD_0"])[indices]
                         colors = accessor(document, blob, primitive["attributes"]["COLOR_0"])[indices]
-                        if material["name"] == "plant_flowers_surface":
-                            self.assertTrue(np.allclose(colors, 1))
-                        else:
+                        if tree_billboard:
+                            self.assertEqual(material["alphaCutoff"], .35)
+                            self.assertTrue(np.any(rgba[:, :, 3] == 0))
+                            self.assertEqual(set(map(tuple, uv)), {(0., 0.), (0., 1.), (1., 0.), (1., 1.)})
                             self.assertTrue(np.all(colors < 1))
-                self.assertEqual(observed, {"plant_tree_surface", "plant_shrub_surface", "plant_flowers_surface"})
+                        else:
+                            self.assertTrue(np.all(rgba[:, :, 3] == 255))
+                            self.assertGreater(len(np.unique(uv, axis=0)), 4)
+                self.assertEqual(observed, {"plant_tree_surface", "foliage_surface", "rock_surface_surface"})
                 natural_images = []
                 for path in elements.glob("green*." + output_format):
                     document, blob = gltf_data(path)
@@ -269,9 +355,10 @@ class VegetationTextureTests(unittest.TestCase):
                     document, _ = gltf_data(path)
                     for primitive in document["meshes"][0]["primitives"]:
                         material = document["materials"][primitive["material"]]
-                        self.assertEqual(material["alphaMode"], "MASK")
+                        self.assertEqual(material.get("alphaMode", "OPAQUE"),
+                                         "MASK" if material["name"] == "plant_tree_surface" else "OPAQUE")
                         simple_plant_materials.append(material["name"])
-                self.assertEqual(set(simple_plant_materials), {"plant_tree_surface", "plant_flowers_surface"})
+                self.assertEqual(set(simple_plant_materials), {"plant_tree_surface", "foliage_surface"})
                 simple_meshes = list(simple_elements.glob("green*." + output_format))
                 self.assertTrue(simple_meshes)
                 for path in simple_meshes:
@@ -285,6 +372,25 @@ class VegetationTextureTests(unittest.TestCase):
                         data = blob[offset:offset + view["byteLength"]]
                         self.assertEqual(data, _ground_texture("green"))
                         self.assertNotIn(data, natural_images)
+                realistic_output = root / (output_format + "_realistic")
+                scene.build(pbf, realistic_output, out_format=output_format,
+                            plant_style="billboard", plant_types=("flowers",),
+                            grass_style="realistic")
+                realistic_meshes = list((realistic_output / "elements").glob("green*." + output_format))
+                self.assertTrue(realistic_meshes)
+                for path in realistic_meshes:
+                    document, blob = gltf_data(path)
+                    materials = {material.get("name"): material for material in document["materials"]}
+                    material = materials["green_realistic_surface"]
+                    self.assertNotIn("KHR_materials_unlit", material.get("extensions", {}))
+                    self.assertNotIn("emissiveFactor", material)
+                    self.assertEqual(material.get("alphaMode", "OPAQUE"), "OPAQUE")
+                    self.assertNotIn("KHR_materials_unlit", document.get("extensionsUsed", []))
+                    for image in document["images"]:
+                        view = document["bufferViews"][image["bufferView"]]
+                        offset = view.get("byteOffset", 0)
+                        self.assertEqual(blob[offset:offset + view["byteLength"]],
+                                         _ground_texture("green_realistic"))
 
 
 if __name__ == "__main__":

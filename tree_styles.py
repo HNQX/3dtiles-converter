@@ -114,7 +114,15 @@ def resolve_plant_style(style="mesh"):
     styles = resolve_plant_styles(style)
     return "both" if len(styles) == 2 else styles[0]
 PLANT_TYPES = {"tree": "树木", "shrub": "灌木", "flowers": "花丛"}
-GRASS_STYLES = {"natural": "自然斑驳草地", "simple": "简洁草地"}
+GRASS_STYLES = {
+    "natural": "自然斑驳草地",
+    "spring": "春季鲜绿草地",
+    "dry": "干燥荒草纹理",
+    "dense": "深绿密草纹理",
+    "simple": "简洁草地",
+    "realistic": "真实摄影草地（Grass004）",
+}
+
 
 
 def _resolve_choice(value, choices, label):

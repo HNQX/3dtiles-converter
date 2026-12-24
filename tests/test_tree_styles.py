@@ -43,7 +43,8 @@ class TreeStyleTests(unittest.TestCase):
                 self.assertTrue(texture_ranges)
                 self.assertEqual(texture_ranges[0][0], 18)
                 self.assertEqual(texture_ranges[-1][1], len(vertices))
-                self.assertTrue(all(kind == "foliage" for _, _, kind in texture_ranges))
+                expected_texture = "foliage_willow" if style == "willow" else "foliage"
+                self.assertTrue(all(kind == expected_texture for _, _, kind in texture_ranges))
                 points = np.asarray(vertices)
                 indices = np.asarray(triangles)
                 self.assertTrue(np.isfinite(points).all())
@@ -58,6 +59,18 @@ class TreeStyleTests(unittest.TestCase):
             self.assertEqual(meshes[0], meshes[1])
             silhouettes.add((len(vertices), round(height, 3), round(np.ptp(points[:, 0]), 3)))
         self.assertEqual(len(silhouettes), len(TREE_STYLES))
+
+    def test_willow_hanging_foliage_is_slender(self):
+        vertices, triangles, colors, ranges = [], [], [], []
+        _append_tree(vertices, triangles, 0, 0, colors, seed=123,
+                     tree_type="willow", texture_ranges=ranges)
+        self.assertEqual(len(ranges), 17)
+        self.assertLessEqual(len(triangles), 750)
+        for start, end, _ in ranges[1:]:
+            points = np.asarray(vertices[start:end])
+            self.assertLess(max(np.ptp(points[:, :2], axis=0)), .24)
+            self.assertGreater(np.ptp(points[:, 2]), 1.5)
+            self.assertTrue(np.any(points[:, 2] > vertices[ranges[0][0]][2]))
 
     def test_foliage_png_is_deterministic_grayscale_with_leaf_contrast(self):
         image = _ground_texture("foliage")
@@ -92,11 +105,12 @@ class TreeStyleTests(unittest.TestCase):
             with osmium.SimpleWriter(str(pbf)) as writer:
                 writer.add_node(osmium.osm.mutable.Node(id=1, location=(120, 31),
                                                        tags={"natural": "tree"}))
-            for out_format in ("b3dm", "glb"):
-                with self.subTest(out_format=out_format):
+            for out_format, style, texture in (("b3dm", "willow", "foliage_willow"),
+                                               ("glb", "round", "foliage")):
+                with self.subTest(out_format=out_format, style=style):
                     output = root / out_format
                     build_elements(pbf, output, out_format=out_format,
-                                   tree_mode="custom", tree_types="round",
+                                   tree_mode="custom", tree_types=style,
                                    tree_season="autumn", tree_color="yellow")
                     path = next(output.glob("tree_*." + out_format))
                     data = path.read_bytes()
@@ -127,7 +141,7 @@ class TreeStyleTests(unittest.TestCase):
                         areas = np.linalg.norm(np.cross(positions[faces[:, 1]] - positions[faces[:, 0]],
                                                         positions[faces[:, 2]] - positions[faces[:, 0]]), axis=1)
                         self.assertTrue((areas > 1e-8).all())
-                        if material.get("name") == "foliage_surface":
+                        if material.get("name") == texture + "_surface":
                             self.assertTrue((faces >= 18).all())
                             uv = accessor(primitive["attributes"]["TEXCOORD_0"])
                             self.assertTrue(np.isfinite(uv).all())
@@ -140,7 +154,7 @@ class TreeStyleTests(unittest.TestCase):
                             image_id = document["textures"][texture_id]["source"]
                             view = document["bufferViews"][document["images"][image_id]["bufferView"]]
                             start = view.get("byteOffset", 0)
-                            self.assertEqual(blob[start:start + view["byteLength"]], _ground_texture("foliage"))
+                            self.assertEqual(blob[start:start + view["byteLength"]], _ground_texture(texture))
                         else:
                             self.assertTrue((faces < 18).all())
                             self.assertNotIn("TEXCOORD_0", primitive["attributes"])

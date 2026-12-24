@@ -57,6 +57,27 @@ class TaskConfigTests(unittest.TestCase):
         self.assertEqual(self.app.var_mode.get(), "osm_city_scene")
         self.assertEqual(self.app._values()["osm_plant_types"], "shrub,flowers")
 
+    def test_loading_project_config_switches_active_save_target(self):
+        project_a = self.config_path.parent / "A" / "config.json"
+        project_b = self.config_path.parent / "B" / "config.json"
+        project_a.parent.mkdir()
+        project_b.parent.mkdir()
+        self.app.vars["out"].set("project-A-output")
+        self.app._write_config(project_a, self.app._snapshot_config())
+        self.app.vars["out"].set("project-B-output")
+        self.app._write_config(project_b, self.app._snapshot_config())
+        project_a_before = project_a.read_bytes()
+
+        self.app._load_config(project_b)
+        self.assertEqual(self.app.config_path, str(project_b.resolve()))
+        self.assertEqual(self.app.vars["out"].get(), "project-B-output")
+        self.app.vars["out"].set("project-B-updated")
+        self.app._save_config()
+
+        self.assertEqual(project_a.read_bytes(), project_a_before)
+        self.assertEqual(json.loads(project_b.read_text(encoding="utf-8"))["vars"]["out"],
+                         "project-B-updated")
+
     def test_both_styles_save_restore_and_reach_cli(self):
         from task_spec import build_command
 
