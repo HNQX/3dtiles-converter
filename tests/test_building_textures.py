@@ -275,6 +275,7 @@ class BuildingTextureTests(unittest.TestCase):
                    (112, 38.0006), (112, 38)]
         hole = square(112.0001, 38.0001, 0.0001)
         detached = square(112.001, 38, 0.0002)
+        self.source = self.root / "ice_contours.shp"
         writer = shapefile.Writer(str(self.source))
         writer.field("Height", "N", decimal=3)
         writer.poly([concave, hole, detached])
@@ -556,6 +557,7 @@ class BuildingTextureTests(unittest.TestCase):
                         self.assertGreater(float((used @ up).max()), float((world[roof_indices] @ up).max()) + 0.05)
 
     def test_futuristic_detail_count_is_bounded_for_tall_buildings(self):
+        self.source = self.root / "tall_buildings.shp"
         writer = shapefile.Writer(str(self.source))
         writer.field("Height", "N", decimal=3)
         for index, height in enumerate((20.0, 96.0, 320.0)):
@@ -578,6 +580,7 @@ class BuildingTextureTests(unittest.TestCase):
         concave = [(112, 38), (112.0006, 38), (112.0006, 38.0002),
                    (112.0004, 38.0002), (112.0004, 38.0006),
                    (112, 38.0006), (112, 38)]
+        self.source = self.root / "edge_buildings.shp"
         writer = shapefile.Writer(str(self.source))
         writer.field("Height", "N", decimal=3)
         writer.poly([concave, square(112.0001, 38.0001, 0.0001), square(112.001, 38)])
@@ -599,6 +602,7 @@ class BuildingTextureTests(unittest.TestCase):
                                                                points[:, 2] - points[:, 0]), axis=1) > 1e-7).all())
 
     def test_futuristic_building_types_have_distinct_facade_tints(self):
+        self.source = self.root / "building_types.shp"
         writer = shapefile.Writer(str(self.source))
         writer.field("Height", "N", decimal=3)
         footprints = (
