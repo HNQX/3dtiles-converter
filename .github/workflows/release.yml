@@ -58,6 +58,12 @@ jobs:
           & "$env:GITHUB_WORKSPACE\python\python.exe" -m unittest tests.test_pbf_clip tests.test_pbf_clip_routing tests.test_osmium_tools -v
           if ($LASTEXITCODE -ne 0) { throw 'Portable Osmium tests failed' }
 
+      - name: Verify city scene generation
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\python\python.exe" -m unittest tests.test_building_textures tests.test_shp_city_scene tests.test_osm_elements tests.test_water_presets -q
+          if ($LASTEXITCODE -ne 0) { throw 'City scene tests failed' }
+
       - name: Pack
         shell: pwsh
         run: |
@@ -75,6 +81,7 @@ jobs:
           }
           foreach ($name in @(
             'osmium_tools.py', 'pbf_clip.py', 'tree_styles.py', 'tree_preview.py', 'vegetation_textures.py',
+            'shp_city_scene.py', 'shp_scene_elements.py',
             'assets/vegetation/grass004-natural-1k.png', 'assets/vegetation/flowers-natural.png',
             'assets/vegetation/shrub-natural.png', 'assets/vegetation/rock-natural.png', 'assets/vegetation/SOURCES.md'
           )) {

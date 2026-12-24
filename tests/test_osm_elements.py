@@ -613,10 +613,16 @@ class OSMElementsTests(unittest.TestCase):
                            self.assertGreaterEqual(len(geometry.exterior.coords), 5)
                     tileset = json.loads((output / "tileset.json").read_text())
                     root_region = tileset["root"]["boundingVolume"]["region"]
-                    for child in tileset["root"]["children"]:
+                    category_roots = tileset["root"]["children"]
+                    leaves = [tile for category_root in category_roots for tile in category_root["children"]]
+                    self.assertEqual(len(leaves), report["tiles"])
+                    for category_root in category_roots:
+                        self.assertTrue(all(tile["extras"]["category"] == category_root["extras"]["category"]
+                                            for tile in category_root["children"]))
+                    for child in leaves:
                         document, positions, normals, triangles, colors = read_mesh(output / child["content"]["uri"])
                         category = child["extras"]["category"]
-                        if category in {"green", "water", "waterway"}:
+                        if category == "green":
                             self.assertIn("images", document)
                             self.assertIn("textures", document)
                             textured = [primitive for primitive in document["meshes"][0]["primitives"]
@@ -630,6 +636,17 @@ class OSMElementsTests(unittest.TestCase):
                             image_view = document["bufferViews"][image["bufferView"]]
                             self.assertEqual(image["mimeType"], "image/png")
                             self.assertGreaterEqual(image_view["byteLength"], 64)
+                        elif category in {'water', 'waterway'}:
+                            self.assertNotIn('images', document)
+                            for primitive in document['meshes'][0]['primitives']:
+                                attrs = primitive['attributes']
+                                uv = document['accessors'][attrs['TEXCOORD_0']]
+                                water = document['accessors'][attrs['_WATER']]
+                                self.assertEqual((uv['type'], uv['count']), ('VEC2', len(positions)))
+                                self.assertEqual((water['type'], water['count']), ('VEC3', len(positions)))
+                                material = document['materials'][primitive['material']]
+                                self.assertTrue(material['name'].startswith('water_'))
+                                self.assertEqual(material.get('alphaMode', 'OPAQUE'), 'OPAQUE')
                         elif category == "tree":
                             self.assertIn("images", document)
                             self.assertIn("textures", document)

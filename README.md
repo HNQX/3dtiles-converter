@@ -3,8 +3,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/HNQX/3dtiles-converter)](https://github.com/HNQX/3dtiles-converter/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HNQX/3dtiles-converter/total)](https://github.com/HNQX/3dtiles-converter/releases)
 
-一套 Cesium 离线数据生产线：四个页签对应四条转换链路，桌面 GUI / Web 界面 / 命令行
-三套入口共用同一套参数与自检，Windows 便携包解压即用。
+一套 Cesium 离线数据生产线，提供桌面 GUI、Web 界面和命令行。各链路支持的入口不同；Windows 便携包解压即用。
 
 ## 功能一览
 
@@ -14,6 +13,33 @@
 | 2 | 倾斜摄影 OSGB | OSGB → 3D Tiles，逐瓦片锚点纠偏 | b3dm + tileset.json | 仅 Windows |
 | 3 | GCJ-02 影像纠偏 | 火星坐标影像 → 真实坐标 | WGS84 / Web 墨卡托 GeoTIFF | Windows / 源码运行 |
 | 4 | DEM 转 Cesium 地形 | DEM GeoTIFF → quantized-mesh 地形 | .terrain 金字塔 + layer.json / mbtiles | Windows / 源码运行 |
+
+| 5 | SHP 城市场景 | 多图层 SHP → 无 PBF 城市场景 | b3dm / glb + 总 tileset + 各图层 tileset | 桌面 GUI / 命令行 |
+
+### SHP 城市场景
+
+在桌面的 **SHP 城市场景** 页签批量添加 SHP，或扫描专门的解压数据目录。逐行确认用途（建筑、道路、轨道、水面、水系线、绿地、设施点），只生成启用的图层。建议在普通分类水面和 AI 解译水面中只启用一套；启用水面和水系线时，水系线仅补水面未覆盖的部分。保留 `.shp`、`.shx`、`.dbf`、`.prj`，若源数据提供 `.cpg` 也应保留。
+
+**范围留空默认保留每个图层自己的全量范围**，不会按建筑范围裁剪其他层。建筑可预先裁成小块。场景使用椭球面作为地表，不是 DEM 贴地；缺少实测宽度、车道数或桥面高程时，样式和桥梁层级只作示意。道路仅在端点近乎重合、方向相接且接续关系唯一时为桥梁推断接坡；引坡可跨多个相接的短路段，不把平面相交的不同层级道路相连，也不补源数据中缺失的线段。对有明确接触的同层机动车道路，分配重复路面并在平交路口截断标线；高架、匝道和环岛不参与此清理。
+
+```powershell
+python shp_city_scene.py --layer building '建筑小范围.shp' --layer road '全市路网.shp' --out 'output/scene'
+python -m http.server 8000 --directory 'output/scene'
+```
+
+白模建筑采用分面的墙面法线，保留清晰的墙角和屋顶轮廓。公园等适合布景的绿地复用 OSM 场景的树木、灌木、花丛和石头模型，按面积限量布置；这些是示意景观，并非真实树点普查。公交站和地铁出入口保留设施模型，并分别加蓝色和橙色的俯视识别标记；标记不是站点地面占地范围。
+
+SHP 和 OSM 的水面、绿地使用独立于道路细节的加载阈值，默认是原始阈值的 3 倍。OSM 的铺装、停车面和运动场也使用这个规则；OSM 树木等独立模型仍保留原阈值。启用水面时，先扣除重叠绿地再种植，保留水面孔洞内的陆地。大片水面的切块只在原水面范围内小幅重叠，减少瓦片接缝，不外扩岸线。
+
+SHP 和 OSM 的水面样式按数据中的水体类型匹配：浅水／泉水／未标深水的湖泊用清澈静水，池塘用圆形涟漪，溪流用方向性波纹和少量白沫，河道／水库／明确标为深水的区域用深蓝绿缓波；不明确的 `water` 用中性色，湿地不套水面材质。这是外观分类，不代表实测水深。可用 `water_style` 字段或标签明确覆盖为 `clear`、`ripple`、`stream`、`deep` 或 `neutral`。导出时只在水面网格写入 `_WATER` 属性；支持该属性的 Cesium 查看器用 Cesium 自带法线贴图做动态效果，其他查看器仍可显示不透明的静态底色。
+
+局部出图时建议指定 WGS84 范围（命令行 `--bbox 西,南,东,北`）。WGS84 建筑图层会先按 SHP 记录的外包框跳过范围外要素，再精确裁剪跨边界建筑；生成报告中 `bbox_rejected` 是跳过的建筑记录数，`parse_seconds` 和 `mesh_seconds` 分别记录读取裁剪和网格生成耗时。
+
+设施点 SHP 可在同一层用 `fclass` 区分 `hospital`、`school`、`library`、`museum`、`park`、`attraction`（不同颜色的点标志），未识别的类别保留通用标志；点标志不代表设施的实际建筑轮廓。
+
+默认基础网格边长为 256 米，建筑仍按基础网格处理。道路、轨道、水面、水系线、绿地、设施点默认把相邻 4×4 个基础网格的网格模型合写（默认约 1024 米），不简化几何；密集区域按顶点数和三角面数再分文件。GUI 默认启用；命令行可加 `--pack-cells 2` 使用 2×2，或 `--pack-cells 1` 关闭相邻网格合写。
+
+输出目录请选择新的或空的。通过本地 HTTP 打开 `index.html` 可独立开关图层，其他客户端可直接加载总 `tileset.json`。`scene_report.json` 记录源路径、基础网格、合写网格及输出数量。
 
 ### 1 建筑轮廓 SHP → 3D Tiles
 

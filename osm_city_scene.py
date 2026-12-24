@@ -23,8 +23,10 @@ from tree_styles import (TREE_COLOR_MODES, TREE_MODES, TREE_SEASONS,
                          resolve_tree_color, resolve_tree_season, resolve_tree_types,
                          resolve_plant_style, resolve_plant_types, resolve_grass_style,
                          PLANT_STYLES, PLANT_TYPES, GRASS_STYLES)
+from task_spec import CITY_BUILDING_STYLES
 from shp_tiles import build_features, _futuristic_morphology
-from osm_scene_elements import CITY_LAYERS, STREET_LAYERS, build_elements, is_underground, load_primary_ground_road_footprints
+from osm_scene_elements import (CITY_LAYERS, STREET_LAYERS, WATER_SURFACE_MATERIAL,
+                                build_elements, is_underground, load_primary_ground_road_footprints)
 
 
 def transform(function, geometry):
@@ -400,7 +402,8 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
                                 [p["height_m"] - p["base_height_m"] for p in props], str(output),
                                 tile_size=tile_size, out_format=out_format, building_style=building_style,
                                 workers=workers, base_heights=[p["base_height_m"] for p in props],
-                                feature_functions=[p["function"] for p in props], glass_alpha=0.82)
+                                feature_functions=[p["function"] for p in props],
+                                glass_alpha=0.82 if building_style in ("futuristic", "dark") else None)
         building_path = output / "buildings.tileset.json"
         (output / "tileset.json").rename(building_path)
         building_tileset = json.loads(building_path.read_text(encoding="utf-8"))
@@ -505,18 +508,22 @@ def _element_layers(output, element_root, element_result=None):
                  "transit": "轨道交通设施", "sport": "运动场地", "parking": "停车场"}
         for category, count in sorted(layer_map.items()):
             category_path = output / "elements" / f"{category}.tileset.json"
-            category_children = [child for child in element_root.get("children", [])
-                                 if child.get("extras", {}).get("category") == category]
-            if not category_children:
-                continue
-            category_path.write_text(json.dumps({
-                "asset": asset,
-                "geometricError": element_root.get("geometricError", 0),
-                "root": {**element_root, "children": category_children}
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            if not category_path.is_file():
+                # Compatibility with flat element tilesets that predate the
+                # category-specific traversal thresholds.
+                category_children = [child for child in element_root.get("children", [])
+                                     if child.get("extras", {}).get("category") == category]
+                if not category_children:
+                    continue
+                category_path.write_text(json.dumps({
+                    "asset": asset,
+                    "geometricError": element_root.get("geometricError", 0),
+                    "root": {**element_root, "children": category_children}
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
             layers.append({"id": category, "name": names.get(category, CITY_LAYERS.get(category, STREET_LAYERS.get(category, (category,)))[0]),
                            "uri": f"elements/{category_path.name}", "count": count,
-                           "metadata": "elements/element_metadata.geojson"})
+                           "metadata": "elements/element_metadata.geojson",
+                           **({"surface_material": WATER_SURFACE_MATERIAL} if category in {"water", "waterway"} else {})})
         return layers
     uri = "elements/tileset.json"
     return [{"id": "elements", "name": "城市要素", "uri": uri,
@@ -592,7 +599,7 @@ def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=Non
     if not math.isfinite(tile_size) or tile_size <= 0:
         raise ValueError("tile_size must be positive and finite")
     _resolve_workers(workers, 1, 0)
-    if out_format not in ("b3dm", "glb") or building_style not in ("white", "futuristic", "dark"):
+    if out_format not in ("b3dm", "glb") or building_style not in CITY_BUILDING_STYLES:
         raise ValueError("Unsupported output format or building style")
     output = Path(out_dir).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -656,7 +663,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--tile-size", type=float, default=256.0)
     parser.add_argument("--out-format", choices=("b3dm", "glb"), default="b3dm")
-    parser.add_argument("--building-style", default="futuristic", choices=("white", "futuristic", "dark"))
+    parser.add_argument("--building-style", default="futuristic", choices=tuple(CITY_BUILDING_STYLES))
     parser.add_argument("--tree-mode", choices=tuple(TREE_MODES), default="all")
     parser.add_argument("--tree-types")
     parser.add_argument("--tree-season", choices=tuple(TREE_SEASONS), default="summer")

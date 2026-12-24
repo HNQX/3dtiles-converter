@@ -6,7 +6,7 @@ import os
 from urllib.parse import quote
 
 
-def write_preview(out_dir, cesium_dir=None):
+def write_preview(out_dir, cesium_dir=None, *, title="OSM 城市场景预览"):
     """Return index.html, using CDN Cesium or a local Build/Cesium directory.
 
     Local resources are referenced relative to the output folder, so serve a
@@ -21,7 +21,9 @@ def write_preview(out_dir, cesium_dir=None):
             raise ValueError(f"Cesium directory must contain Cesium.js: {resources}")
         resource_url = quote(os.path.relpath(resources, output).replace(os.sep, "/"), safe="/:") + "/"
     output.mkdir(parents=True, exist_ok=True)
-    page = _PAGE.replace("__CESIUM_BASE_JSON__", json.dumps(resource_url))
+    page = _PAGE.replace("__PREVIEW_TITLE__", html.escape(title))
+    page = page.replace("__WATER_SHADER__", _WATER_SHADER)
+    page = page.replace("__CESIUM_BASE_JSON__", json.dumps(resource_url))
     page = page.replace("__CESIUM_BASE_HTML__", html.escape(resource_url, quote=True))
     layer_file = output / "scene_layers.json"
     layers = json.loads(layer_file.read_text(encoding="utf-8"))["layers"] if layer_file.exists() else []
@@ -34,12 +36,102 @@ def write_preview(out_dir, cesium_dir=None):
     return destination
 
 
+# Matches the water shader used by the Cesium map client. Keep the _WATER
+# vertex attribute and metric UV contract shared by both preview modes.
+_WATER_SHADER = r'''
+function createWaterSurfaceShader() {
+    return new Cesium.CustomShader({
+        uniforms: {
+            u_waterNormal: {
+                type: Cesium.UniformType.SAMPLER_2D,
+                value: new Cesium.TextureUniform({
+                    url: Cesium.buildModuleUrl('Assets/Textures/waterNormalsSmall.jpg'),
+                    repeat: true,
+                    minificationFilter: Cesium.TextureMinificationFilter.LINEAR_MIPMAP_LINEAR,
+                }),
+            },
+        },
+        fragmentShaderText: `
+float waterHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+vec2 waterRings(vec2 uv, float time) {
+    vec2 cell = floor(uv);
+    vec2 ripple = vec2(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 key = cell + vec2(float(x), float(y));
+            float seed = waterHash(key);
+            vec2 center = key + vec2(seed, waterHash(key + 21.7));
+            vec2 delta = uv - center;
+            float distanceToCenter = length(delta);
+            float age = fract(time * 0.24 + seed);
+            float wave = distanceToCenter - age * 0.74;
+            float envelope = (1.0 - smoothstep(0.0, 0.23, abs(wave))) * sin(age * 3.14159);
+            ripple += delta / max(0.001, distanceToCenter) * sin(wave * 65.0) * envelope;
+        }
+    }
+    return ripple;
+}
+
+void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
+    vec3 water = fsInput.attributes.water;
+    vec2 uv = fsInput.attributes.texCoord_0;
+    vec3 position = fsInput.attributes.positionEC;
+    float distanceToEye = length(position);
+    vec2 du = dFdx(uv);
+    vec2 dv = dFdy(uv);
+    vec3 dx = dFdx(position);
+    vec3 dy = dFdy(position);
+    float detail = (1.0 - smoothstep(220.0, 1000.0, distanceToEye)) *
+                   (1.0 - smoothstep(0.13, 0.65, max(length(du), length(dv))));
+    float time = czm_frameNumber / 60.0;
+    bool clear = water.x < 1.5;
+    bool ripple = water.x >= 1.5 && water.x < 2.5;
+    bool stream = water.x >= 2.5 && water.x < 3.5;
+    bool deep = water.x >= 3.5 && water.x < 4.5;
+    // The default drift moves the wave detail, not a modelled current.
+    vec2 drift = length(water.yz) > 0.5 ? water.yz : vec2(0.8, 0.35);
+    float speed = stream ? 0.19 : deep ? 0.031 : 0.014;
+    if (detail > 0.001) {
+        vec2 n1 = textureGrad(u_waterNormal, uv - drift * time * speed, du, dv).rg * 2.0 - 1.0;
+        vec2 n2 = textureGrad(u_waterNormal, vec2(-uv.y, uv.x) * 0.73 + vec2(time * 0.014, 0.39),
+                              vec2(-du.y, du.x) * 0.73, vec2(-dv.y, dv.x) * 0.73).rg * 2.0 - 1.0;
+        vec2 slope = (n1 * 0.68 + vec2(n2.y, -n2.x) * 0.32) * (clear ? 0.14 : stream ? 0.50 : 0.27);
+        if (ripple) slope += waterRings(uv * 2.1, time) * 0.18;
+
+        // UV metric derivatives establish the same east/north tangent frame
+        // across independently centred RTC tiles, without altering geometry.
+        vec3 N = normalize(material.normalEC);
+        float det = du.x * dv.y - du.y * dv.x;
+        if (abs(det) > 1e-10) {
+            vec3 T = normalize((dx * dv.y - dy * du.y) * sign(det));
+            vec3 B = normalize((dy * du.x - dx * dv.x) * sign(det));
+            N = normalize(N + (T * slope.x + B * slope.y) * detail);
+            material.normalEC = N;
+        }
+        float fresnel = pow(1.0 - clamp(dot(N, normalize(-position)), 0.0, 1.0), 4.0);
+        material.diffuse += vec3(0.032, 0.05, 0.064) * fresnel * detail;
+        if (stream) {
+            float foam = smoothstep(0.54, 0.73, n1.x * 0.7 + n2.y * 0.3) * detail;
+            material.diffuse = mix(material.diffuse, vec3(0.73, 0.83, 0.82), foam * 0.46);
+        }
+    }
+    material.roughness = mix(0.47, clear ? 0.21 : stream ? 0.30 : deep ? 0.25 : 0.29, detail);
+}
+`,
+    })
+}
+'''
+
+
 _PAGE = r'''<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OSM 城市场景预览</title>
+<title>__PREVIEW_TITLE__</title>
 <link rel="stylesheet" href="__CESIUM_BASE_HTML__Widgets/widgets.css">
 <style>
 html,body,#cesiumContainer{width:100%;height:100%;margin:0;overflow:hidden;font-family:Inter,"Source Sans 3",system-ui,sans-serif}
@@ -105,7 +197,18 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
         status.textContent = '正在加载 3D Tiles…';
         const layers = __LAYERS_JSON__;
         const summary = __SUMMARY_JSON__;
+        __WATER_SHADER__
+        const waterRoles = new Set(['water', 'waterway', 'water_area', 'water_line']);
+        function isWaterLayer(layer) {
+            return layer?.surface_material === 'cesium_water_normal_v1' ||
+                waterRoles.has(layer?.role || layer?.id);
+        }
+        let waterShader;
         const layerTilesets = [];
+        const updateWaterAnimation = () => {
+            viewer.scene.requestRenderMode = !layerTilesets.some(({layer, tileset}) =>
+                tileset.show && isWaterLayer(layer));
+        };
         const locateButtons = [];
         const loadStates = new Map();
         let metadataError = '';
@@ -133,6 +236,10 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
                 refreshLoading();
             });
             item.tileFailed.addEventListener(error => fail(`${layer?.name || id} · ${error.message || error}`));
+            if (isWaterLayer(layer)) {
+                waterShader ??= createWaterSurfaceShader();
+                item.customShader = waterShader;
+            }
             viewer.scene.primitives.add(item);
             layerTilesets.push({layer: layer || {id: id, name: id}, tileset: item});
             loadStates.set(id, 0);
@@ -157,8 +264,10 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
                     if (saved !== null) toggle.checked = saved === 'true';
                 } catch (error) { /* Storage is optional. */ }
                 item.show = toggle.checked;
+                updateWaterAnimation();
                 toggle.onchange = () => {
                     item.show = toggle.checked;
+                    updateWaterAnimation();
                     try { localStorage.setItem(key, String(toggle.checked)); } catch (error) { /* Storage is optional. */ }
                     viewer.scene.requestRender();
                 };
@@ -173,9 +282,16 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
                     await metadataReady;
                     const features = (metadataByLayer.get(layer.id) || []).filter(feature =>
                         !feature.properties?.category || feature.properties.category === layer.id);
-                    if (!features.length) { return; }
                     item.show = true;
+                    updateWaterAnimation();
                     toggle.checked = true;
+                    if (!features.length) {
+                        viewer.camera.viewBoundingSphere(item.boundingSphere,
+                            new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-35), 0));
+                        viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+                        viewer.scene.requestRender();
+                        return;
+                    }
                     const feature = features[featureIndex % features.length];
                     featureIndex += 1;
                     focusFeature(feature);
@@ -187,9 +303,10 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
             }));
         }
         window.sceneLayers = layerTilesets;
-        function view(pitch) {
+        function view(pitch, preferred = []) {
             const visibleTilesets = layerTilesets.filter(entry => entry.layer.id !== 'scene' && entry.tileset.show !== false);
-            const spheres = visibleTilesets.length ? visibleTilesets.map(entry => entry.tileset.boundingSphere) : [rootTileset.boundingSphere];
+            const targets = preferred.length ? preferred : visibleTilesets;
+            const spheres = targets.length ? targets.map(entry => entry.tileset.boundingSphere) : [rootTileset.boundingSphere];
             const bounds = Cesium.BoundingSphere.fromBoundingSpheres(spheres);
             viewer.camera.viewBoundingSphere(bounds,
                 new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(pitch), 0));
@@ -207,15 +324,17 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
             viewer.scene.requestRender();
         };
         document.getElementById('material').onchange = event => {
-            const buildingTileset = layerTilesets.find(entry => entry.layer.id === 'buildings')?.tileset || rootTileset;
-            buildingTileset.customShader = event.target.value === 'opaque' ? new Cesium.CustomShader({
-                translucencyMode: Cesium.CustomShaderTranslucencyMode.OPAQUE,
-                fragmentShaderText: 'void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) { material.alpha = 1.0; }'
-            }) : undefined;
+            const buildings = layerTilesets.filter(entry => entry.layer.id === 'buildings' || entry.layer.role === 'building');
+            for (const entry of buildings.length ? buildings : [{tileset: rootTileset}]) {
+                entry.tileset.customShader = event.target.value === 'opaque' ? new Cesium.CustomShader({
+                    translucencyMode: Cesium.CustomShaderTranslucencyMode.OPAQUE,
+                    fragmentShaderText: 'void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) { material.alpha = 1.0; }'
+                }) : undefined;
+            }
             viewer.scene.requestRender();
         };
         const metadataByLayer = new Map();
-        const metadataFiles = [...new Set(['building_metadata.geojson', ...layers.map(layer => layer.metadata).filter(Boolean)])];
+        const metadataFiles = [...new Set([...(layers.some(layer => layer.id === 'buildings') ? ['building_metadata.geojson'] : []), ...layers.map(layer => layer.metadata).filter(Boolean)])];
         const metadataReady = Promise.all(metadataFiles.map(async file => {
             try {
                 const response = await fetch(file);
@@ -318,7 +437,7 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
             document.getElementById('propertyText').textContent = properties && Object.keys(properties).length ?
                 JSON.stringify(properties, null, 2) : '此处没有可查询的场景要素属性。';
         }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
-        await view(-35);
+        view(-35, layerTilesets.filter(entry => entry.layer.role === 'building' && entry.tileset.show !== false));
         await metadataReady;
         locateButtons.forEach(button => { button.disabled = false; });
         refreshLoading();

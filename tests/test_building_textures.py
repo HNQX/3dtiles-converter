@@ -186,6 +186,48 @@ class BuildingTextureTests(unittest.TestCase):
                 self.assertNotIn("TEXCOORD_0", gltf["meshes"][0]["primitives"][0]["attributes"])
                 self.assertEqual(len(gltf["materials"]), 1)
 
+    def test_white_buildings_keep_hard_wall_and_roof_edges(self):
+        for fmt in ("glb", "b3dm"):
+            with self.subTest(fmt=fmt):
+                feature_count = 0
+                for gltf, binary, _ in self.build(fmt, "hard_edges_" + fmt, workers=1):
+                    primitive, = gltf["meshes"][0]["primitives"]
+                    attrs = primitive["attributes"]
+                    positions = accessor(gltf, binary, attrs["POSITION"])
+                    normals = accessor(gltf, binary, attrs["NORMAL"])
+                    ids = accessor(gltf, binary, attrs["_FEATURE_ID_0" if fmt == "glb" else "_BATCHID"]).ravel()
+                    triangles = accessor(gltf, binary, primitive["indices"]).reshape(-1, 3)
+                    np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1, atol=1e-6)
+                    self.assertTrue((ids[triangles] == ids[triangles[:, :1]]).all())
+
+                    for feature in np.unique(ids):
+                        feature_count += 1
+                        walls_and_roof = triangles[ids[triangles[:, 0]] == feature]
+                        self.assertEqual(len(walls_and_roof), 10)
+                        walls, roof = walls_and_roof[:8].reshape(4, 2, 3), walls_and_roof[8:]
+                        wall_vertices, roof_vertices = np.unique(walls), np.unique(roof)
+                        self.assertEqual(len(wall_vertices), 16)
+                        self.assertEqual(len(roof_vertices), 4)
+                        self.assertFalse(np.intersect1d(wall_vertices, roof_vertices).size)
+
+                        for i, wall in enumerate(walls):
+                            vertices = np.unique(wall)
+                            self.assertEqual(len(vertices), 4)
+                            np.testing.assert_array_equal(normals[vertices], np.broadcast_to(normals[vertices[0]], (4, 3)))
+                            nxt = walls[(i + 1) % 4]
+                            np.testing.assert_array_equal(positions[wall[0, 2]], positions[nxt[1, 2]])
+                            self.assertLess(abs(np.dot(normals[wall[0, 2]], normals[nxt[1, 2]])), 1e-4)
+                        for vertex in roof_vertices:
+                            top = wall_vertices[np.all(positions[wall_vertices] == positions[vertex], axis=1)]
+                            self.assertEqual(len(top), 2)
+                            np.testing.assert_allclose(normals[top] @ normals[vertex], 0, atol=1e-4)
+
+                        points = positions[walls_and_roof]
+                        outward = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])
+                        outward /= np.linalg.norm(outward, axis=1, keepdims=True)
+                        self.assertTrue(((normals[walls_and_roof] * outward[:, None, :]).sum(axis=2) > 0.9999).all())
+                self.assertEqual(feature_count, 2)
+
     def test_variation_is_stable_across_filtered_builds(self):
         def feature_colors(contents):
             result = []

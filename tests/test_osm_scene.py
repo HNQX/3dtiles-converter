@@ -334,6 +334,8 @@ class OsmSceneTests(unittest.TestCase):
         self.assertIn("EllipsoidTerrainProvider", page)
         self.assertIn("baseLayer: false", page)
         self.assertIn("CustomShaderTranslucencyMode.OPAQUE", page)
+        self.assertIn("Assets/Textures/waterNormalsSmall.jpg", page)
+        self.assertIn("fsInput.attributes.water", page)
         with self.assertRaises(ValueError):
             write_preview(self.root / "invalid", self.root / "missing")
         self.assertFalse((self.root / "invalid").exists())

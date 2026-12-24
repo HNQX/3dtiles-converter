@@ -105,6 +105,38 @@ def _polygonal(geometry):
     return unary_union(parts) if parts else GeometryCollection()
 
 
+def subtract_area_mask(geometry, masks, index):
+    """Subtract area coverage without filling holes or changing edge-only contacts."""
+    if index is None:
+        return geometry
+    candidates = index.query(geometry, predicate="intersects")
+    overlaps = [masks[i] for i in candidates if not geometry.touches(masks[i])]
+    if not overlaps:
+        return geometry
+    mask = overlaps[0] if len(overlaps) == 1 else unary_union(overlaps)
+    return _polygonal(geometry.difference(mask))
+
+
+def _mask_osm_green_water(features, stats):
+    water = [feature[1] for feature in features if feature[0] == "water"]
+    if not water:
+        return features
+    index = STRtree(water)
+    kept = []
+    for kind, geom, *rest in features:
+        if kind == "green":
+            land = subtract_area_mask(geom, water, index)
+            if land is not geom:
+                stats["green_water_masked"] += 1
+                if land.is_empty:
+                    stats["green_water_fully_covered"] += 1
+                    stats["green"] -= 1
+                    continue
+                geom = land
+        kept.append((kind, geom, *rest))
+    return kept
+
+
 def _facility_type(tags):
     if tags.get("highway") == "street_lamp" or tags.get("barrier") == "street_lamp":
         return "street_lamp"
@@ -166,6 +198,8 @@ def _kind(tags):
         return "road"
     if tags.get("natural") == "tree":
         return "tree"
+    if tags.get('_water_line'):
+        return 'waterway'
     if tags.get("natural") == "water" or tags.get("waterway") in {"riverbank", "dock", "canal"} or tags.get("landuse") == "reservoir":
         return "water"
     if tags.get("waterway"):
@@ -341,6 +375,50 @@ def grass_texture_kind(style="natural"):
     return "green_realistic" if style == "realistic" else ("green" if style == "simple" else f"green_{style}")
 
 
+# Water preset IDs are carried in the glTF _WATER attribute (0 is not water).
+WATER_SURFACE_MATERIAL = 'cesium_water_normal_v1'
+WATER_PRESETS = {
+    'water_clear': (1, (.22, .47, .50)), 'water_ripple': (2, (.12, .29, .36)),
+    'water_stream': (3, (.085, .24, .21)), 'water_deep': (4, (.035, .12, .15)),
+    'water_neutral': (5, (.075, .21, .23)),
+}
+
+
+def water_texture_kind(tags, style=''):
+    """Match explicit water classes; never infer measured depth or current."""
+    def norm(value):
+        return str(value or '').strip().lower().replace(' ', '_')
+
+    named = norm(tags.get('water_style'))
+    if named in {'clear', 'ripple', 'stream', 'deep', 'neutral'}:
+        return 'water_' + named
+    if named in {'water_' + key for key in ('clear', 'ripple', 'stream', 'deep', 'neutral')}:
+        return named
+    kind = next((value for key in ('water', 'waterway', 'landuse')
+                 if (value := norm(tags.get(key))) not in {'', 'water', 'waterway'}), norm(style))
+    if kind in {'stream', 'brook', 'creek', 'tidal_channel', '溪流', '小溪', '溪'}:
+        return 'water_stream'
+    if kind in {'pond', '池塘', '水塘', '鱼塘', 'fishpond'}:
+        return 'water_ripple'
+    if kind in {'shallow', 'shallow_water', 'spring', 'lake', '湖泊', '浅水', '浅水区'}:
+        return 'water_clear'
+    if kind in {'deep', 'deep_water', 'river', 'riverbank', 'reservoir', '深水', '深水区',
+                '河流', '河道', '江河', '水库'}:
+        return 'water_deep'
+    return 'water_neutral'  # Generic water, canals, drains and unclassified lines.
+
+
+def water_texture_spec(kind, axis=None):
+    """Optionally carry a source-directed, projected flow vector with a water range."""
+    if kind not in {'water_stream', 'water_deep'} or axis is None or axis.geom_type != 'LineString':
+        return kind
+    a, b = axis.coords[0], axis.coords[-1]
+    distance = math.hypot(b[0] - a[0], b[1] - a[1])
+    if distance <= 1e-6:
+        return kind
+    return (kind, (b[0] - a[0]) / distance, (b[1] - a[1]) / distance)
+
+
 @lru_cache(maxsize=None)
 def _ground_texture(kind):
     """Return an embedded vegetation surface for grass, water, or foliage."""
@@ -473,8 +551,16 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
         primitive["attributes"]["COLOR_0"] = accessor
     blob.extend(color_data)
     texture_materials = {}
-    for texture_kind in dict.fromkeys(item[2] for item in texture_ranges):
-        normalized_kind = "water" if texture_kind == "waterway" else texture_kind
+    for normalized_kind in dict.fromkeys(item[2][0] if isinstance(item[2], tuple) else item[2]
+                                        for item in texture_ranges):
+        if normalized_kind in WATER_PRESETS:
+            texture_materials[normalized_kind] = len(document['materials'])
+            _, base = WATER_PRESETS[normalized_kind]
+            document['materials'].append({'name': normalized_kind + '_surface', 'doubleSided': True,
+                'extras': {'surface_material': WATER_SURFACE_MATERIAL},
+                'pbrMetallicRoughness': {'baseColorFactor': [*base, 1.0], 'metallicFactor': 0,
+                                         'roughnessFactor': .34}})
+            continue
         image = _ground_texture(normalized_kind)
         blob.extend(b"\0" * (-len(blob) % 4))
         image_view = len(document["bufferViews"])
@@ -490,7 +576,7 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
         document["images"].append({"bufferView": image_view, "mimeType": "image/png"})
         texture_id = len(document.setdefault("textures", []))
         document["textures"].append({"sampler": sampler_id, "source": image_id})
-        texture_materials[texture_kind] = len(document["materials"])
+        texture_materials[normalized_kind] = len(document["materials"])
         matte = sprite or normalized_kind in {"green", "foliage", "foliage_willow"} or normalized_kind.startswith("green_")
         document["materials"].append({
             "name": normalized_kind + "_surface",
@@ -515,8 +601,24 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
     for style, color in enumerate(palette):
         styles[np.all(np.isclose(srgb, color, atol=1e-7), axis=1)] = style
     vertex_texture_materials = np.full(len(colors), -1, dtype=int)
-    for start, end, texture_kind in texture_ranges:
-        vertex_texture_materials[start:end] = texture_materials[texture_kind]
+    water_data = None
+    water_materials = {texture_materials[key] for key in texture_materials if key in WATER_PRESETS}
+    if water_materials:
+        water_data = np.zeros((len(colors), 3), dtype='<f4')
+    for start, end, texture in texture_ranges:
+        kind, dx, dy = texture if isinstance(texture, tuple) else (texture, 0., 0.)
+        vertex_texture_materials[start:end] = texture_materials[kind]
+        if kind in WATER_PRESETS:
+            water_data[start:end] = (WATER_PRESETS[kind][0], dx, dy)
+    if water_data is not None:
+        blob.extend(b'\0' * (-len(blob) % 4))
+        water_view = len(document['bufferViews'])
+        document['bufferViews'].append({'buffer': 0, 'byteOffset': len(blob),
+                                        'byteLength': water_data.nbytes, 'target': 34962})
+        water_accessor = len(document['accessors'])
+        document['accessors'].append({'bufferView': water_view, 'componentType': 5126,
+                                      'count': len(colors), 'type': 'VEC3'})
+        blob.extend(water_data.tobytes())
     primitives = []
     for primitive in document["meshes"][0]["primitives"]:
         index_accessor = document["accessors"][primitive["indices"]]
@@ -547,6 +649,8 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
                 material_id = -2 - int(style)
                 primitive_for_style = {**primitive,
                     "attributes": {**primitive["attributes"], "TEXCOORD_0": uv_accessor}}
+                if material_id in water_materials:
+                    primitive_for_style['attributes']['_WATER'] = water_accessor
             else:
                 primitive_for_style = primitive
             if style >= 0:
@@ -578,6 +682,161 @@ def _attach_vertex_colors(path, colors, texcoords=None, texture_ranges=()):
     path.write_bytes(result)
 
 
+# An empty parent must exceed the screen-space threshold before its surfaces
+# can be drawn. Give ground coverage a longer range than buildings' details.
+SURFACE_LOD_MULTIPLIER = 3
+EARLY_SURFACE_KINDS = frozenset({"water", "green", "paved", "parking", "sport"})
+SURFACE_GRID_M = 512.
+
+
+def surface_grid_parts(polygon):
+    """Cut large surfaces on one fixed lattice to avoid stepped/T-junction seams.
+
+    Keep ordinary polygons intact. Fixed-size cells also limit ECEF chord sag
+    on large, low-lying polygons without changing their height or shoreline.
+    """
+    west, south, east, north = polygon.bounds
+    if max(east - west, north - south) <= SURFACE_GRID_M:
+        yield polygon
+        return
+    pending = [polygon]
+    while pending:
+        geom = pending.pop()
+        west, south, east, north = geom.bounds
+        x0, x1 = math.floor(west / SURFACE_GRID_M), math.ceil(east / SURFACE_GRID_M) - 1
+        y0, y1 = math.floor(south / SURFACE_GRID_M), math.ceil(north / SURFACE_GRID_M) - 1
+        if x0 == x1 and y0 == y1:
+            yield geom
+            continue
+        if x1 - x0 >= y1 - y0 and x1 > x0:
+            mid = ((x0 + x1 + 1) // 2) * SURFACE_GRID_M
+            bounds = [(west, south, mid, north), (mid, south, east, north)]
+        else:
+            mid = ((y0 + y1 + 1) // 2) * SURFACE_GRID_M
+            bounds = [(west, south, east, mid), (west, mid, east, north)]
+        for extent in bounds:
+            fragment = _polygonal(geom.intersection(box(*extent)))
+            if not fragment.is_empty:
+                pending.append(fragment)
+
+
+# Independent ECEF tiles round their local positions separately, and a shared
+# planar cut can also tessellate its ellipsoid chord differently on either side.
+# A narrow overlap *inside* the original water footprint prevents visible gaps.
+WATER_GRID_OVERLAP_M = 0.5
+
+
+def water_grid_parts(polygon):
+    """Split water on the fixed lattice with overlapping interior tile edges.
+
+    Subdivide using unpadded cell ranges, but preserve an overlap on each split.
+    Every emitted fragment is an intersection with the source, so the join does
+    not expand the shoreline, fill islands, or extend beyond an input clip.
+    """
+    if polygon.is_empty:
+        return
+    west, south, east, north = polygon.bounds
+    cell = SURFACE_GRID_M
+    if max(east - west, north - south) <= cell:
+        yield polygon
+        return
+    pending = [(polygon, math.floor(west / cell), math.floor(south / cell),
+                math.ceil(east / cell) - 1, math.ceil(north / cell) - 1)]
+    pad = WATER_GRID_OVERLAP_M
+    while pending:
+        geom, x0, y0, x1, y1 = pending.pop()
+        if x0 == x1 and y0 == y1:
+            yield geom
+            continue
+        w, s, e, n = geom.bounds
+        if x1 - x0 >= y1 - y0 and x1 > x0:
+            cut = (x0 + x1 + 1) // 2
+            mid = cut * cell
+            splits = (((w, s, mid + pad, n), (x0, y0, cut - 1, y1)),
+                      ((mid - pad, s, e, n), (cut, y0, x1, y1)))
+        else:
+            cut = (y0 + y1 + 1) // 2
+            mid = cut * cell
+            splits = (((w, s, e, mid + pad), (x0, y0, x1, cut - 1)),
+                      ((w, mid - pad, e, n), (x0, cut, x1, y1)))
+        for extent, indices in splits:
+            left, bottom, right, top = extent
+            if right <= left or top <= bottom:
+                continue
+            fragment = _polygonal(geom.intersection(box(*extent)))
+            if not fragment.is_empty:
+                pending.append((fragment, *indices))
+
+
+# Short chords keep the near-ground water above the WGS84 ellipsoid. A
+# uniform subdivision depth makes adjacent triangles split each edge alike.
+WATER_MAX_EDGE_M = 240.0
+WATER_CONTINUOUS_TRIANGLES = 30_000
+
+
+def _water_subdivision_depth(triangles):
+    longest = max((math.dist(a, b) for tri in triangles for a, b in zip(tri, (*tri[1:], tri[0]))),
+                  default=0.0)
+    return max(0, math.ceil(math.log2(longest / WATER_MAX_EDGE_M))) if longest else 0
+
+
+def water_mesh_parts(polygon):
+    """Keep connected surfaces continuous; spatially split oversized parts."""
+    for part in get_parts(polygon):
+        if part.is_empty or not isinstance(part, Polygon):
+            continue
+        west, south, east, north = part.bounds
+        if (math.hypot(east - west, north - south) <= WATER_MAX_EDGE_M
+                and len(part.exterior.coords) + sum(len(ring.coords) + 2 for ring in part.interiors)
+                <= WATER_CONTINUOUS_TRIANGLES):
+            yield part
+            continue
+        coarse = list(_triangles(part))
+        if len(coarse) * 4 ** _water_subdivision_depth(coarse) <= WATER_CONTINUOUS_TRIANGLES:
+            yield part
+        else:
+            # Only very large or detailed surfaces need tiled joins. Retain
+            # the previous interior overlap without expanding the shoreline.
+            yield from water_grid_parts(part)
+
+
+def _subdivide_water_triangle(a, b, c, depth):
+    if not depth:
+        yield a, b, c
+        return
+
+    def midpoint(p, q):
+        return ((p[0] + q[0]) * .5, (p[1] + q[1]) * .5)
+
+    ab, bc, ca = midpoint(a, b), midpoint(b, c), midpoint(c, a)
+    for child in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)):
+        yield from _subdivide_water_triangle(*child, depth - 1)
+
+
+def _append_water_surface(vertices, triangles, polygon, height, colors, texture_kind, texture_ranges):
+    """Tessellate a water fragment on the ellipsoid without internal T-junctions."""
+    start = len(vertices)
+    for part in get_parts(polygon):
+        coarse = list(_triangles(part))
+        depth = _water_subdivision_depth(coarse)
+        for triangle in coarse:
+            for coords in _subdivide_water_triangle(*triangle, depth):
+                base = len(vertices)
+                vertices.extend((x, y, height) for x, y in coords)
+                triangles.append((base, base + 1, base + 2))
+    if len(vertices) > start:
+        colors.extend([(1., 1., 1.)] * (len(vertices) - start))
+        if texture_kind is not None:
+            texture_ranges.append((start, len(vertices), texture_kind))
+
+
+def water_surface_normals(lon, lat):
+    """Use the same geodetic normals on both sides of each opaque overlap."""
+    lon, lat = np.radians(lon), np.radians(lat)
+    lat_cos = np.cos(lat)
+    return np.column_stack((lat_cos * np.cos(lon), lat_cos * np.sin(lon), np.sin(lat))).astype(np.float32)
+
+
 def _append_polygon(vertices, triangles, polygon, height, colors=None, texture_kind=None, texture_ranges=None):
     color = (1.0, 1.0, 1.0) if texture_kind is not None else COLORS["green"]
     for part in ([polygon] if isinstance(polygon, Polygon) else polygon.geoms):
@@ -591,19 +850,20 @@ def _append_polygon(vertices, triangles, polygon, height, colors=None, texture_k
                 texture_ranges.append((base, base + len(coords), texture_kind))
 
 
-def _append_solid(vertices, triangles, polygon, bottom, top, colors, color):
+def _append_solid(vertices, triangles, polygon, bottom, top, colors, color, *, walls=None):
     """Extrude clipped polygonal components with side faces and vertex colors."""
     polygon = _polygonal(polygon)
     start = len(vertices)
     _append_polygon(vertices, triangles, polygon, top)
-    for part in ([polygon] if isinstance(polygon, Polygon) else polygon.geoms):
-        for ring in (part.exterior, *part.interiors):
-            coords = list(ring.coords)
-            for a, b in zip(coords, coords[1:]):
-                base = len(vertices)
-                vertices.extend([(a[0], a[1], bottom), (b[0], b[1], bottom),
-                                 (b[0], b[1], top), (a[0], a[1], top)])
-                triangles.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
+    if walls is None:
+        walls = (ring for part in get_parts(polygon) for ring in (part.exterior, *part.interiors))
+    for ring in walls:
+        coords = list(ring.coords)
+        for a, b in zip(coords, coords[1:]):
+            base = len(vertices)
+            vertices.extend([(a[0], a[1], bottom), (b[0], b[1], bottom),
+                             (b[0], b[1], top), (a[0], a[1], top)])
+            triangles.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
     colors.extend([color] * (len(vertices) - start))
 
 
@@ -621,8 +881,9 @@ def _profile_value(centerline, point, profile):
                     if end <= start:
                         return max(start_height, end_height)
                     fraction = (distance - start) / (end - start)
-                    smooth = fraction * fraction * (3.0 - 2.0 * fraction)
-                    return start_height + (end_height - start_height) * smooth
+                    if not profile.get("linear"):
+                        fraction = fraction * fraction * (3.0 - 2.0 * fraction)
+                    return start_height + (end_height - start_height) * fraction
             return samples[-1][1]
         elevation = profile["ground"]
         for offsets, node_distances, deck, ramp_length, targets in profile["ramps"]:
@@ -875,16 +1136,19 @@ def _append_bridge_supports(vertices, triangles, centerline, footprint, height, 
 
 
 def _append_road(vertices, triangles, centerline, footprint, height, tags, colors,
-                 profile=None, marking_mask=None):
+                 profile=None, marking_mask=None, *, deck_walls=None):
     """Build a clipped road deck with metric lane markings and bridge supports."""
     vertex_start = len(vertices)
-    centerline = centerline.intersection(footprint.buffer(1.0))
-    if centerline.geom_type != "LineString":
-        tops = [_append_road(vertices, triangles, part,
-                             footprint.intersection(part.buffer(ROAD_WIDTH.get(tags.get("highway"), 3.5))),
-                             height, tags, colors, profile, marking_mask)
-                for part in getattr(centerline, "geoms", ()) if part.geom_type == "LineString"]
-        return max(tops, default=height)
+    if deck_walls is None:
+        centerline = centerline.intersection(footprint.buffer(1.0))
+        if centerline.geom_type != "LineString":
+            tops = [_append_road(vertices, triangles, part,
+                                 footprint.intersection(part.buffer(ROAD_WIDTH.get(tags.get("highway"), 3.5))),
+                                 height, tags, colors, profile, marking_mask)
+                    for part in getattr(centerline, "geoms", ()) if part.geom_type == "LineString"]
+            return max(tops, default=height)
+    # A partitioned SHP deck may have a junction-shaped gap with road on either
+    # side. Keep its original axis for paint, and draw the deck only once.
 
     road_type = tags.get("highway", "road")
     surface = ROAD_COLORS.get(road_type, COLORS["road"])
@@ -897,7 +1161,7 @@ def _append_road(vertices, triangles, centerline, footprint, height, tags, color
         _append_solid(vertices, triangles, footprint, max(0.0, deck_top - 0.45), deck_top,
                       colors, surface)
     else:
-        _append_solid(vertices, triangles, footprint, 0.0, deck_top, colors, surface)
+        _append_solid(vertices, triangles, footprint, 0.0, deck_top, colors, surface, walls=deck_walls)
 
     if profile and len(vertices) > vertex_start:
         deck_top = max(vertex[2] for vertex in vertices[vertex_start:])
@@ -1653,7 +1917,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             height = _height(tags, stats)
             if height is None:
                 return
-            centerline = _metric_geometry(geometry, project) if kind in {"road", "rail", "barrier", "tree_row"} else None
+            centerline = _metric_geometry(geometry, project) if kind in {"road", "rail", "barrier", "tree_row", "waterway"} else None
             point_model = isinstance(geometry, Point) and kind in ({"tree", "facility", "transit", "parking", "sport"} | CITY_POINTS.keys())
             if isinstance(geometry, Point):
                 geom = _metric_geometry(geometry, project).intersection(metric_clip)
@@ -1716,7 +1980,11 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
             if polygonal_kind and closed and not (kind == "pier" and tags.get("area") == "no"):
                 return
             if kind == "water" and tags.get("waterway"):
-                tags = {**tags, "natural": "", "waterway": "river"}
+                # An open legacy riverbank way can only supply a line. Keep
+                # canals as canals rather than also labelling them as rivers.
+                tags = {**tags, "natural": "", "waterway":
+                        'river' if tags['waterway'] == 'riverbank' else tags['waterway'],
+                        '_water_line': True}
             elif kind not in {"road", "rail", "waterway", "transit", "pier", "barrier", "tree_row"}:
                 return
             try:
@@ -1789,6 +2057,7 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     Handler().apply_file(str(pbf_path), locations=True, idx="flex_mem")
     stats["phase_osm_parse_seconds"] = round(time.perf_counter() - phase_started, 3)
     phase_started = time.perf_counter()
+    features = _mask_osm_green_water(features, stats)
     features = _scatter_green_trees(features, building_geometries, stats)
     features = _scatter_green_understory(features, building_geometries, stats, plant_pool)
     stats["phase_vegetation_scatter_seconds"] = round(time.perf_counter() - phase_started, 3)
@@ -1962,7 +2231,6 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
     road_geometries = [feature[1] for feature in road_features]
     road_tree = STRtree(road_geometries) if road_geometries else None
 
-    children = []
     category_children = defaultdict(list)
     metadata_features = []
     tile_number = 0
@@ -2129,7 +2397,15 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                     texture_kind = feature_kind if feature_kind in {"green", "water", "waterway"} else None
                     if texture_kind == "green":
                         texture_kind = grass_texture_kind(grass_style)
-                    _append_polygon(vertices, triangles, geometry, height, vertex_colors, texture_kind, texture_ranges)
+                    if feature_kind in {"water", "waterway"}:
+                        preset = water_texture_kind(tags)
+                        texture_kind = water_texture_spec(preset, centerline if feature_kind == 'waterway' else None)
+                        for fragment in water_mesh_parts(geometry):
+                            _append_water_surface(vertices, triangles, fragment, height, vertex_colors, texture_kind, texture_ranges)
+                    else:
+                        fragments = surface_grid_parts(geometry) if feature_kind in EARLY_SURFACE_KINDS else (geometry,)
+                        for fragment in fragments:
+                            _append_polygon(vertices, triangles, fragment, height, vertex_colors, texture_kind, texture_ranges)
             vertex_colors.extend([COLORS[kind]] * (len(vertices) - len(vertex_colors)))
             metadata_geom = _metric_geometry(rendered_geometry, inverse)
             source_type, source_id = source.split("/", 1)
@@ -2140,6 +2416,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                           **({"geometry_estimated": True, "tree_source": "park_scatter"} if source.startswith("generated_tree/") else {}),
                           **({"facility_type": facility_type} if facility_type else {}),
                           "height_m": float(height)}
+            if feature_kind in {'water', 'waterway'}:
+                properties['water_style'] = water_texture_kind(tags).removeprefix('water_')
             if feature_kind in CITY_LAYERS or feature_kind in STREET_LAYERS:
                 properties["model_estimated"] = True
             if feature_kind == "green":
@@ -2176,7 +2454,8 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
         center = ecef(center_lon, center_lat, 0.0)
         relative = (positions - center).astype(np.float32)
         indices = np.asarray(triangles, dtype=np.uint32)
-        normals = _vertex_normals(positions, indices).astype(np.float32)
+        normals = (water_surface_normals(lon, lat) if kind in {"water", "waterway"}
+                   else _vertex_normals(positions, indices).astype(np.float32))
         colors = np.asarray(vertex_colors, dtype=np.float32)
         texcoords = None
         if texture_ranges:
@@ -2203,28 +2482,33 @@ def build_elements(pbf_path, out_dir, clip_geometry=None, tile_size=256, out_for
                        math.radians(float(np.max(lon))), math.radians(float(np.max(lat))),
                        float(positions_metric[:, 2].min()) - 0.01,
                        float(positions_metric[:, 2].max()) + 0.01]
-        child = {"boundingVolume": {"region": tile_region}, "geometricError": max(1.0, tile_size / 2),
+        child = {"boundingVolume": {"region": tile_region}, "geometricError": 0,
                  "refine": "ADD", "content": {"uri": name},
                  "extras": {"category": kind, "featureCount": len(indexes)}}
-        children.append(child)
         category_children[kind].append(child)
         tile_number += 1
 
     stats["phase_tile_mesh_seconds"] = round(time.perf_counter() - phase_started, 3)
-    root_region = [min(child["boundingVolume"]["region"][i] for child in children)
-                   if i in {0, 1, 4} else max(child["boundingVolume"]["region"][i] for child in children)
-                   for i in range(6)]
-    tileset = {"asset": {"version": "1.1" if out_format == "glb" else "1.0", "generator": "osm_scene_elements"},
-               "geometricError": max(1.0, tile_size),
-               "root": {"boundingVolume": {"region": root_region}, "geometricError": max(1.0, tile_size),
-                        "refine": "ADD", "children": children}}
-    (output / "tileset.json").write_text(json.dumps(tileset, indent=2), encoding="utf-8")
+    asset = {"version": "1.1" if out_format == "glb" else "1.0", "generator": "osm_scene_elements"}
+
+    def root_for(tiles, error):
+        region = [(min if i in {0, 1, 4} else max)(tile["boundingVolume"]["region"][i] for tile in tiles)
+                  for i in range(6)]
+        return {"boundingVolume": {"region": region}, "geometricError": error, "refine": "ADD",
+                "children": tiles}
+
+    category_roots = []
     for kind, category_tiles in category_children.items():
-        category_tileset = {"asset": tileset["asset"], "geometricError": tileset["geometricError"],
-                            "root": {"boundingVolume": {"region": root_region},
-                                     "geometricError": tileset["geometricError"], "refine": "ADD",
-                                     "children": category_tiles}}
+        scale = SURFACE_LOD_MULTIPLIER if kind in EARLY_SURFACE_KINDS else 1
+        error = max(1.0, tile_size) * scale
+        root = root_for(category_tiles, error)
+        category_roots.append({**root, "extras": {"category": kind}})
+        category_tileset = {"asset": asset, "geometricError": error, "root": root}
         (output / f"{kind}.tileset.json").write_text(json.dumps(category_tileset, indent=2), encoding="utf-8")
+    error = max(root["geometricError"] for root in category_roots)
+    tileset = {"asset": asset, "geometricError": error, "root": root_for(category_roots, error)}
+    root_region = tileset["root"]["boundingVolume"]["region"]
+    (output / "tileset.json").write_text(json.dumps(tileset, indent=2), encoding="utf-8")
     (output / "element_metadata.geojson").write_text(json.dumps(
         {"type": "FeatureCollection", "features": metadata_features}, ensure_ascii=False), encoding="utf-8")
     counts = dict(Counter(kind for kind, *_ in features))

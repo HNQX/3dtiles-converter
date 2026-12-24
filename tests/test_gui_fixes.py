@@ -370,7 +370,7 @@ class DesktopGuiTests(unittest.TestCase):
         self.assertEqual(popen_kw.get("creationflags"), self.gui.CREATE_NO_WINDOW)
 
     def test_terrain_tab_defaults_and_format_lock(self):
-        self.app.notebook.select(4)
+        self.app.notebook.select(next(tab for tab, mode in self.app._tab_modes.items() if mode == "terrain"))
         self.root.update()
         self.assertEqual(self.app.var_mode.get(), "terrain")
         # 默认全选推荐项：quantized-mesh / 65 / bilinear / dir / smooth / 裁剪 / 测试页，gzip 关
@@ -419,7 +419,7 @@ class DesktopGuiTests(unittest.TestCase):
             for label, _v in pairs:
                 self.assertLessEqual(len(label), 14, label)
         # 右侧提示随选择切换为该选项的详细说明
-        self.app.notebook.select(4)
+        self.app.notebook.select(next(tab for tab, mode in self.app._tab_modes.items() if mode == "terrain"))
         self.app.vars["terr_method"].set(self.gui.TERRAIN_METHODS[3][0])  # min
         self.app._sync_terr_hints()
         hints = self.app._hints["terr_method"]
@@ -463,8 +463,10 @@ class DesktopGuiTests(unittest.TestCase):
     def test_tab_order_and_mode_sync(self):
         nb = self.app.notebook
         self.assertEqual([nb.tab(i, "text") for i in range(nb.index("end"))],
-                         ["建筑 SHP", "OSM 城市场景", "倾斜摄影 OSGB", "影像纠偏", "DEM 地形", "OSMIUM 工具"])
-        for idx, mode in ((5, "pbf_clip"), (4, "terrain"), (3, "gcj"), (2, "osgb"), (1, "osm_city_scene"), (0, "shp")):
+                         ["建筑 SHP", "OSM 城市场景", "SHP 城市场景", "倾斜摄影 OSGB", "影像纠偏",
+                          "DEM 地形", "OSMIUM 工具"])
+        for idx, mode in ((6, "pbf_clip"), (5, "terrain"), (4, "gcj"), (3, "osgb"),
+                          (2, "shp_city_scene"), (1, "osm_city_scene"), (0, "shp")):
             nb.select(idx)
             self.app.root.update()
             self.assertEqual(self.app.var_mode.get(), mode)

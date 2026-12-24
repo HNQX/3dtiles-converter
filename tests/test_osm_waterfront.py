@@ -7,7 +7,7 @@ import osmium
 from shapely.geometry import box, shape
 
 import osm_city_scene
-from osm_scene_elements import CITY_LAYERS, build_elements
+from osm_scene_elements import CITY_LAYERS, SURFACE_LOD_MULTIPLIER, build_elements
 
 
 class WaterfrontTests(unittest.TestCase):
@@ -42,12 +42,23 @@ class WaterfrontTests(unittest.TestCase):
 
             clip = box(120.00005, 31, 120.0006, 31.0013)
             for fmt in ('glb', 'b3dm'):
-                output = root / fmt
+                scene_output = root / fmt
+                output = scene_output / 'elements'
                 report = build_elements(pbf, output, clip_geometry=clip, out_format=fmt)
                 self.assertEqual(report['category_counts'], {'pier': 2, 'barrier': 3, 'paved': 2, 'road': 1})
                 for kind in ('pier', 'barrier', 'paved'):
                     self.assertTrue((output / report['category_tilesets'][kind]).is_file())
                     self.assertTrue(any(output.glob(f'{kind}_*.{fmt}')))
+                aggregate = json.loads((output / 'tileset.json').read_text())
+                categories = {tile['extras']['category']: tile for tile in aggregate['root']['children']}
+                self.assertEqual(categories['paved']['geometricError'],
+                                 SURFACE_LOD_MULTIPLIER * categories['road']['geometricError'])
+                self.assertEqual(aggregate['geometricError'], categories['paved']['geometricError'])
+                layers = osm_city_scene._element_layers(scene_output, aggregate['root'], report)
+                self.assertIn('paved', {layer['id'] for layer in layers})
+                category_file = json.loads((output / 'paved.tileset.json').read_text())
+                self.assertEqual(category_file['root']['geometricError'], categories['paved']['geometricError'])
+                self.assertTrue(all(child['geometricError'] == 0 for child in category_file['root']['children']))
                 metadata = json.loads((output / report['metadata']).read_text(encoding='utf-8'))
                 features = {f['properties']['source']: f for f in metadata['features']}
                 self.assertEqual(len(features), 8)

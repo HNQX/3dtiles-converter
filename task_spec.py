@@ -33,6 +33,7 @@ GEOID_TOOL = os.path.join(BASE, "geoid_offset.py")
 GCJ_SCRIPT = os.path.join(BASE, "gcj_raster.py")
 TERRAIN_SCRIPT = os.path.join(BASE, "dem_terrain.py")
 OSM_CITY_SCRIPT = os.path.join(BASE, "osm_city_scene.py")
+SHP_CITY_SCRIPT = os.path.join(BASE, "shp_city_scene.py")
 PBF_CLIP_SCRIPT = os.path.join(BASE, "pbf_clip.py")
 TOOL_ARGS = {"shp": "--enable-lod --enable-simplify", "osgb": "--enable-simplify"}
 ERR_WORDS = ("失败", "错误", "找不到", "Traceback", "Error", "ERROR")
@@ -65,6 +66,11 @@ def tool_ready(bat=None):
 
 
 SHP_BUILDING_STYLES = {"white": "白模", "futuristic": "冷白玻璃", "dark": "暗黑玻璃"}
+CITY_BUILDING_STYLES = {**SHP_BUILDING_STYLES, "textured": "建筑贴图", "civic": "城市建筑",
+                        "fresh": "清新建筑", "neon": "霓虹建筑", "ice": "冰晶建筑"}
+SHP_CITY_STYLES = CITY_BUILDING_STYLES
+SHP_CITY_ROLES = {"building": "建筑", "road": "道路", "rail": "轨道",
+                  "water_area": "水面", "water_line": "水系线", "green": "绿地", "poi": "兴趣点"}
 BUILDING_PRESETS = {"residential": "普通住宅", "office": "特色办公",
                     "low": "低层建筑", "highrise": "高层塔楼"}
 
@@ -74,7 +80,7 @@ def resolve_engine(engine, out_format="b3dm", bat=None, building_style="white"):
     engine = engine or "auto"
     if engine != "auto":
         return engine
-    if out_format == "glb" or building_style in ("textured", "civic", "fresh", "neon", "ice", "futuristic", "dark"):
+    if out_format == "glb" or (building_style in CITY_BUILDING_STYLES and building_style != "white"):
         return "native"
     return "tool" if tool_ready(bat) else "native"
 
@@ -101,6 +107,14 @@ FIELDS = {
     "osm_plant_style": "mesh",
     "osm_plant_types": "tree,shrub,flowers",
     "osm_grass_style": "natural",
+    "shp_city_layers": (),
+    "shp_city_height_field": "Height",
+    "shp_city_bbox": "",
+    "shp_city_tile_size": "256",
+    "shp_city_workers": "0",
+    "shp_city_out_format": "b3dm",
+    "shp_city_building_style": "white",
+    "shp_city_grass_style": "natural",
     "out": "",
     "height_field": "Height",
     "dem": "",
@@ -282,7 +296,7 @@ def build_osm_city_command(v, errors):
     if not out:
         errors.append("请填写输出目录")
     style = text(v, "osm_building_style") or "futuristic"
-    if style not in SHP_BUILDING_STYLES:
+    if style not in CITY_BUILDING_STYLES:
         errors.append("建筑外观只能是 white、futuristic 或 dark")
     tree_mode = text(v, "osm_tree_mode") or "all"
     tree_types = str(v.get("osm_tree_types", "round,spreading,oval,ginkgo,willow"))
@@ -362,6 +376,95 @@ def build_osm_city_command(v, errors):
     return args, None
 
 
+def build_shp_city_command(v, errors):
+    """Validate the explicitly enabled SHPs and compose one independent scene task."""
+    out = text(v, "out")
+    if not out:
+        errors.append("请填写输出目录")
+    elif os.path.islink(out):
+        errors.append(f"请选择新的或空的输出目录，不可使用符号链接：{out}")
+    elif os.path.exists(out):
+        if not os.path.isdir(out):
+            errors.append(f"输出路径不是目录：{out}")
+        else:
+            try:
+                with os.scandir(out) as entries:
+                    if next(entries, None) is not None:
+                        errors.append(f"请选择新的或空的输出目录，不会覆盖已有数据：{out}")
+            except OSError as exc:
+                errors.append(f"无法检查输出目录：{exc}")
+    args = [PYTHON, "-u", SHP_CITY_SCRIPT, "--out", out,
+            "--height-field", text(v, "shp_city_height_field") or "Height"]
+    layers = v.get("shp_city_layers", ())
+    if not isinstance(layers, (list, tuple)) or not layers:
+        errors.append("请启用至少一个 SHP 图层")
+        layers = ()
+    seen = set()
+    output_path = os.path.normcase(os.path.realpath(out)) if out else ""
+    for layer in layers:
+        if (not isinstance(layer, (list, tuple)) or len(layer) != 2
+                or not all(isinstance(item, str) for item in layer)):
+            errors.append("SHP 图层必须包含用途和文件路径")
+            continue
+        role, path = layer
+        if role not in SHP_CITY_ROLES:
+            errors.append(f"SHP 图层用途无效：{role or '未指定'}（{path}）")
+        if not path.lower().endswith(".shp") or not os.path.isfile(path):
+            errors.append(f"找不到有效的 SHP 文件：{path}")
+            continue
+        canonical = os.path.normcase(os.path.realpath(path))
+        if canonical in seen:
+            errors.append(f"同一个 SHP 不能重复启用：{path}")
+        seen.add(canonical)
+        if output_path:
+            try:
+                overlaps = os.path.commonpath([output_path, canonical]) == output_path
+            except ValueError:  # Windows 下输入输出可能在不同盘符。
+                overlaps = False
+            if overlaps:
+                errors.append(f"输出目录不能包含输入 SHP，请另选输出目录：{path}")
+        args += ["--layer", role, path]
+    style = text(v, "shp_city_building_style") or "white"
+    if style not in SHP_CITY_STYLES:
+        errors.append("SHP 城市场景的建筑外观选项无效")
+    fmt = text(v, "shp_city_out_format") or "b3dm"
+    if fmt not in ("b3dm", "glb"):
+        errors.append("输出格式只能是 b3dm 或 glb")
+    args += ["--building-style", style, "--out-format", fmt]
+    try:
+        grass_style = resolve_grass_style(text(v, "shp_city_grass_style") or "natural")
+        args += ["--grass-style", grass_style]
+    except ValueError as error:
+        errors.append(str(error))
+    bbox = text(v, "shp_city_bbox")
+    if bbox:
+        try:
+            west, south, east, north = map(float, bbox.split(","))
+            if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+                raise ValueError
+            # 等号形式允许最小经度为负，不会被 argparse 解释成选项。
+            args += [f"--bbox={west},{south},{east},{north}"]
+        except ValueError:
+            errors.append("SHP bbox 须为 WGS84 最小经度,最小纬度,最大经度,最大纬度")
+    try:
+        tile_size = float(text(v, "shp_city_tile_size") or "256")
+        if not math.isfinite(tile_size) or tile_size <= 0:
+            raise ValueError
+        args += ["--tile-size", str(tile_size)]
+    except ValueError:
+        errors.append("SHP 城市场景瓦片边长必须是有限正数（米）")
+    try:
+        workers = int(text(v, "shp_city_workers") or "0")
+        if workers < 0:
+            raise ValueError
+        args += ["--workers", str(workers)]
+    except ValueError:
+        errors.append("SHP 城市场景瓦片进程数必须是非负整数，0 表示自动")
+    if errors:
+        return None, "\n".join(errors)
+    return args, None
+
+
 def build_pbf_clip_command(v, errors):
     """Validate the standalone PBF polygon clipping task."""
     source = text(v, "clip_pbf_in")
@@ -414,6 +517,8 @@ def build_command(v):
         return build_terrain_command(v, errors)
     if mode == "osm_city_scene":
         return build_osm_city_command(v, errors)
+    if mode == "shp_city_scene":
+        return build_shp_city_command(v, errors)
     out = text(v, "out")
     if not out:
         errors.append("请填写输出目录")

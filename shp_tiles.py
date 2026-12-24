@@ -25,6 +25,7 @@ import zlib
 import numpy as np
 import shapefile
 
+from task_spec import CITY_BUILDING_STYLES
 from build_3dtiles import D2R, dem_sampler, ecef, enu_basis, read_shapes
 
 GEN = "3dtiles-converter native"
@@ -996,6 +997,34 @@ def _vertex_normals(pos, tri):
     return n.astype(np.float32)
 
 
+def _white_mesh(pos, tri, roof_faces, batch):
+    """Separate roof and façade normals, with one flat normal per wall quad."""
+    roof_faces = np.asarray(roof_faces, dtype=bool)
+    # Walls are emitted as (a, b, tb), (a, tb, ta) for each footprint edge.
+    # Split at building corners but retain the shared diagonal of each façade.
+    walls = tri[~roof_faces].reshape(-1, 2, 3)
+    wall_src = np.column_stack((walls[:, 0], walls[:, 1, 2])).ravel()
+    wall_pos = pos[wall_src].reshape(-1, 4, 3)
+    a, b, tb, ta = wall_pos.transpose(1, 0, 2)
+    wall_norm = np.cross(b - a, tb - a) + np.cross(tb - a, ta - a)
+    lengths = np.linalg.norm(wall_norm, axis=1)
+    good = lengths > 0
+    wall_norm[good] /= lengths[good, None]
+    wall_norm[~good] = (0.0, 0.0, 1.0)
+
+    roof_src, roof_tri = np.unique(tri[roof_faces].ravel(), return_inverse=True)
+    roof_tri = roof_tri.reshape(-1, 3)
+    roof_norm = _vertex_normals(pos[roof_src], roof_tri)
+    remapped = np.empty_like(tri)
+    offsets = np.arange(0, len(wall_src), 4, dtype=tri.dtype)
+    corners = np.array([[0, 1, 2], [0, 2, 3]], dtype=tri.dtype)
+    remapped[~roof_faces] = (offsets[:, None, None] + corners).reshape(-1, 3)
+    remapped[roof_faces] = roof_tri + len(wall_src)
+    src = np.concatenate((wall_src, roof_src))
+    normals = np.concatenate((np.repeat(wall_norm, 4, axis=0), roof_norm))
+    return pos[src], remapped, batch[src], normals
+
+
 def _feature_groups(segs, start, local_off, plane_e, plane_n):
     """要素的环 -> 分组列表，每组 [外环(逆时针)] + 空洞(顺时针)。
 
@@ -1120,11 +1149,13 @@ def _build_tile(cell, rings_list, counts, flat_lon, flat_lat, ground, flat_h,
                 roof_faces.append(True)
 
     tri = np.asarray(idx, dtype=np.uint32).reshape(-1, 3)
-    # Keep the original ECEF arrays for residual checks after UV seam splitting.
+    # Keep the original ECEF arrays for residual checks after splitting seams.
     original_xyz = xyz
     normals = None
     texture_args = {}
-    if textures is not None:
+    if building_style == "white":
+        xyz, tri, batch, normals = _white_mesh(xyz, tri, roof_faces, batch)
+    elif textures is not None:
         xyz, tri, batch, uv, colors, wall_count, source_vertices = _textured_mesh(
             xyz, tri, roof_faces, batch, t_lon, t_lat, t_h, [rings_list[i] for i in keys], building_style, feature_functions)
         texture_args = dict(texcoords=uv, colors=colors, wall_index_count=wall_count, textures=textures,
@@ -1250,7 +1281,7 @@ def _resolve_workers(workers, tile_count, vertex_count):
 def build(shp_path, out_dir, height_field="Height", dem_path=None, geoid_offset=0.0,
           bbox=None, limit=0, tile_size=256.0, out_format="b3dm", building_style="white", workers=0,
           texture_rule="1"):
-    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic", "dark"):
+    if building_style not in CITY_BUILDING_STYLES:
         raise ValueError("Unsupported building_style")
     _resolve_workers(workers, 1, 0)
     reader = shapefile.Reader(shp_path)
@@ -1316,7 +1347,7 @@ def build_features(rings_list, heights, out_dir, dem_path=None, geoid_offset=0.0
         raise ValueError("tile_size must be positive and finite")
     if out_format not in ("b3dm", "glb"):
         raise ValueError("out_format must be b3dm or glb")
-    if building_style not in ("white", "textured", "civic", "fresh", "neon", "ice", "futuristic", "dark"):
+    if building_style not in CITY_BUILDING_STYLES:
         raise ValueError("Unsupported building_style")
     counts = [sum(len(s) for s in segs) for segs in rings_list]
     starts = np.cumsum([0] + counts[:-1])

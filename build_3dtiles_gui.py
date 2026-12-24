@@ -1,4 +1,4 @@
-"""3D Tiles 转换、OSM 城市场景、影像纠偏及 DEM 地形桌面 GUI。
+"""3D Tiles 转换、SHP / OSM 城市场景、影像纠偏及 DEM 地形桌面 GUI。
 
 各模式包装同目录的生成脚本，界面使用标准库 tkinter；
 任务跑在子进程里，日志实时回显、可随时取消。双击 启动界面.bat 或运行
@@ -11,6 +11,8 @@ import io
 import json
 import os
 import queue
+import re
+from collections import Counter
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,9 @@ from task_spec import (
     GCJ_SCRIPT,
     GEOID_TOOL,
     OSM_CITY_SCRIPT,
+    SHP_CITY_SCRIPT,
+    SHP_CITY_ROLES,
+    SHP_CITY_STYLES,
     PBF_CLIP_SCRIPT,
     PYTHON,
     SCRIPT,
@@ -52,6 +57,32 @@ FORMATS = [("b3dm（3D Tiles 1.0）", "b3dm"), ("glb（3D Tiles 1.1）", "glb")]
 FORMAT_NAME = {label: value for label, value in FORMATS}
 BUILDING_STYLES = [("白模", "white"), ("冷白玻璃", "futuristic"), ("暗黑玻璃", "dark")]
 BUILDING_STYLE_NAME = {label: value for label, value in BUILDING_STYLES}
+SHP_CITY_STYLE_NAME = {label: value for value, label in SHP_CITY_STYLES.items()}
+_CITY_ROLE_BY_LABEL = {label: role for role, label in SHP_CITY_ROLES.items()}
+_CITY_UNASSIGNED = "未指定"
+_CITY_DATA_DIR = r"D:\DATA\QGIS\PROJECT\CHOGNQING\shp_to_use"
+_CITY_ROLE_HINTS = {
+    "building": (r"buildings?|bldg", "建筑|楼房"),
+    "road": (r"roads?|highways?|streets?", "道路|公路|路网|街道"),
+    "rail": (r"rails?|railways?|tramways?|trams?|subway", "轨道|铁路|地铁|轻轨"),
+    "water_area": (r"water|waterareas?|waterbodies|lakes?|ponds?|reservoirs?", "水面|水体|水域|湖泊|水库|水系(?!线)"),
+    "water_line": (r"waterways?|waterlines?|rivers?|streams?|canals?", "水系线|河流|河道|沟渠"),
+    "green": (r"green|greenspace|parks?|grass|forest|wood|vegetation", "绿地|公园|草地|林地|植被"),
+    "poi": (r"pois?|points_of_interest|amenities|amenity|facilities", "兴趣点|设施点|地标"),
+}
+
+
+def guess_shp_city_role(path):
+    """Suggest a role from the filename only; unknown or conflicting names stay unassigned."""
+    stem = os.path.splitext(os.path.basename(path))[0].lower()
+    # Preserve compound English roles so `water_line` doesn't also match `water`.
+    stem = re.sub(r"water[ _-]+(area|line)s?(?![a-z0-9])", r"water\1", stem)
+    stem = stem.replace("points_of_interest", "poi")
+    stem = re.sub(r"公交(?:车)?站|地铁站(?:出入口)?|轨道交通站点", " poi ", stem)
+    matches = [role for role, (english, chinese) in _CITY_ROLE_HINTS.items()
+               if re.search(rf"(?<![a-z0-9])(?:{english})(?![a-z0-9])", stem)
+               or re.search(chinese, stem)]
+    return matches[0] if len(matches) == 1 else ""
 # GUI 经 pythonw 启动、自身没有控制台：不加 CREATE_NO_WINDOW 时 Windows 会给每个
 # 任务子进程新分配一个黑色控制台窗口，用户关掉它或按 Ctrl+C 就会以 0xC000013A
 # （退出码 3221225786）中断整棵进程树。隐藏窗口从根上断掉这条误触路径。
@@ -140,6 +171,14 @@ class App:
             "osm_plant_style": tk.StringVar(value=PLANT_STYLES["mesh"]),
             "osm_plant_types": tk.StringVar(value=",".join(PLANT_TYPES)),
             "osm_grass_style": tk.StringVar(value=GRASS_STYLES["natural"]),
+            "shp_city_out": tk.StringVar(),
+            "shp_city_height_field": tk.StringVar(value="Height"),
+            "shp_city_building_style": tk.StringVar(value=SHP_CITY_STYLES["white"]),
+            "shp_city_grass_style": tk.StringVar(value=GRASS_STYLES["natural"]),
+            "shp_city_out_format": tk.StringVar(value=FORMATS[0][0]),
+            "shp_city_tile_size": tk.StringVar(value="256"),
+            "shp_city_workers": tk.StringVar(value="0"),
+            "shp_city_bbox": tk.StringVar(),
             "out": tk.StringVar(),
             "height_field": tk.StringVar(value="Height"),
             "texture_rule": tk.StringVar(value="规则1：按楼层和面积"),
@@ -244,6 +283,7 @@ class App:
                 for key, variables in self._config_selections().items()},
             "advanced": [toggle.get() for toggle, _content, _button in self._advanced_sections],
             "osmium_operations": operations,
+            "shp_city_layers": [dict(row) for row in self._city_layers.values()],
         }
 
     def _validate_config(self, document):
@@ -316,6 +356,24 @@ class App:
                     if not isinstance(values[key], str):
                         raise ValueError(f"配置中的 {operation}.{key} 必须是字符串")
                     defaults[key] = values[key]
+        city_layers = document.get("shp_city_layers", [])
+        if not isinstance(city_layers, list):
+            raise ValueError("配置中的 shp_city_layers 必须是列表")
+        seen = set()
+        for row in city_layers:
+            if (not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                    or not row["path"].lower().endswith(".shp")
+                    or not isinstance(row.get("role"), str)
+                    or (row["role"] and row["role"] not in SHP_CITY_ROLES)
+                    or type(row.get("enabled")) is not bool
+                    or (row["enabled"] and not row["role"])):
+                raise ValueError("配置中的 SHP 城市场景图层格式无效")
+            key = os.path.normcase(os.path.abspath(row["path"]))
+            if key in seen:
+                raise ValueError("配置中的 SHP 城市场景图层路径重复")
+            seen.add(key)
+        result["shp_city_layers"] = [{key: row[key] for key in ("path", "role", "enabled")}
+                                     for row in city_layers]
         return result
 
     def _ensure_config_unlocked(self):
@@ -351,7 +409,14 @@ class App:
             self._auto_out = ""
             self._gcj_auto = ""
             self.meta_var.set("")
-            for key in ("height_field", "osm_height_field"):
+            for iid in tuple(self._city_layers):
+                self._city_layer_tree.delete(iid)
+            self._city_layers.clear()
+            self._city_field_cache.clear()
+            for row in config["shp_city_layers"]:
+                self._insert_city_layer(**row)
+            self._sync_city_controls()
+            for key in ("height_field", "osm_height_field", "shp_city_height_field"):
                 for combo in self.widgets.get(key, []):
                     value = self.vars[key].get()
                     combo.configure(values=[value] if value else [])
@@ -531,24 +596,27 @@ class App:
         self.meta_var = tk.StringVar(value="")
         page_shp = ttk.Frame(self.notebook, padding=6)
         page_osm = ttk.Frame(self.notebook, padding=6)
+        page_city = ttk.Frame(self.notebook, padding=6)
         page_osgb = ttk.Frame(self.notebook, padding=6)
         page_gcj = ttk.Frame(self.notebook, padding=6)
         page_terrain = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(page_shp, text="建筑 SHP")
         self.notebook.add(page_osm, text="OSM 城市场景")
+        self.notebook.add(page_city, text="SHP 城市场景")
         self.notebook.add(page_osgb, text="倾斜摄影 OSGB")
         self.notebook.add(page_gcj, text="影像纠偏")
         self.notebook.add(page_terrain, text="DEM 地形")
         page_clip = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(page_clip, text="OSMIUM 工具")
         self._tab_modes = {str(page): mode for page, mode in (
-            (page_shp, "shp"), (page_osm, "osm_city_scene"), (page_osgb, "osgb"),
-            (page_gcj, "gcj"), (page_terrain, "terrain"), (page_clip, "pbf_clip"))}
+            (page_shp, "shp"), (page_osm, "osm_city_scene"), (page_city, "shp_city_scene"),
+            (page_osgb, "osgb"), (page_gcj, "gcj"), (page_terrain, "terrain"), (page_clip, "pbf_clip"))}
         self._build_shp_page(page_shp)
         self._build_osm_page(page_osm)
         self._build_osgb_page(page_osgb)
         self._build_gcj_page(page_gcj)
         self._build_terrain_page(page_terrain)
+        self._build_shp_city_page(page_city)
         self._build_pbf_clip_page(page_clip)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab)
 
@@ -754,6 +822,82 @@ class App:
         self.chk_convert.grid(row=12, column=1, sticky="w", padx=4, pady=3)
         adv.columnconfigure(1, weight=1)
 
+    def _build_shp_city_page(self, page):
+        layers = ttk.LabelFrame(page, text="SHP 图层", padding=8)
+        layers.pack(fill="x")
+        self._city_layers = {}
+        self._city_field_cache = {}
+        self._city_source_dir = ""
+        self._city_role_var = tk.StringVar(value=_CITY_UNASSIGNED)
+        self._city_layers_info = tk.StringVar(value="")
+
+        source_buttons = ttk.Frame(layers)
+        source_buttons.pack(fill="x")
+        for key, label, handler in (("city_add", "添加 SHP…", self._pick_city_files),
+                                    ("city_scan", "扫描目录…", self._pick_city_folder)):
+            button = ttk.Button(source_buttons, text=label, command=handler)
+            button.pack(side="left", padx=(0, 5))
+            self._btns[key] = [button]
+        ttk.Label(layers, text="只生成标为「是」的图层。扫描仅列出候选；选中一行或多行可改用途、启用或移除。",
+                  foreground="#66758a", wraplength=540).pack(anchor="w", pady=(5, 3))
+
+        listing = ttk.Frame(layers)
+        listing.pack(fill="x")
+        table_font = tkfont.nametofont("TkDefaultFont", root=self.root)
+        line_height = table_font.metrics("linespace")
+        table_style = "ShpCity.Treeview"
+        # ttk's theme row height is in pixels and may not scale with the font.
+        ttk.Style(self.root).configure(table_style, font=table_font,
+                                       rowheight=line_height + max(6, line_height // 3))
+        self._city_layer_tree = tree = ttk.Treeview(listing, show="headings", height=8, style=table_style,
+                                                   columns=("enabled", "role", "path"), selectmode="extended")
+        for col, label, width, sample in (("enabled", "生成", 55, "生成"), ("role", "用途", 88, "水系线"),
+                                          ("path", "SHP 文件", 285, "SHP 文件")):
+            width = max(width, table_font.measure(sample) + 18)
+            tree.heading(col, text=label)
+            tree.column(col, width=width, minwidth=width if col != "path" else 140, stretch=(col == "path"))
+        vertical = ttk.Scrollbar(listing, orient="vertical", command=tree.yview)
+        horizontal = ttk.Scrollbar(listing, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        listing.columnconfigure(0, weight=1)
+        tree.bind("<<TreeviewSelect>>", self._sync_city_controls)
+        tree.bind("<Double-Button-1>", self._city_double_click)
+
+        edit = ttk.Frame(layers)
+        edit.pack(fill="x", pady=(5, 0))
+        self._city_role_combo = ttk.Combobox(edit, textvariable=self._city_role_var, width=10,
+                                             values=[_CITY_UNASSIGNED, *SHP_CITY_ROLES.values()])
+        self._city_role_combo.pack(side="left", padx=(0, 5))
+        self._city_role_combo.bind("<<ComboboxSelected>>", self._set_city_role)
+        for key, label, handler in (("city_enable", "启用", lambda: self._enable_city_selection(True)),
+                                    ("city_disable", "停用", lambda: self._enable_city_selection(False)),
+                                    ("city_remove", "移除", self._remove_city_selection)):
+            button = ttk.Button(edit, text=label, command=handler, width=6)
+            button.pack(side="left", padx=(0, 5))
+            self._btns[key] = [button]
+        ttk.Label(layers, textvariable=self._city_layers_info,
+                  foreground="#66758a").pack(anchor="w", pady=(5, 0))
+
+        output = ttk.LabelFrame(page, text="场景输出", padding=8)
+        output.pack(fill="x", pady=(8, 0))
+        self._row(output, 0, "shp_city_out", "输出目录", browse=self._pick_city_out,
+                  hint="请选择空目录，或输入新目录。场景使用统一的平面基准，不采样 DEM。")
+        self._row(output, 1, "shp_city_height_field", "建筑高度字段", values=[], editable=True,
+                  hint="所有启用的建筑 SHP 共用一个高度字段（单位：米）")
+        self._row(output, 2, "shp_city_building_style", "建筑外观", values=list(SHP_CITY_STYLES.values()))
+        self._row(output, 3, "shp_city_out_format", "输出格式", values=list(FORMAT_NAME))
+        self._row(output, 4, "shp_city_tile_size", "瓦片边长(m)")
+        self._row(output, 5, "shp_city_workers", "瓦片进程数", hint="0 为自动，1 为单进程")
+        self._row(output, 6, "shp_city_bbox", "WGS84 bbox",
+                  hint="默认留空，不裁剪。可显式填写最小经度,最小纬度,最大经度,最大纬度，裁剪所有启用图层。")
+        self._row(output, 7, "shp_city_grass_style", "草地纹理", values=list(GRASS_STYLES.values()))
+        ttk.Button(output, text="草地预览", command=lambda: self._preview_grass("shp_city_grass_style")).grid(
+            row=8, column=1, sticky="w", padx=4, pady=3)
+        self._sync_city_controls()
+
     def _build_osm_page(self, page):
         basic = ttk.LabelFrame(page, text="城市数据", padding=8)
         basic.pack(fill="x")
@@ -769,7 +913,7 @@ class App:
         output = ttk.LabelFrame(page, text="场景输出", padding=8)
         output.pack(fill="x", pady=(12, 0))
         self._row(output, 0, "osm_building_style", "建筑风格",
-                  values=[label for label, _value in BUILDING_STYLES])
+                  values=list(SHP_CITY_STYLES.values()))
         self._row(output, 1, "osm_tile_size", "瓦片边长(m)",
                   hint="按局部米制网格分块，默认 256 米")
         self._row(output, 2, "osm_workers", "瓦片进程数", hint="0 为自动，1 为单进程")
@@ -907,8 +1051,8 @@ class App:
         from tree_preview import show_tree_preview
         show_tree_preview(self.root, tree_type, season, color_mode)
 
-    def _preview_grass(self):
-        style = next((key for key, label in GRASS_STYLES.items() if label == self.vars["osm_grass_style"].get()), "natural")
+    def _preview_grass(self, field="osm_grass_style"):
+        style = next((key for key, label in GRASS_STYLES.items() if label == self.vars[field].get()), "natural")
         from tree_preview import show_grass_preview
         show_grass_preview(self.root, style)
     def _preview_plant(self, plant_type):
@@ -1176,6 +1320,7 @@ class App:
         self._osm_tree_season.configure(state="disabled" if locked else "readonly")
         self._osm_tree_color.configure(state="disabled" if locked else "readonly")
         self._form_locked = locked
+        self._sync_city_controls()
         self.save_config_btn.configure(state="disabled" if locked else "normal")
         self.load_config_btn.configure(state="disabled" if locked else "normal")
         self._sync_plant_controls()
@@ -1354,6 +1499,156 @@ class App:
         elif fields:
             self.vars[height_key].set(fields[0])
             self.status_var.set("猜不出高度字段，已列出全部字段，请自己选")
+
+    def _city_initial_dir(self):
+        candidates = (self._city_source_dir, os.path.join(BASE, "shp_to_use"), _CITY_DATA_DIR,
+                      os.path.join(BASE, "input", "shp_to_use"), os.path.join(BASE, "input"), BASE)
+        return next(path for path in candidates if path and os.path.isdir(path))
+
+    def _pick_city_files(self):
+        paths = filedialog.askopenfilenames(parent=self.root, title="选择一个或多个 SHP 图层",
+                                           initialdir=self._city_initial_dir(),
+                                           filetypes=[("Shapefile", "*.shp")])
+        if paths:
+            self._city_source_dir = os.path.dirname(paths[0])
+            self._add_city_paths(paths, enable_unambiguous=True)
+
+    def _pick_city_folder(self):
+        folder = filedialog.askdirectory(parent=self.root, title="选择存放 SHP 的目录（例如 shp_to_use）",
+                                         initialdir=self._city_initial_dir(), mustexist=True)
+        if not folder:
+            return
+        try:
+            with os.scandir(folder) as entries:
+                paths = sorted((entry.path for entry in entries if entry.is_file()
+                                and entry.name.lower().endswith(".shp")), key=str.casefold)
+        except OSError as exc:
+            messagebox.showerror("扫描目录失败", str(exc), parent=self.root)
+            return
+        self._city_source_dir = folder
+        self._add_city_paths(paths)
+
+    def _pick_city_out(self):
+        initial = self.vars["shp_city_out"].get().strip()
+        if not os.path.isdir(initial):
+            project_output = os.path.join(BASE, "output")
+            initial = project_output if os.path.isdir(project_output) else BASE
+        path = filedialog.askdirectory(parent=self.root, title="选择 SHP 城市场景输出目录", initialdir=initial)
+        if path:
+            self.vars["shp_city_out"].set(path)
+
+    def _insert_city_layer(self, path, role, enabled):
+        iid = self._city_layer_tree.insert("", "end")
+        self._city_layers[iid] = {"path": path, "role": role, "enabled": enabled}
+        self._render_city_layer(iid)
+        return iid
+
+    def _add_city_paths(self, paths, enable_unambiguous=False):
+        seen = {os.path.normcase(os.path.realpath(row["path"])) for row in self._city_layers.values()}
+        role_counts = Counter(row["role"] for row in self._city_layers.values())
+        new = []
+        for path in paths:
+            path = os.path.abspath(path)
+            key = os.path.normcase(os.path.realpath(path))
+            if not path.lower().endswith(".shp") or key in seen:
+                continue
+            seen.add(key)
+            role = guess_shp_city_role(path)
+            role_counts[role] += 1
+            new.append((path, role))
+        for path, role in new:
+            self._insert_city_layer(path, role, bool(enable_unambiguous and role and role_counts[role] == 1))
+        self._sync_city_controls()
+        if enable_unambiguous:
+            self._refresh_city_fields(guess=True)
+        self.status_var.set(f"已添加 {len(new)} 个 SHP 图层" if new else "目录或所选文件中没有新的 SHP")
+
+    def _render_city_layer(self, iid):
+        row = self._city_layers[iid]
+        self._city_layer_tree.item(iid, values=("是" if row["enabled"] else "否",
+                                              SHP_CITY_ROLES.get(row["role"], _CITY_UNASSIGNED), row["path"]))
+
+    def _sync_city_controls(self, _event=None):
+        locked = getattr(self, "_form_locked", False)
+        self._city_layer_tree.state(["disabled"] if locked else ["!disabled"])
+        selected = [self._city_layers[iid] for iid in self._city_layer_tree.selection()]
+        roles = {row["role"] for row in selected}
+        role = next(iter(roles)) if len(roles) == 1 else ""
+        self._city_role_var.set(SHP_CITY_ROLES.get(role, _CITY_UNASSIGNED))
+        self._city_role_combo.configure(state="readonly" if selected and not locked else "disabled")
+        for key, allowed in (("city_enable", bool(selected) and all(row["role"] for row in selected)),
+                             ("city_disable", any(row["enabled"] for row in selected)),
+                             ("city_remove", bool(selected))):
+            self._btns[key][0].configure(state="normal" if allowed and not locked else "disabled")
+        rows = self._city_layers.values()
+        enabled = sum(row["enabled"] for row in rows)
+        self._city_layers_info.set(f"已启用 {enabled} / {len(rows)} 个图层")
+
+    def _set_city_role(self, _event=None):
+        if getattr(self, "_form_locked", False):
+            return
+        role = _CITY_ROLE_BY_LABEL.get(self._city_role_var.get(), "")
+        for iid in self._city_layer_tree.selection():
+            row = self._city_layers[iid]
+            row["role"] = role
+            if not role:
+                row["enabled"] = False
+            self._render_city_layer(iid)
+        self._sync_city_controls()
+        self._refresh_city_fields(guess=True)
+
+    def _enable_city_selection(self, enabled):
+        if getattr(self, "_form_locked", False):
+            return
+        for iid in self._city_layer_tree.selection():
+            row = self._city_layers[iid]
+            row["enabled"] = enabled and bool(row["role"])
+            self._render_city_layer(iid)
+        self._sync_city_controls()
+        self._refresh_city_fields(guess=enabled)
+
+    def _city_double_click(self, event):
+        if getattr(self, "_form_locked", False) or self._city_layer_tree.identify_column(event.x) != "#1":
+            return
+        iid = self._city_layer_tree.identify_row(event.y)
+        if iid in self._city_layers:
+            self._city_layer_tree.selection_set(iid)
+            self._enable_city_selection(not self._city_layers[iid]["enabled"])
+        return "break"
+
+    def _remove_city_selection(self):
+        if getattr(self, "_form_locked", False):
+            return
+        for iid in self._city_layer_tree.selection():
+            row = self._city_layers.pop(iid)
+            self._city_field_cache.pop(row["path"], None)
+            self._city_layer_tree.delete(iid)
+        self._sync_city_controls()
+        self._refresh_city_fields()
+
+    def _refresh_city_fields(self, guess=False):
+        common = None
+        for row in self._city_layers.values():
+            if row["role"] != "building" or not row["enabled"]:
+                continue
+            path = row["path"]
+            if path not in self._city_field_cache:
+                try:
+                    self._city_field_cache[path] = read_fields(path)
+                except Exception:
+                    # A missing/unreadable DBF must not prevent editing the task.
+                    continue
+            fields = self._city_field_cache[path]
+            lower_fields = {field.casefold() for field in fields}
+            common = fields if common is None else [field for field in common if field.casefold() in lower_fields]
+        combo = self.widgets["shp_city_height_field"][0]
+        combo.configure(values=common or [])
+        var = self.vars["shp_city_height_field"]
+        if guess and common and var.get() in ("", "Height"):
+            if var.get().casefold() not in {field.casefold() for field in common}:
+                guessed = guess_height_field(common)
+                if guessed:
+                    var.set(guessed)
 
     def _pick_shp(self):
         init = os.path.join(BASE, "input")
@@ -1538,8 +1833,16 @@ class App:
         """tk 变量 -> task_spec.build_command 认得的字段字典。"""
         v = {k: var.get() for k, var in self.vars.items()}
         v["mode"] = self.var_mode.get()
+        if v["mode"] == "shp_city_scene":
+            v["out"] = v["shp_city_out"]
+            v["shp_city_layers"] = [(row["role"], row["path"]) for row in self._city_layers.values()
+                                     if row["enabled"]]
+            v["shp_city_building_style"] = SHP_CITY_STYLE_NAME[v["shp_city_building_style"]]
+            v["shp_city_grass_style"] = next(key for key, label in GRASS_STYLES.items()
+                                           if label == v["shp_city_grass_style"])
+            v["shp_city_out_format"] = FORMAT_NAME[v["shp_city_out_format"]]
         if v["mode"] == "osm_city_scene":
-            v["osm_building_style"] = BUILDING_STYLE_NAME.get(self.vars["osm_building_style"].get(), "futuristic")
+            v["osm_building_style"] = SHP_CITY_STYLE_NAME.get(self.vars["osm_building_style"].get(), "futuristic")
             v["osm_tree_mode"] = next((key for key, label in TREE_MODES.items()
                                        if label == self.vars["osm_tree_mode"].get()), "all")
             v["osm_tree_types"] = ",".join(
@@ -1579,7 +1882,8 @@ class App:
             return
         v = self._values()
         script = {"gcj": GCJ_SCRIPT, "terrain": TERRAIN_SCRIPT,
-                  "osm_city_scene": OSM_CITY_SCRIPT, "pbf_clip": os.path.join(BASE, "osmium_tools.py")}.get(v["mode"], SCRIPT)
+                  "osm_city_scene": OSM_CITY_SCRIPT, "shp_city_scene": SHP_CITY_SCRIPT,
+                  "pbf_clip": os.path.join(BASE, "osmium_tools.py")}.get(v["mode"], SCRIPT)
         if not os.path.exists(script):
             messagebox.showerror("缺少脚本", f"找不到 {script}", parent=self.root)
             return
@@ -1594,12 +1898,13 @@ class App:
         except (OSError, ValueError, TypeError) as exc:
             self._append_log(f"[保存配置失败] {exc}\n", "err")
         self._append_log(" ".join(f'"{a}"' if " " in a else a for a in args[2:]) + "\n\n")
+        self._city_progress_label = ""
         self.cancelled = False
         self.done = False
         self.phase = "scan" if v["mode"] == "osgb" else "prep"
         self._t0 = time.time()
         self.status_var.set("OSMIUM 处理中…" if v["mode"] == "pbf_clip"
-                            else "城市场景生成中…" if v["mode"] == "osm_city_scene"
+                            else "城市场景生成中…" if v["mode"] in ("osm_city_scene", "shp_city_scene")
                             else "地形生成中…" if v["mode"] == "terrain"
                             else "纠偏中…" if v["mode"] == "gcj" else "转换中…")
         if self.phase == "scan":
@@ -1607,6 +1912,7 @@ class App:
         else:
             self.phase_var.set("OSMIUM 处理中…" if v["mode"] == "pbf_clip"
                               else "读取 OSM 数据…" if v["mode"] == "osm_city_scene"
+                              else "读取 SHP 图层…" if v["mode"] == "shp_city_scene"
                               else "读取 DEM…" if v["mode"] == "terrain"
                               else "影像纠偏中…" if v["mode"] == "gcj" else "预处理中…")
         self.progress.configure(mode="indeterminate")
@@ -1675,8 +1981,14 @@ class App:
         self.root.after(120, self._poll_log)
 
     def _on_log_line(self, text):
-        # 阶段标记来自 build_3dtiles.py / dem_terrain.py 的固定输出行；转换器 exe 主阶段无输出
-        if text.startswith("运行:"):
+        # 阶段标记来自各转换脚本的固定输出行；转换器 exe 主阶段无输出
+        layer_progress = re.match(r"图层 (\d+/\d+)：", text) if self._task.get("mode") == "shp_city_scene" else None
+        if layer_progress:
+            self.phase = "convert"
+            self._city_progress_label = f"处理图层 {layer_progress[1]}…"
+        elif text.startswith("已生成 ") and self._task.get("mode") == "shp_city_scene":
+            self.phase = "wrap"
+        elif text.startswith("运行:"):
             self.phase = "convert"
         elif text.startswith(("开始：", "瓦片划分：", "进度:")):
             self.phase = "convert"
@@ -1705,6 +2017,10 @@ class App:
                     n = count_terrain((self._task.get("out") or "").strip())
                     if n:
                         suffix = f" 已生成 {n} 个瓦片"
+            elif self._task.get("mode") == "shp_city_scene":
+                base = {"prep": "读取 SHP 图层…", "wrap": "写出场景…"}.get(
+                    self.phase, self._city_progress_label or "生成场景瓦片…")
+                suffix = ""
             else:
                 base = {"scan": "读 metadata.xml…", "prep": "预处理中…", "convert": "转换中…",
                         "patch": "写回纠偏矩阵…", "wrap": "收尾…"}.get(self.phase, "转换中…")
@@ -1748,6 +2064,9 @@ class App:
                 self._append_log(f"\n[完成] 输出：{self._task.get('tif_out')}\n", "ok")
             elif self._task.get("mode") == "terrain":
                 self._append_log(f"\n[完成] layer.json：{os.path.join(out, 'layer.json')}\n", "ok")
+            elif self._task.get("mode") == "shp_city_scene":
+                self._append_log(f"\n[完成] tileset.json：{os.path.join(out, 'tileset.json')}\n"
+                                 f"[预览] {os.path.join(out, 'index.html')}\n", "ok")
             elif self._task.get("no_convert"):
                 self._append_log("\n[完成] 只做了预处理，未调用转换器\n", "ok")
             else:
@@ -1783,6 +2102,8 @@ class App:
             out = os.path.dirname(os.path.abspath(path)) if path else ""
         elif self.var_mode.get() == "gcj":
             out = os.path.dirname(self.vars["tif_out"].get().strip())
+        elif self.var_mode.get() == "shp_city_scene":
+            out = self.vars["shp_city_out"].get().strip()
         else:
             out = self.vars["out"].get().strip()
         if out and os.path.isdir(out):
