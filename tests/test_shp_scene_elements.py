@@ -80,6 +80,25 @@ class TestShpSceneElements(unittest.TestCase):
         self.assertTrue(coverage.equals(unary_union([p.geom for p in source])))
         self.assertEqual(stats['water_overlap_fully_covered'], 1)
 
+    def test_tunnel_portal_has_one_owner_across_spatial_fragments(self):
+        from collections import Counter
+        from shapely.geometry import LineString
+        from shp_scene_elements import _append_tunnel_portals
+        calls = Counter()
+        def count(part, *args):
+            for end, _ in part.tags.get('tunnel_portals', ()):
+                calls[(part.source, end)] += 1
+            return _append_tunnel_portals(part, *args)
+        path = self._source('tunnel-seam', 3, ('fclass', 'tunnel', 'layer'), [
+            ([[(106.559, 29.55), (106.56, 29.55)]], ('primary', 'F', '0')),
+            ([[(106.56, 29.55), (106.566, 29.55)]], ('primary', 'T', '-1')),
+        ])
+        with patch('shp_scene_elements._append_tunnel_portals', side_effect=count):
+            result = build_layer(path, 'road', self.root / 'tunnel-seam-output', tile_size=32, workers=1)
+        self.assertGreater(result['geometry_cells'], 1)
+        self.assertEqual(result['road_tunnel_portals'], 1)
+        self.assertEqual(sum(calls.values()), 1)
+
     def test_road_full_extent_layers_and_style(self):
         path = self._source("roads", 3, ("fclass", "bridge", "tunnel", "layer", "oneway"), [
             ([[(106.56, 29.55), (106.561, 29.5502)]], ("primary", "F", "F", "0", "B")),
@@ -88,11 +107,16 @@ class TestShpSceneElements(unittest.TestCase):
         ])
         out = self.root / "road"
         result = build_layer(path, "road", out)
-        self.assertEqual(result["features"], 2)
+        self.assertEqual(result["features"], 3)
         self.assertEqual(result["source_records"], 3)
         self.assertEqual(result["bridge_segments"], 1)
-        self.assertEqual(result["below_ground_layer_segments_omitted"], 1)
-        self.assertEqual(result["category_counts"], {"primary": 1, "primary_link": 1})
+        self.assertEqual(result["road_tunnel_depth_estimates"], 1)
+        self.assertEqual(result["road_tunnel_features"], 1)
+        self.assertLess(result["region"][4], -5)
+        metadata = json.loads((out / result['metadata']).read_text(encoding='utf-8'))
+        self.assertFalse(metadata['surveyed_elevations'])
+        self.assertEqual(metadata['tunnels'][0]['tunnel'], 'yes')
+        self.assertEqual(result["category_counts"], {"primary": 1, "primary_link": 1, "footway": 1})
         self.assertGreater(math.degrees(result["region"][2]), 107.2)
         self.assertGreater(result["region"][5], 4.5)
         tileset = self._tiles(out)

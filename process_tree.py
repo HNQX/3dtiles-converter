@@ -14,6 +14,8 @@ build_3dtiles.py 还会再拉起 _3dtile.exe：只 kill Python 父进程的话�
 import os
 import signal
 import subprocess
+import tempfile
+from pathlib import Path
 
 # Windows Job Object 常量与结构（ctypes 手工声明，避免引第三方包）
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -123,6 +125,16 @@ class TreeProcess:
     def wait(self, timeout=None):
         return self.proc.wait(timeout)
 
+    def request_cancel(self):
+        """Signal a city build to unwind; retain hard cancellation for other tools."""
+        if self.poll() is not None:
+            return
+        token = getattr(self, "_cancel_file", None)
+        if token is not None:
+            token.touch(exist_ok=True)
+        else:
+            self.kill()
+
     def kill(self):
         """终止整棵进程树（含脚本再拉起的 _3dtile.exe）。"""
         if self._job is not None:
@@ -144,7 +156,26 @@ class TreeProcess:
         if self._job is not None:
             self._kernel.CloseHandle(self._job)
             self._job = None
+        cache = getattr(self, "_cancel_cache", None)
+        if cache is not None:
+            cache.cleanup()
+            self._cancel_cache = None
 
 
-def popen(args, **kwargs):
-    return TreeProcess(args, **kwargs)
+def popen(args, *, scene_cache=None, **kwargs):
+    if scene_cache is None:
+        return TreeProcess(args, **kwargs)
+    root = Path(scene_cache).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    cache = tempfile.TemporaryDirectory(prefix="scene-control-", dir=root)
+    token = Path(cache.name) / "cancel.request"
+    env = dict(kwargs.pop("env", None) or os.environ)
+    env["TILES_SCENE_CANCEL_FILE"] = str(token)
+    try:
+        proc = TreeProcess(args, env=env, **kwargs)
+    except BaseException:
+        cache.cleanup()
+        raise
+    proc._cancel_cache = cache
+    proc._cancel_file = token
+    return proc

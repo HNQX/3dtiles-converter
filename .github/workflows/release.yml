@@ -33,7 +33,7 @@ jobs:
           # 瘦身：去掉运行时用不到的测试套件与 IDLE
           Remove-Item -Recurse -Force "$target\Lib\test" -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force "$target\Lib\idlelib" -ErrorAction SilentlyContinue
-          & "$target\python.exe" -c "import tkinter, numpy, rasterio, shapefile, pyproj, osmium, shapely; from shapely import make_valid; print('bundle imports OK')"
+          & "$target\python.exe" -c "import tkinter, numpy, rasterio, shapefile, pyproj, osmium, shapely; from shp_meshopt import ensure_available; ensure_available(); print('bundle imports and Meshopt OK')"
           if ($LASTEXITCODE -ne 0) { throw 'bundle import self-check failed' }
           & "$target\python.exe" -c "import app_version; assert app_version.VERSION == '${{ github.ref_name }}'.removeprefix('v'); print('version', app_version.VERSION)"
           if ($LASTEXITCODE -ne 0) { throw 'source version does not match release tag' }
@@ -61,14 +61,14 @@ jobs:
       - name: Verify city scene generation
         shell: pwsh
         run: |
-          & "$env:GITHUB_WORKSPACE\python\python.exe" -m unittest tests.test_building_textures tests.test_shp_city_scene tests.test_osm_elements tests.test_water_presets -q
+          & "$env:GITHUB_WORKSPACE\python\python.exe" -m unittest tests.test_building_textures tests.test_shp_city_scene tests.test_shp_scene_lod tests.test_shp_meshopt tests.test_shp_build_workers tests.test_shp_element_workers tests.test_osm_elements tests.test_osm_road_continuity tests.test_osm_scene tests.test_osm_water_lod tests.test_scene_readme tests.test_shp_tunnels tests.test_shp_road_approaches tests.test_scene_run tests.test_process_tree tests.test_road_mesh_batching tests.test_water_presets -q
           if ($LASTEXITCODE -ne 0) { throw 'City scene tests failed' }
 
       - name: Pack
         shell: pwsh
         run: |
           $zip = "$env:RUNNER_TEMP\3dtiles-converter-${{ github.ref_name }}-win64.zip"
-          7z a -tzip $zip . "-xr!.git" "-xr!.github" "-xr!.gitattributes" "-xr!.gitignore" "-xr!.dockerignore" "-xr!*.zip" "-xr!Dockerfile" "-xr!docker-compose.yml" "-xr!input" "-xr!output" "-xr!.temp" "-xr!__pycache__"
+          7z a -tzip $zip . "-xr!.git" "-xr!.github" "-xr!.gitattributes" "-xr!.gitignore" "-xr!.dockerignore" "-xr!*.zip" "-xr!Dockerfile" "-xr!docker-compose.yml" "-xr!input" "-xr!output" "-xr!.temp" "-xr!.3dtiles-converter-cache" "-xr!__pycache__"
           if ($LASTEXITCODE -ne 0) { throw '7z failed' }
           $zipList = (& 7z l -slt $zip) -replace '\\', '/'
           foreach ($file in @(
@@ -81,7 +81,10 @@ jobs:
           }
           foreach ($name in @(
             'osmium_tools.py', 'pbf_clip.py', 'tree_styles.py', 'tree_preview.py', 'vegetation_textures.py',
-            'shp_city_scene.py', 'shp_scene_elements.py',
+            'osm_city_scene.py', 'osm_scene_elements.py', 'osm_water_lod.py', 'osm_preview.py',
+            'shp_city_scene.py', 'shp_scene_elements.py', 'shp_scene_taxonomy.py', 'shp_scene_lod.py', 'shp_scene_lod_preview.html',
+            'shp_meshopt.py', 'bin/meshoptimizer/encoder.wasm', 'bin/meshoptimizer/decoder.wasm', 'bin/meshoptimizer/LICENSE.md',
+            'scene_run.py', 'scene_readme.py', 'process_tree.py',
             'assets/vegetation/grass004-natural-1k.png', 'assets/vegetation/flowers-natural.png',
             'assets/vegetation/shrub-natural.png', 'assets/vegetation/rock-natural.png', 'assets/vegetation/SOURCES.md'
           )) {

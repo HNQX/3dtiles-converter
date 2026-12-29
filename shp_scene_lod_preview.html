@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHP 城市场景 LOD · 椭球预览</title>
+<link rel="stylesheet" href="__CESIUM_BASE__Widgets/widgets.css">
+<script src="__CESIUM_BASE__Cesium.js"></script>
+<style>
+html,body,#map{margin:0;width:100%;height:100%;overflow:hidden} #controls{position:absolute;left:12px;top:12px;max-width:min(520px,90vw);padding:10px;background:#192335;color:#fff;font:14px system-ui} button{padding:6px;margin:4px} #status{display:block}
+</style>
+<div id="map"></div>
+<div id="controls"><strong>SHP 城市场景 LOD（关闭 DEM 与在线底图）</strong><br>
+<button id="overview">场景概览</button><button id="middle">场景中距</button><button id="center">场景近景</button>
+<span id="status" role="status">正在初始化…</span></div>
+<script>
+(async () => {
+    const status = document.getElementById('status');
+    try {
+        const viewer = new Cesium.Viewer('map', {
+            baseLayer: false,
+            terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+            baseLayerPicker: false, animation: false, timeline: false,
+            geocoder: false, infoBox: false, selectionIndicator: false,
+            requestRenderMode: true, maximumRenderTimeChange: Infinity
+        });
+        viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString('#344358');
+        const go = (lon, lat, height) => viewer.camera.flyTo({
+            destination: Cesium.Cartesian3.fromDegrees(lon, lat, height),
+            orientation: {heading: 0, pitch: -Cesium.Math.PI_OVER_TWO, roll: 0}, duration: 1
+        });
+        const [lon, lat, height] = __SCENE_CAMERA__;
+        const middle = document.getElementById('middle');
+        const buildingCamera = __BUILDING_CAMERA__;
+        middle.hidden = !buildingCamera;
+        const [targetLon, targetLat, roof] = buildingCamera || [lon, lat, 0];
+        document.getElementById('overview').onclick = () => go(lon, lat, height);
+        middle.onclick = () => go(targetLon, targetLat, roof + Math.max(1000, viewer.scene.drawingBufferHeight * 2.6));
+        document.getElementById('center').onclick = () => go(targetLon, targetLat, roof + Math.min(450, height / 5));
+        viewer.camera.setView({destination: Cesium.Cartesian3.fromDegrees(lon, lat, height),
+            orientation: {heading: 0, pitch: -Cesium.Math.PI_OVER_TWO, roll: 0}});
+        const tileset = await Cesium.Cesium3DTileset.fromUrl('tileset.json', {
+            maximumScreenSpaceError: 24, dynamicScreenSpaceError: false,
+            cacheBytes: 256 * 1024 * 1024, maximumCacheOverflowBytes: 128 * 1024 * 1024
+        });
+        viewer.scene.primitives.add(tileset);
+        status.textContent = __HAS_WATER_OVERVIEW__ ? '入口已打开；远景只显示水面，近景加载原始细节。' : '入口已打开；无合格远景水面，仅索引原始细节。';
+        tileset.loadProgress.addEventListener((pending, processing) => {
+            status.textContent = pending || processing ? `瓦片：等待 ${pending}，解析 ${processing}` : '当前视角已加载。';
+        });
+        tileset.tileFailed.addEventListener(event => {
+            status.textContent = `瓦片加载失败：${event.url}`;
+            console.error(event);
+        });
+    } catch (error) {
+        status.textContent = `预览失败：${error.message}`;
+        console.error(error);
+    }
+})();
+</script>
+</html>

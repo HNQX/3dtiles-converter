@@ -67,12 +67,15 @@ class PbfClipRoutingTests(unittest.TestCase):
         from osmium_tools import OPERATIONS, form_for
         root = tk.Tk()
         root.withdraw()
+        callback_errors = mock.Mock()
+        root.report_callback_exception = callback_errors
         try:
             with tempfile.TemporaryDirectory() as config_directory:
                 app = build_3dtiles_gui.App(root, config_path=Path(config_directory) / "config.json")
             for operation in list(OPERATIONS) * 2:
                 app.vars["osmium_operation"].set(operation)
                 root.update_idletasks()
+                callback_errors.assert_not_called()
                 form = form_for(operation)
                 expected = {0: True, 1: form["polygon"], 2: bool(form["parameter"]),
                             3: bool(form["output"]), 5: bool(form["secondary"])}

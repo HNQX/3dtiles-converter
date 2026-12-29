@@ -141,6 +141,7 @@ class App:
         self._restoring_config = False
         self.proc = None
         self.cancelled = False
+        self._close_after_task = False
         self.done = True
         self.phase = "prep"
         self._t0 = 0.0
@@ -178,6 +179,7 @@ class App:
             "shp_city_out_format": tk.StringVar(value=FORMATS[0][0]),
             "shp_city_tile_size": tk.StringVar(value="256"),
             "shp_city_workers": tk.StringVar(value="0"),
+            "shp_city_compression": tk.StringVar(value="meshopt"),
             "shp_city_bbox": tk.StringVar(),
             "out": tk.StringVar(),
             "height_field": tk.StringVar(value="Height"),
@@ -421,6 +423,7 @@ class App:
                     value = self.vars[key].get()
                     combo.configure(values=[value] if value else [])
             self._apply_mode()
+            self._refresh_form_layout()
             self._sync_plant_controls()
             self._on_terr_format()
             self._sync_calc_btns()
@@ -541,6 +544,7 @@ class App:
                 content.pack(fill="x", pady=(8, 0))
             else:
                 content.pack_forget()
+            self._refresh_form_layout()
 
         button = ttk.Checkbutton(section, text="展开高级参数", variable=toggle,
                                  command=toggle_content)
@@ -565,28 +569,13 @@ class App:
 
         # 左表单 / 右日志：日志占满整列高度，分隔条可拖动调宽
         pane = ttk.PanedWindow(main, orient="horizontal")
-        # 左侧表单套一层可滚动画布：窗口再矮也能滚到所有选项， scrollbar 按需出现
-        left_wrap = ttk.Frame(pane)
-        left_wrap.columnconfigure(0, weight=1)
-        left_wrap.rowconfigure(0, weight=1)
-        self._form_scrolling = False
-        self._form_canvas = tk.Canvas(left_wrap, highlightthickness=0, borderwidth=0,
-                                      width=760, height=600)
-        self._form_canvas.grid(row=0, column=0, sticky="nsew")
-        self._form_vsb = ttk.Scrollbar(left_wrap, orient="vertical",
-                                       command=self._form_canvas.yview)
-        self._form_canvas.configure(yscrollcommand=self._form_scroll_set)
-        left = ttk.Frame(self._form_canvas)
-        self._form_win = self._form_canvas.create_window((0, 0), window=left, anchor="nw")
-        left.bind("<Configure>", self._form_area_changed)
-        self._form_canvas.bind("<Configure>", self._form_canvas_changed)
-        self._form_canvas.bind_all("<MouseWheel>", self._on_form_wheel)
-        try:
-            self._form_canvas.configure(
-                background=ttk.Style().lookup("TFrame", "background"))
-        except tk.TclError:
-            pass
-        pane.add(left_wrap, weight=3)
+        left = ttk.Frame(pane)
+        pane.add(left, weight=3)
+        self._form_views = {}
+        self._form_layouts = {}
+        self._form_wheel_tag = f"FormWheel{id(self)}"
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_class(self._form_wheel_tag, sequence, self._on_form_wheel)
 
         # 共享字段（输出目录、高程偏移、转换器
         # 路径等）在多个页签各建一个控件，绑同一 StringVar，切页签不丢值。
@@ -608,16 +597,16 @@ class App:
         self.notebook.add(page_terrain, text="DEM 地形")
         page_clip = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(page_clip, text="OSMIUM 工具")
+        self.notebook.enable_traversal()
         self._tab_modes = {str(page): mode for page, mode in (
             (page_shp, "shp"), (page_osm, "osm_city_scene"), (page_city, "shp_city_scene"),
             (page_osgb, "osgb"), (page_gcj, "gcj"), (page_terrain, "terrain"), (page_clip, "pbf_clip"))}
-        self._build_shp_page(page_shp)
-        self._build_osm_page(page_osm)
-        self._build_osgb_page(page_osgb)
-        self._build_gcj_page(page_gcj)
-        self._build_terrain_page(page_terrain)
-        self._build_shp_city_page(page_city)
-        self._build_pbf_clip_page(page_clip)
+        # Tab headers stay fixed; each page keeps its own scroll position.
+        for page, builder in ((page_shp, self._build_shp_page), (page_osm, self._build_osm_page),
+                              (page_osgb, self._build_osgb_page), (page_gcj, self._build_gcj_page),
+                              (page_terrain, self._build_terrain_page), (page_city, self._build_shp_city_page),
+                              (page_clip, self._build_pbf_clip_page)):
+            self._build_scrollable_page(page, builder)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab)
 
         logbox = ttk.LabelFrame(pane, text="运行日志", padding=12)
@@ -732,6 +721,7 @@ class App:
             else:
                 presets.grid_remove()
             self.osmium_hint.set(form["hint"] + ("。结果显示在运行日志。" if not form["output"] else "。输出格式 " + form["suffix"]))
+            self._refresh_form_layout()
         self.vars["osmium_operation"].trace_add("write", refresh)
         refresh()
 
@@ -824,12 +814,13 @@ class App:
 
     def _build_shp_city_page(self, page):
         layers = ttk.LabelFrame(page, text="SHP 图层", padding=8)
-        layers.pack(fill="x")
+        layers.pack(fill="both", expand=True)
         self._city_layers = {}
         self._city_field_cache = {}
         self._city_source_dir = ""
         self._city_role_var = tk.StringVar(value=_CITY_UNASSIGNED)
         self._city_layers_info = tk.StringVar(value="")
+        self._city_selection_path = tk.StringVar(value="")
 
         source_buttons = ttk.Frame(layers)
         source_buttons.pack(fill="x")
@@ -838,31 +829,26 @@ class App:
             button = ttk.Button(source_buttons, text=label, command=handler)
             button.pack(side="left", padx=(0, 5))
             self._btns[key] = [button]
-        ttk.Label(layers, text="只生成标为「是」的图层。扫描仅列出候选；选中一行或多行可改用途、启用或移除。",
-                  foreground="#66758a", wraplength=540).pack(anchor="w", pady=(5, 3))
+        tip = ttk.Label(layers, text="扫描只列出候选；双击「生成」列可切换，按 Ctrl 或 Shift 可多选。",
+                        foreground="#66758a")
+        self._pack_wrapping_hint(tip, pady=(5, 3))
 
         listing = ttk.Frame(layers)
-        listing.pack(fill="x")
+        listing.pack(fill="both", expand=True)
         table_font = tkfont.nametofont("TkDefaultFont", root=self.root)
         line_height = table_font.metrics("linespace")
         table_style = "ShpCity.Treeview"
         # ttk's theme row height is in pixels and may not scale with the font.
         ttk.Style(self.root).configure(table_style, font=table_font,
                                        rowheight=line_height + max(6, line_height // 3))
-        self._city_layer_tree = tree = ttk.Treeview(listing, show="headings", height=8, style=table_style,
+        self._city_layer_tree = tree = ttk.Treeview(listing, show="headings", height=3, style=table_style,
                                                    columns=("enabled", "role", "path"), selectmode="extended")
         for col, label, width, sample in (("enabled", "生成", 55, "生成"), ("role", "用途", 88, "水系线"),
                                           ("path", "SHP 文件", 285, "SHP 文件")):
             width = max(width, table_font.measure(sample) + 18)
             tree.heading(col, text=label)
             tree.column(col, width=width, minwidth=width if col != "path" else 140, stretch=(col == "path"))
-        vertical = ttk.Scrollbar(listing, orient="vertical", command=tree.yview)
-        horizontal = ttk.Scrollbar(listing, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-        tree.grid(row=0, column=0, sticky="nsew")
-        vertical.grid(row=0, column=1, sticky="ns")
-        horizontal.grid(row=1, column=0, sticky="ew")
-        listing.columnconfigure(0, weight=1)
+        tree.pack(fill="both", expand=True)
         tree.bind("<<TreeviewSelect>>", self._sync_city_controls)
         tree.bind("<Double-Button-1>", self._city_double_click)
 
@@ -878,24 +864,29 @@ class App:
             button = ttk.Button(edit, text=label, command=handler, width=6)
             button.pack(side="left", padx=(0, 5))
             self._btns[key] = [button]
-        ttk.Label(layers, textvariable=self._city_layers_info,
-                  foreground="#66758a").pack(anchor="w", pady=(5, 0))
+        selected_path = ttk.Frame(layers)
+        selected_path.pack(fill="x", pady=(5, 0))
+        ttk.Label(selected_path, textvariable=self._city_layers_info, foreground="#66758a").pack(side="left")
+        ttk.Entry(selected_path, textvariable=self._city_selection_path, state="readonly", width=12).pack(
+            side="left", fill="x", expand=True, padx=(8, 0))
 
         output = ttk.LabelFrame(page, text="场景输出", padding=8)
         output.pack(fill="x", pady=(8, 0))
         self._row(output, 0, "shp_city_out", "输出目录", browse=self._pick_city_out,
-                  hint="请选择空目录，或输入新目录。场景使用统一的平面基准，不采样 DEM。")
+                  hint="请选择空目录或新目录。场景不采样 DEM；有合格水面时，LOD1 仅水面、LOD2 完整细节；无合格水面时仅输出细节索引。")
         self._row(output, 1, "shp_city_height_field", "建筑高度字段", values=[], editable=True,
                   hint="所有启用的建筑 SHP 共用一个高度字段（单位：米）")
         self._row(output, 2, "shp_city_building_style", "建筑外观", values=list(SHP_CITY_STYLES.values()))
         self._row(output, 3, "shp_city_out_format", "输出格式", values=list(FORMAT_NAME))
         self._row(output, 4, "shp_city_tile_size", "瓦片边长(m)")
-        self._row(output, 5, "shp_city_workers", "瓦片进程数", hint="0 为自动，1 为单进程")
+        self._row(output, 5, "shp_city_workers", "瓦片进程数", hint="0 为自动，1 为单进程；适用于建筑和其他图层")
         self._row(output, 6, "shp_city_bbox", "WGS84 bbox",
                   hint="默认留空，不裁剪。可显式填写最小经度,最小纬度,最大经度,最大纬度，裁剪所有启用图层。")
         self._row(output, 7, "shp_city_grass_style", "草地纹理", values=list(GRASS_STYLES.values()))
         ttk.Button(output, text="草地预览", command=lambda: self._preview_grass("shp_city_grass_style")).grid(
             row=8, column=1, sticky="w", padx=4, pady=3)
+        self._row(output, 9, "shp_city_compression", "建筑压缩", values=["meshopt", "none"],
+                  hint="meshopt 无损保留近景细节；旧客户端不支持时选 none。")
         self._sync_city_controls()
 
     def _build_osm_page(self, page):
@@ -920,7 +911,7 @@ class App:
         ttk.Checkbutton(output, text="仅生成建筑（调试）",
                         variable=self.vars["osm_buildings_only"]).grid(
             row=3, column=1, sticky="w", padx=4, pady=3)
-        ttk.Label(output, text="默认生成建筑、道路轨道、水面、绿地及设施要素。",
+        ttk.Label(output, text="默认生成完整城市要素；有合格水面时，LOD1 仅水面、LOD2 完整细节。",
                   wraplength=480).grid(row=4, column=1, sticky="w", padx=4, pady=3)
 
         tree_box = ttk.LabelFrame(output, text="植物", padding=5)
@@ -1221,36 +1212,94 @@ class App:
                 else:
                     hl.configure(text=text)
 
-    def _form_scroll_set(self, first, last):
-        self._form_vsb.set(first, last)
-        self._sync_form_scrollbar()
+    def _build_scrollable_page(self, page, builder):
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(page, highlightthickness=0, borderwidth=0, width=650, height=1,
+                           yscrollincrement=1, background=ttk.Style(self.root).lookup("TFrame", "background"))
+        canvas.grid(row=0, column=0, sticky="nsew")
+        bar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        body = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, window=body, anchor="nw")
+        self._form_views[page] = canvas
+        self._form_views[canvas] = canvas
 
-    def _form_area_changed(self, _e):
-        self._form_canvas.configure(scrollregion=self._form_canvas.bbox("all"))
-        self._sync_form_scrollbar()
+        # The embedded frame needs its natural height even when it is taller
+        # than the viewport. Coalesce child geometry changes after Tk lays out.
+        scheduled = None
 
-    def _form_canvas_changed(self, e):
-        self._form_canvas.itemconfigure(self._form_win, width=e.width)
-        self._sync_form_scrollbar()
+        def update_layout():
+            nonlocal scheduled
+            scheduled = None
+            layout()
 
-    def _sync_form_scrollbar(self):
-        """内容装得下就藏起滚动条并回到顶部；装不下才显示，保证选项不被裁掉。"""
-        box = self._form_canvas.bbox("all")
-        self._form_scrolling = bool(box) and box[3] > self._form_canvas.winfo_height() + 1
-        if self._form_scrolling:
-            self._form_vsb.grid(row=0, column=1, sticky="ns")
-        else:
-            self._form_vsb.grid_remove()
-            self._form_canvas.yview_moveto(0)
+        def schedule_layout(_event=None):
+            nonlocal scheduled
+            if scheduled is None and canvas.winfo_ismapped():
+                scheduled = self.root.after_idle(update_layout)
+
+        def cancel_layout(_event):
+            nonlocal scheduled
+            if scheduled is not None:
+                self.root.after_cancel(scheduled)
+                scheduled = None
+
+        # Leave height automatic when content overflows: a requested-size
+        # change (e.g. adding rows) then produces a body Configure notification.
+        def layout(_event=None):
+            view_height, width = canvas.winfo_height(), canvas.winfo_width()
+            height = body.winfo_reqheight()
+            overflow = height > view_height
+            canvas.itemconfigure(window, width=width, height=0 if overflow else view_height)
+            canvas.configure(scrollregion=(0, 0, width, max(height, view_height)))
+            if overflow and not bar.winfo_manager():
+                bar.grid(row=0, column=1, sticky="ns")
+            elif not overflow and bar.winfo_manager():
+                bar.grid_remove()
+                canvas.yview_moveto(0)
+
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.bind("<Configure>", schedule_layout)
+        body.bind("<Configure>", schedule_layout)
+        canvas.bind("<Map>", schedule_layout)
+        canvas.bind("<Destroy>", cancel_layout)
+        builder(body)
+
+        def register(widget):
+            widget.bindtags((self._form_wheel_tag, *widget.bindtags()))
+            for child in widget.winfo_children():
+                register(child)
+
+        register(page)
+        # A fixed-height canvas window does not emit Configure when only its
+        # requested height changes; explicitly refresh after expanding controls.
+        self._form_layouts[page] = schedule_layout
+        schedule_layout()
+
+    def _refresh_form_layout(self):
+        page = self.notebook.select()
+        if page:
+            schedule = self._form_layouts.get(self.notebook.nametowidget(page))
+            if schedule:
+                schedule()
 
     def _on_form_wheel(self, event):
-        """滚轮只在左侧表单区域生效，不干扰右侧日志自己的滚动。"""
-        w = self.root.winfo_containing(event.x_root, event.y_root)
-        while w is not None and w is not self._form_canvas:
-            w = getattr(w, "master", None)
-        if w is None or not self._form_scrolling:
+        widget = event.widget
+        while widget is not None and widget not in self._form_views:
+            widget = getattr(widget, "master", None)
+        if widget is None:
             return
-        self._form_canvas.yview_scroll(int(-event.delta / 120) * 3, "units")
+        canvas = self._form_views[widget]
+        # Explicit pixel increments keep one notch independent of the window height.
+        number = getattr(event, "num", None)
+        delta = 120 if number == 4 else -120 if number == 5 else event.delta
+        pixels = round(-delta * 48 / 120)
+        if pixels and canvas.yview() != (0.0, 1.0):
+            canvas.yview_scroll(pixels, "units")
+        # Consume before the Treeview/Combobox class bindings, including when
+        # the page fits: hovering never scrolls an inner table or edits a value.
+        return "break"
+
 
     def _on_building_style(self):
         if BUILDING_STYLE_NAME.get(self.vars["building_style"].get()) in ("futuristic", "dark"):
@@ -1333,6 +1382,24 @@ class App:
             self._on_terr_format()
             self._sync_calc_btns()
 
+    @staticmethod
+    def _pack_wrapping_hint(label, **pack_options):
+        # Wrapping may change the requested height, but must not resize the
+        # field horizontally and feed back into its next wrap width.
+        label.configure(width=1)
+        label.pack(fill="x", **pack_options)
+
+        wrap_width = None
+
+        def wrap(event):
+            nonlocal wrap_width
+            width = max(1, event.width)
+            if wrap_width != width:
+                label.configure(wraplength=width)
+                wrap_width = width
+
+        label.bind("<Configure>", wrap)
+
     def _row(self, parent, r, key, label, browse=None, hint=None, btn_text="浏览…",
              values=None, editable=False, combo_width=26, btn_key=None):
         pad = dict(padx=4, pady=5)
@@ -1358,9 +1425,7 @@ class App:
         if hint:
             hl = ttk.Label(field, text=hint, foreground="#66758a", wraplength=450,
                            justify="left")
-            hl.pack(fill="x", anchor="w", pady=(3, 0))
-            field.bind("<Configure>", lambda event, label=hl:
-                       label.configure(wraplength=max(100, event.width)))
+            self._pack_wrapping_hint(hl, pady=(3, 0))
             self._hints.setdefault(key, []).append(hl)
         parent.columnconfigure(1, weight=1)
 
@@ -1388,6 +1453,7 @@ class App:
             mode = self._tab_modes[self.notebook.select()]
         except (tk.TclError, KeyError):
             return
+        self._refresh_form_layout()
         if self._restoring_config or mode == self.var_mode.get():
             return
         self.var_mode.set(mode)
@@ -1566,12 +1632,19 @@ class App:
     def _render_city_layer(self, iid):
         row = self._city_layers[iid]
         self._city_layer_tree.item(iid, values=("是" if row["enabled"] else "否",
-                                              SHP_CITY_ROLES.get(row["role"], _CITY_UNASSIGNED), row["path"]))
+                                              SHP_CITY_ROLES.get(row["role"], _CITY_UNASSIGNED),
+                                              os.path.basename(row["path"])))
 
     def _sync_city_controls(self, _event=None):
         locked = getattr(self, "_form_locked", False)
         self._city_layer_tree.state(["disabled"] if locked else ["!disabled"])
-        selected = [self._city_layers[iid] for iid in self._city_layer_tree.selection()]
+        selected = [self._city_layers[iid] for iid in self._city_layer_tree.selection() if iid in self._city_layers]
+        height = max(3, len(self._city_layers))
+        if int(self._city_layer_tree.cget("height")) != height:
+            self._city_layer_tree.configure(height=height)
+            self._refresh_form_layout()
+        self._city_selection_path.set(selected[0]["path"] if len(selected) == 1 else
+                                      f"已选中 {len(selected)} 项" if selected else "选中图层后显示完整路径（可复制）")
         roles = {row["role"] for row in selected}
         role = next(iter(roles)) if len(roles) == 1 else ""
         self._city_role_var.set(SHP_CITY_ROLES.get(role, _CITY_UNASSIGNED))
@@ -1921,10 +1994,12 @@ class App:
         self.cancel_btn.configure(state="normal")
 
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        options = ({"scene_cache": os.path.join(BASE, ".temp")}
+                   if v["mode"] in ("osm_city_scene", "shp_city_scene") else {})
         try:
             self.proc = process_tree.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                            cwd=BASE, env=env,
-                                           creationflags=CREATE_NO_WINDOW)
+                                           creationflags=CREATE_NO_WINDOW, **options)
         except OSError as exc:
             # 启动失败必须回滚运行态，否则开始按钮永远 disabled、界面卡死
             self.done = True
@@ -1957,21 +2032,34 @@ class App:
             except Exception:
                 pass
             code = proc.wait()
-            proc.release()
-            self.log_q.put(("done", code))
+            try:
+                proc.release()
+            except OSError as exc:
+                self.log_q.put(f"[任务控制目录清理失败] {exc}")
+            finally:
+                self.log_q.put(("done", code))
 
     def _cancel(self):
         if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.request_cancel()
+            except OSError as exc:
+                self._append_log(f"\n[取消请求失败] {exc}\n", "err")
+                return False
             self.cancelled = True
-            self.proc.kill()  # 终止整棵进程树，含脚本再拉起的 _3dtile.exe
-            self.status_var.set("正在终止…")
+            self.cancel_btn.configure(state="disabled")
+            self.status_var.set("正在取消并清理…")
+        return True
 
     def _poll_log(self):
         try:
             while True:
                 item = self.log_q.get_nowait()
                 if isinstance(item, tuple) and item[0] == "done":
+                    closing = self._close_after_task
                     self._finished(item[1])
+                    if closing:
+                        return
                 elif isinstance(item, tuple) and item[0] == "geoid":
                     self._geoid_done(item[1], item[2], item[3])
                 else:
@@ -2036,6 +2124,12 @@ class App:
 
     def _finished(self, code):
         self.done = True
+        if self._close_after_task:
+            self._close_after_task = False
+            self._close_window()
+            return
+        if code == 0:
+            self.cancelled = False  # 提交阶段不可打断；若已发布，显示为成功
         self.progress.stop()
         self.progress.configure(mode="determinate", value=100 if code == 0 and not self.cancelled else 0)
         elapsed = max(0, int(time.time() - self._t0)) if self._t0 else 0
@@ -2065,8 +2159,9 @@ class App:
             elif self._task.get("mode") == "terrain":
                 self._append_log(f"\n[完成] layer.json：{os.path.join(out, 'layer.json')}\n", "ok")
             elif self._task.get("mode") == "shp_city_scene":
-                self._append_log(f"\n[完成] tileset.json：{os.path.join(out, 'tileset.json')}\n"
-                                 f"[预览] {os.path.join(out, 'index.html')}\n", "ok")
+                self._append_log(f"\n[完成] LOD 入口：{os.path.join(out, 'lod', 'tileset.json')}\n"
+                                 f"[LOD 预览] {os.path.join(out, 'lod', 'index.html')}\n"
+                                 f"[完整场景] {os.path.join(out, 'tileset.json')}\n", "ok")
             elif self._task.get("no_convert"):
                 self._append_log("\n[完成] 只做了预处理，未调用转换器\n", "ok")
             else:
@@ -2076,9 +2171,11 @@ class App:
             self._append_log(f"\n[失败] 退出码 {code}\n", "err")
 
     def _append_log(self, text, tag=None):
+        follow = self.log_text.yview()[1] >= 0.999
         self.log_text.configure(state="normal")
         self.log_text.insert("end", text, tag or self._line_tag(text))
-        self.log_text.see("end")
+        if follow:
+            self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
     def _clear_log(self):
@@ -2144,11 +2241,17 @@ class App:
         self.status_var.set("Web 界面：" + url)
 
     def _on_close(self):
+        if self._close_after_task:
+            return
         if self.proc and self.proc.poll() is None:
             if not messagebox.askokcancel(
-                    "退出", "转换仍在运行，退出会终止它。确定退出？", parent=self.root):
+                    "退出", "转换仍在运行。取消任务并在清理后退出？", parent=self.root):
                 return
-            self.proc.kill()  # 整棵进程树一起终止，不留后台转换器
+            self._close_after_task = self._cancel()
+            return
+        self._close_window()
+
+    def _close_window(self):
         if self.web_proc and self.web_proc.poll() is None:
             self.web_proc.kill()
         try:

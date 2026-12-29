@@ -3,6 +3,8 @@
 bin
 input
 output
+.temp
+.3dtiles-converter-cache
 .git
 .github
 __pycache__

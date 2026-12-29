@@ -9,3 +9,6 @@ pyproj
 # OSM city building scene ingestion and metric polygon matching
 osmium
 shapely>=2.1
+
+# Offline Meshopt encoding in the SHP city-scene building workers.
+wasmtime==51.0.0

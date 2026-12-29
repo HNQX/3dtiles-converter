@@ -6,11 +6,12 @@ import os
 from urllib.parse import quote
 
 
-def write_preview(out_dir, cesium_dir=None, *, title="OSM 城市场景预览"):
+def write_preview(out_dir, cesium_dir=None, *, title="OSM 城市场景预览", published_dir=None):
     """Return index.html, using CDN Cesium or a local Build/Cesium directory.
 
     Local resources are referenced relative to the output folder, so serve a
-    common ancestor of both directories when previewing over HTTP.
+    common ancestor of both directories when previewing over HTTP. A caller
+    writing into staging can supply the final page directory separately.
     """
     output = Path(out_dir).resolve()
     if cesium_dir is None:
@@ -19,7 +20,8 @@ def write_preview(out_dir, cesium_dir=None, *, title="OSM 城市场景预览"):
         resources = Path(cesium_dir).resolve()
         if not (resources / "Cesium.js").is_file():
             raise ValueError(f"Cesium directory must contain Cesium.js: {resources}")
-        resource_url = quote(os.path.relpath(resources, output).replace(os.sep, "/"), safe="/:") + "/"
+        page_directory = Path(published_dir).resolve() if published_dir is not None else output
+        resource_url = quote(os.path.relpath(resources, page_directory).replace(os.sep, "/"), safe="/:") + "/"
     output.mkdir(parents=True, exist_ok=True)
     page = _PAGE.replace("__PREVIEW_TITLE__", html.escape(title))
     page = page.replace("__WATER_SHADER__", _WATER_SHADER)
@@ -29,6 +31,12 @@ def write_preview(out_dir, cesium_dir=None, *, title="OSM 城市场景预览"):
     layers = json.loads(layer_file.read_text(encoding="utf-8"))["layers"] if layer_file.exists() else []
     report_file = output / "scene_report.json"
     report = json.loads(report_file.read_text(encoding="utf-8")) if report_file.exists() else {}
+    lod = report.get("lod") or {}
+    lod_entry = (lod.get("uri") or (report.get("water_lod") or {}).get("entry")
+                 if lod.get("mode") != "detail_only" else None)
+    lod_entry = lod_entry if lod_entry and (output / lod_entry).is_file() else None
+    page = page.replace("__SCENE_ENTRY_JSON__", json.dumps(lod_entry or "tileset.json"))
+    page = page.replace("__HAS_SCENE_LOD__", "true" if lod_entry else "false")
     page = page.replace("__LAYERS_JSON__", json.dumps(layers, ensure_ascii=False).replace("<", "\\u003c"))
     page = page.replace("__SUMMARY_JSON__", json.dumps({"buildings": report.get("building_features", report.get("features", 0)), "elements": report.get("element_features", 0)}, ensure_ascii=False))
     destination = output / "index.html"
@@ -247,9 +255,9 @@ button,select{font:inherit;background:#edf3fa;color:#182737;border:0;border-radi
             return item;
         }
         const panel = document.getElementById('properties');
-        rootTileset = await loadTileset('tileset.json', 'scene', {id: 'scene', name: '综合场景'});
+        rootTileset = await loadTileset(__SCENE_ENTRY_JSON__, 'scene', {id: 'scene', name: '综合场景'});
         window.sceneTileset = rootTileset;
-        if (layers.length) {
+        if (layers.length && !__HAS_SCENE_LOD__) {
             rootTileset.show = false;
             await Promise.all(layers.map(async layer => {
                 const item = await loadTileset(layer.uri, layer.id, layer);

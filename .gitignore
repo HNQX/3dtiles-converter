@@ -13,3 +13,4 @@ asset_url.txt
 # Desktop GUI task paths and local options
 /config.json
 .temp/
+.3dtiles-converter-cache/

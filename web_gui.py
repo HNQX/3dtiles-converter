@@ -75,12 +75,17 @@ def _drain(proc):
             text = line.decode("gbk", errors="replace")
         log_line(text)
     code = proc.wait()
-    proc.release()
+    try:
+        proc.release()
+    except OSError as exc:
+        log_line(f"[任务控制目录清理失败] {exc}")
     with LOCK:
         STATE["running"] = False
         STATE["code"] = code
-        STATE["phase"] = ("cancelled" if STATE["cancelled"]
-                          else "done" if code == 0 else "failed")
+        STATE["phase"] = ("done" if code == 0 else
+                          "cancelled" if STATE["cancelled"] else "failed")
+        if code == 0:
+            STATE["cancelled"] = False
 
 
 def start(fields):
@@ -93,15 +98,17 @@ def start(fields):
     with LOCK:
         if STATE["running"]:
             return None, "已有任务在运行，请先取消或等它结束"
+        mode = task_spec.text(fields, "mode")
+        options = ({"scene_cache": os.path.join(BASE, ".temp")}
+                   if mode in ("osm_city_scene", "shp_city_scene") else {})
         try:
             proc = process_tree.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       cwd=BASE, env=env,
-                                      creationflags=CREATE_NO_WINDOW)
+                                      creationflags=CREATE_NO_WINDOW, **options)
         except OSError as exc:
             STATE.update(running=False, code=None, phase="failed")
             return None, f"启动子进程失败：{exc}"
         PROC[0] = proc
-        mode = task_spec.text(fields, "mode")
         STATE.update(running=True, code=None, cancelled=False,
                      phase="scan" if mode == "osgb" else "prep",
                      started=time.time(), mode=mode,
@@ -119,10 +126,13 @@ def cancel():
     with LOCK:
         if not STATE["running"]:
             return "没有正在运行的任务"
-        STATE["cancelled"] = True
         proc = PROC[0]
         if proc and proc.poll() is None:
-            proc.kill()  # 终止整棵进程树，含脚本再拉起的 _3dtile.exe
+            try:
+                proc.request_cancel()
+            except OSError as exc:
+                return f"取消请求失败：{exc}"
+        STATE["cancelled"] = True
     return None
 
 

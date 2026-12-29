@@ -251,21 +251,31 @@ class TreeStyleTests(unittest.TestCase):
                 self.assertTrue(generated_types)
                 self.assertLessEqual(generated_types, {"shrub", "flowers"})
 
-    def test_build_validates_before_creating_output_and_forwards_selection(self):
+    def test_build_logs_option_validation_failures_and_forwards_selection(self):
+        from scene_run import LOG_NAME
+
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "scene"
             with self.assertRaises(ValueError):
                 scene.build("unused", output, tree_mode="custom", tree_types="")
-            self.assertFalse(output.exists())
+            self.assertEqual(list(output.iterdir()), [output / LOG_NAME])
             for options in ({"tree_color": "blue"}, {"tree_season": "winter"},
                             {"plant_style": "unknown"}, {"plant_types": ""},
                             {"plant_types": "missing"}, {"grass_style": "unknown"}):
                 with self.assertRaises(ValueError):
                     scene.build("unused", output, **options)
-                self.assertFalse(output.exists())
-            with mock.patch.object(scene, "_publish", return_value={}) as publish:
+                self.assertEqual(list(output.iterdir()), [output / LOG_NAME])
+
+            def fake_build(_, staging, *args):
+                staging.mkdir()
+                (staging / "tileset.json").write_text("{}", encoding="utf-8")
+                (staging / "scene_layers.json").write_text(
+                    '{"layers":[],"lod":{"mode":"detail_only","uri":"tileset.json"}}', encoding="utf-8")
+                return {}
+
+            with mock.patch.object(scene, "_build", side_effect=fake_build) as build:
                 scene.build("unused", output, tree_mode="custom", tree_types="willow,round")
-            self.assertEqual(publish.call_args.args[-7:],
+            self.assertEqual(build.call_args.args[-7:],
                              ("custom", ("round", "willow"), "summer", "season",
                               "mesh", ("tree", "shrub", "flowers"), "natural"))
 

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 import process_tree
 
@@ -76,6 +77,32 @@ class ProcessTreeTests(unittest.TestCase):
         proc.stdout.close()
         proc.release()  # 不应抛异常
         proc.release()  # 幂等
+
+    def test_city_cancel_waits_for_cooperative_exit_and_removes_control_files(self):
+        root = Path(self.tmp.name) / "controls"
+        child = ("import os,sys,time; from pathlib import Path\n"
+                 "token=Path(os.environ['TILES_SCENE_CANCEL_FILE'])\n"
+                 "while not token.exists(): time.sleep(0.02)\n"
+                 "assert token.name == 'cancel.request'; sys.exit(130)\n")
+        proc = process_tree.popen([sys.executable, "-c", child], scene_cache=root)
+        try:
+            control, = root.iterdir()
+            self.assertFalse((control / "cancel.request").exists())
+            proc.request_cancel()
+            self.assertTrue((control / "cancel.request").is_file())
+            self.assertEqual(proc.wait(timeout=15), 130)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            proc.release()
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_city_launch_failure_removes_control_files(self):
+        root = Path(self.tmp.name) / "controls"
+        with self.assertRaises(OSError):
+            process_tree.popen([str(root / "not-a-python")], scene_cache=root)
+        self.assertEqual(list(root.iterdir()), [])
 
     def test_poll_and_returncode_delegate(self):
         proc = process_tree.popen([sys.executable, "-c", "import sys; sys.exit(3)"])

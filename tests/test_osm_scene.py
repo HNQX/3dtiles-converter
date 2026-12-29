@@ -12,6 +12,8 @@ from shapely.ops import transform, unary_union
 
 import osm_city_scene as scene
 from osm_preview import write_preview
+from scene_run import CACHE_NAME, LOG_NAME
+import scene_run
 
 
 def osm(geometry, tags=None, source_id="way/1", part=False):
@@ -160,11 +162,15 @@ class OsmSceneTests(unittest.TestCase):
         self.assertEqual(result[0]["properties"]["function"], "school")
         self.assertEqual(result[0]["properties"]["morphology"], "highrise")
 
-    def test_invalid_bbox_and_missing_crs_fail_before_output(self):
+    def test_invalid_bbox_is_logged_without_publishing_and_missing_crs_is_rejected(self):
         for bbox in ((2, 1, 1, 2), (0, 0, 1), (0, 0, float("nan"), 2), (-181, 0, 1, 2)):
             with self.subTest(bbox=bbox), self.assertRaises(ValueError):
                 scene.build("missing.pbf", self.root / "out", bbox=bbox)
-        self.assertFalse((self.root / "out").exists())
+        output = self.root / "out"
+        self.assertEqual([path.name for path in output.iterdir()], [LOG_NAME])
+        log = [json.loads(line) for line in (output / LOG_NAME).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([record["status"] for record in log if record["event"] == "finish"], ["failed"] * 4)
+        self.assertEqual(list((self.root / CACHE_NAME).glob("*.run-*")), [])
         with self.assertRaisesRegex(ValueError, "prj"):
             scene.load_shp(self.root / "missing.shp", "Height", self.footprint, self.stats)
 
@@ -173,8 +179,12 @@ class OsmSceneTests(unittest.TestCase):
             with self.subTest(style=style), mock.patch.object(
                     scene, "load_osm", return_value=[osm(self.footprint)]):
                 output = self.root / ("style-" + style)
-                scene.build("unused.pbf", output, building_style=style,
-                            workers=1, include_elements=False)
+                result = scene.build("unused.pbf", output, building_style=style,
+                                     workers=1, include_elements=False)
+                self.assertEqual(result["lod"], {"mode": "detail_only", "uri": "tileset.json"})
+                manifest = json.loads((output / "scene_layers.json").read_bytes())
+                self.assertEqual(manifest["lod"], result["lod"])
+                self.assertFalse((output / "tileset.water-lod.json").exists())
                 self.assertTrue((output / "buildings.tileset.json").is_file())
 
     def test_build_retries_after_mesh_failure(self):
@@ -190,6 +200,7 @@ class OsmSceneTests(unittest.TestCase):
         metadata = json.loads((out / "building_metadata.geojson").read_text(encoding="utf-8"))
         self.assertEqual(len(metadata["features"]), 1)
         self.assertTrue((out / "index.html").is_file())
+        self.assertIn('`detail_only`', (out / 'readme.md').read_text(encoding='utf-8'))
         self.assertTrue((out / "scene_report.json").is_file())
 
     def make_existing_scene(self, directory, payload="previous"):
@@ -202,6 +213,10 @@ class OsmSceneTests(unittest.TestCase):
         output = Path(output)
         output.mkdir()
         (output / "payload.txt").write_text("new", encoding="utf-8")
+        (output / "tileset.json").write_text("{}", encoding="utf-8")
+        (output / "scene_layers.json").write_text(json.dumps({
+            "layers": [], "lod": {"mode": "detail_only", "uri": "tileset.json"},
+        }), encoding="utf-8")
         return {"features": 1}
 
     def test_publication_rename_failure_rolls_back_existing_scene(self):
@@ -221,8 +236,8 @@ class OsmSceneTests(unittest.TestCase):
                 scene.build("unused.pbf", output)
         self.assertEqual((output / "payload.txt").read_text(), "previous")
         self.assertTrue(scene._is_scene_directory(output))
-        self.assertEqual(list(self.root.glob("published.staging-*")), [])
-        self.assertEqual(list(self.root.glob("published.previous-*")), [])
+        self.assertEqual(list((self.root / CACHE_NAME).glob("*.run-*")), [])
+        self.assertEqual(list((self.root / CACHE_NAME).glob("*.previous-*")), [])
 
     def test_preview_failure_preserves_existing_scene(self):
         output = self.root / "published"
@@ -232,12 +247,12 @@ class OsmSceneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bad Cesium path"):
                 scene.build("unused.pbf", output)
         self.assertEqual((output / "payload.txt").read_text(), "previous")
-        self.assertEqual(list(self.root.glob("published.staging-*")), [])
+        self.assertEqual(list((self.root / CACHE_NAME).glob("*.run-*")), [])
 
     def test_backup_cleanup_failure_keeps_successful_publication(self):
         output = self.root / "published"
         self.make_existing_scene(output)
-        original_rmtree = scene.shutil.rmtree
+        original_rmtree = scene_run.shutil.rmtree
 
         def fail_backup_cleanup(path, *args, **kwargs):
             if ".previous-" in Path(path).name:
@@ -246,11 +261,11 @@ class OsmSceneTests(unittest.TestCase):
 
         with mock.patch.object(scene, "_build", side_effect=self.fake_build), \
              mock.patch("osm_preview.write_preview"), \
-             mock.patch.object(scene.shutil, "rmtree", side_effect=fail_backup_cleanup):
+             mock.patch.object(scene_run.shutil, "rmtree", side_effect=fail_backup_cleanup):
             result = scene.build("unused.pbf", output)
         self.assertEqual(result["features"], 1)
         self.assertEqual((output / "payload.txt").read_text(), "new")
-        backups = list(self.root.glob("published.previous-*"))
+        backups = list((self.root / CACHE_NAME).glob("*.previous-*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual((backups[0] / "payload.txt").read_text(), "previous")
 
@@ -263,7 +278,7 @@ class OsmSceneTests(unittest.TestCase):
                 scene.build("unused.pbf", output)
         self.assertEqual((output / "payload.txt").read_text(), "previous")
         self.assertFalse(previous.exists())
-        self.assertEqual(list(self.root.glob("published.staging-*")), [])
+        self.assertEqual(list((self.root / CACHE_NAME).glob("*.run-*")), [])
 
     def test_osm_glass_alpha_changes_facade_and_preserves_opaque_roof_details(self):
         from tests.test_building_textures import read_content
@@ -314,6 +329,31 @@ class OsmSceneTests(unittest.TestCase):
                                                    corners[:, 2] - corners[:, 0]), axis=1).sum() / 2
                     expected = transform(self.project.transform, courtyard).area
                     self.assertAlmostEqual(area, expected, delta=expected * 0.01)
+
+    def test_preview_uses_supported_lod_entry_without_loading_detail_siblings(self):
+        for field, value in (("water_lod", {"entry": "tileset.water-lod.json"}),
+                             ("lod", {"uri": "lod/tileset.json"})):
+            with self.subTest(field=field):
+                output = self.root / field
+                entry = output / (value.get("entry") or value["uri"])
+                entry.parent.mkdir(parents=True)
+                entry.write_text("{}", encoding="utf-8")
+                (output / "scene_report.json").write_text(json.dumps({field: value}), encoding="utf-8")
+                page = write_preview(output).read_text(encoding="utf-8")
+                self.assertIn('loadTileset(' + json.dumps(entry.relative_to(output).as_posix()), page)
+                self.assertIn('if (layers.length && !true)', page)
+                self.assertNotIn('__HAS_SCENE_LOD__', page)
+                self.assertNotIn('__SCENE_ENTRY_JSON__', page)
+
+    def test_detail_only_preview_keeps_category_controls(self):
+        output = self.root / "detail-only"
+        output.mkdir()
+        (output / "tileset.json").write_text("{}", encoding="utf-8")
+        (output / "scene_report.json").write_text(json.dumps(
+            {"lod": {"mode": "detail_only", "uri": "tileset.json"}}), encoding="utf-8")
+        page = write_preview(output).read_text(encoding="utf-8")
+        self.assertIn('loadTileset("tileset.json"', page)
+        self.assertIn('if (layers.length && !false)', page)
 
     def test_preview_local_resources_and_sidecar_merge(self):
         resources = self.root / "Cesium assets"

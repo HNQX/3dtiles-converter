@@ -6,8 +6,10 @@ tkinter GUI 与 web_gui 都用这里，所以本模块只依赖标准库：容�
 
 import math
 import os
+from pathlib import Path
 import sys
 
+from scene_run import empty_or_log_only, is_link
 from tree_styles import (resolve_tree_color, resolve_tree_season, resolve_tree_types,
                          resolve_plant_style, resolve_plant_types, resolve_grass_style,
                          PLANT_STYLES, GRASS_STYLES)
@@ -112,6 +114,7 @@ FIELDS = {
     "shp_city_bbox": "",
     "shp_city_tile_size": "256",
     "shp_city_workers": "0",
+    "shp_city_compression": "meshopt",
     "shp_city_out_format": "b3dm",
     "shp_city_building_style": "white",
     "shp_city_grass_style": "natural",
@@ -381,16 +384,15 @@ def build_shp_city_command(v, errors):
     out = text(v, "out")
     if not out:
         errors.append("请填写输出目录")
-    elif os.path.islink(out):
+    elif is_link(Path(out)):
         errors.append(f"请选择新的或空的输出目录，不可使用符号链接：{out}")
     elif os.path.exists(out):
         if not os.path.isdir(out):
             errors.append(f"输出路径不是目录：{out}")
         else:
             try:
-                with os.scandir(out) as entries:
-                    if next(entries, None) is not None:
-                        errors.append(f"请选择新的或空的输出目录，不会覆盖已有数据：{out}")
+                if not empty_or_log_only(Path(out)):
+                    errors.append(f"请选择新的或空的输出目录，不会覆盖已有数据：{out}")
             except OSError as exc:
                 errors.append(f"无法检查输出目录：{exc}")
     args = [PYTHON, "-u", SHP_CITY_SCRIPT, "--out", out,
@@ -460,6 +462,11 @@ def build_shp_city_command(v, errors):
         args += ["--workers", str(workers)]
     except ValueError:
         errors.append("SHP 城市场景瓦片进程数必须是非负整数，0 表示自动")
+    compression = text(v, "shp_city_compression") or "meshopt"
+    if compression not in ("meshopt", "none"):
+        errors.append("SHP 建筑压缩必须为 meshopt 或 none")
+    else:
+        args += ["--building-compression", compression]
     if errors:
         return None, "\n".join(errors)
     return args, None

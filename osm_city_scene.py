@@ -1,14 +1,12 @@
 """Stream OSM building areas, fuse optional surveyed footprints, write native 3D Tiles."""
 import argparse
 from collections import Counter
-from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
 import re
 import os
-import shutil
-import uuid
+import sys
 import time
 
 import osmium
@@ -23,10 +21,12 @@ from tree_styles import (TREE_COLOR_MODES, TREE_MODES, TREE_SEASONS,
                          resolve_tree_color, resolve_tree_season, resolve_tree_types,
                          resolve_plant_style, resolve_plant_types, resolve_grass_style,
                          PLANT_STYLES, PLANT_TYPES, GRASS_STYLES)
+from scene_run import SceneRun, check_cancelled, cli_cancellation, is_link, scene_durations, scene_stage
 from task_spec import CITY_BUILDING_STYLES
 from shp_tiles import build_features, _futuristic_morphology
 from osm_scene_elements import (CITY_LAYERS, STREET_LAYERS, WATER_SURFACE_MATERIAL,
                                 build_elements, is_underground, load_primary_ground_road_footprints)
+from osm_water_lod import build_water_lod
 
 
 def transform(function, geometry):
@@ -105,22 +105,33 @@ def load_osm(pbf_path, clip_geometry, stats):
     from shapely import from_wkb
 
     class Handler(osmium.SimpleHandler):
+        areas = 0
+
         def node(self, node):
+            if stats["osm_nodes"] % 1024 == 0:
+                check_cancelled()
             stats["osm_nodes"] += 1
 
         def way(self, way):
+            if stats["osm_ways"] % 256 == 0:
+                check_cancelled()
             stats["osm_ways"] += 1
             if way.tags.get("building") or way.tags.get("building:part"):
                 if not all(node.location.valid() for node in way.nodes):
                     stats["missing_building_node_locations"] += 1
 
         def relation(self, relation):
+            if stats["osm_relations"] % 128 == 0:
+                check_cancelled()
             stats["osm_relations"] += 1
             if relation.tags.get("building") not in (None, "no") or relation.tags.get("building:part") not in (None, "no"):
                 relation_outer_ways[relation.id] = [member.ref for member in relation.members
                     if member.type == "w" and member.role in ("outer", "")]
 
         def area(self, area):
+            self.areas += 1
+            if self.areas % 128 == 0:
+                check_cancelled()
             tags = dict(area.tags)
             building = tags.get("building") not in (None, "no") or tags.get("building:part") not in (None, "no")
             context = classify_function(tags) != "unknown"
@@ -151,7 +162,9 @@ def load_osm(pbf_path, clip_geometry, stats):
                        for way in relation_outer_ways.get(relation, [])}
     stats["unassembled_building_relations"] = len(set(relation_outer_ways) - assembled_relations)
     kept = []
-    for feature in features:
+    for index, feature in enumerate(features):
+        if index % 128 == 0:
+            check_cancelled()
         if feature["osm_id"] in suppressed_ways and feature["is_building"]:
             stats["osm_relation_way_duplicates"] += 1
             continue
@@ -187,7 +200,9 @@ def load_shp(shp_path, height_field, clip_geometry, stats):
         if height_field not in fields:
             raise ValueError(f"高度字段 {height_field} 不存在，可用字段 {fields}")
         stats["shp_total_records"] = len(reader)
-        for record in reader.iterShapeRecords():
+        for index, record in enumerate(reader.iterShapeRecords()):
+            if index % 128 == 0:
+                check_cancelled()
             if record.shape.shapeType not in (5, 15, 25):
                 stats["shp_nonpolygon_records"] += 1
                 continue
@@ -294,7 +309,9 @@ def fuse_buildings(osm_features, shp_features, project, stats, ground_road_footp
         properties["morphology"] = _futuristic_morphology(_rings(geometry), height - base, function)["building_type"]
         results.append({"geometry": geometry, "properties": properties})
 
-    for source, metric in zip(shp_features, shp_geometries):
+    for index, (source, metric) in enumerate(zip(shp_features, shp_geometries)):
+        if index % 128 == 0:
+            check_cancelled()
         matches = []
         for index in osm_tree.query(metric):
             index = int(index)
@@ -316,7 +333,9 @@ def fuse_buildings(osm_features, shp_features, project, stats, ground_road_footp
     part_geometries = [g for f, g in zip(osm_buildings, osm_geometries)
                        if f["is_part"] and not is_underground(f["tags"])]
     part_tree = STRtree(part_geometries)
-    for feature, metric in zip(osm_buildings, osm_geometries):
+    for index, (feature, metric) in enumerate(zip(osm_buildings, osm_geometries)):
+        if index % 128 == 0:
+            check_cancelled()
         cuts = [shp_geometries[int(i)] for i in shp_tree.query(metric) if metric.intersects(shp_geometries[int(i)])]
         # OSM parts replace corresponding portions of their parent body only in
         # regions without authoritative SHP footprints.
@@ -338,6 +357,7 @@ def _mesh_statistics(out_dir):
     import struct
     totals = Counter()
     for path in Path(out_dir).rglob("*"):
+        check_cancelled()
         if path.suffix not in (".b3dm", ".glb"):
             continue
         data = path.read_bytes()
@@ -360,137 +380,153 @@ def _build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=No
           tree_season="summer", tree_color="season", plant_style="mesh", plant_types=None,
           grass_style="natural"):
     started = time.perf_counter()
-    if bbox is not None and (len(bbox) != 4 or not all(math.isfinite(float(v)) for v in bbox)
-                             or not -180 <= bbox[0] < bbox[2] <= 180 or not -90 <= bbox[1] < bbox[3] <= 90):
-        raise ValueError("bbox 需为有效 WGS84 minlon,minlat,maxlon,maxlat")
-    clip = box(*bbox) if bbox else box(-180, -90, 180, 90)
-    if clip_path:
-        data = json.loads(Path(clip_path).read_text(encoding="utf-8-sig"))
-        geometries = [shape(feature["geometry"]) for feature in data["features"]] if data.get("type") == "FeatureCollection" else [shape(data.get("geometry", data))]
-        clip = _polygonal(clip.intersection(unary_union(geometries)))
-    if clip.is_empty:
-        raise ValueError("裁剪范围为空")
+    with scene_stage("clip_region"):
+        if bbox is not None and (len(bbox) != 4 or not all(math.isfinite(float(v)) for v in bbox)
+                                 or not -180 <= bbox[0] < bbox[2] <= 180 or not -90 <= bbox[1] < bbox[3] <= 90):
+            raise ValueError("bbox 需为有效 WGS84 minlon,minlat,maxlon,maxlat")
+        clip = box(*bbox) if bbox else box(-180, -90, 180, 90)
+        if clip_path:
+            data = json.loads(Path(clip_path).read_text(encoding="utf-8-sig"))
+            geometries = [shape(feature["geometry"]) for feature in data["features"]] if data.get("type") == "FeatureCollection" else [shape(data.get("geometry", data))]
+            clip = _polygonal(clip.intersection(unary_union(geometries)))
+        if clip.is_empty:
+            raise ValueError("裁剪范围为空")
     stats = Counter()
     stats["height_field"] = height_field
     stats["height_units"] = "metres (SHP source unit assumed)"
-    print("读取 OSM 建筑面及功能范围", flush=True)
-    osm_features = load_osm(pbf_path, clip, stats)
-    shp_features = load_shp(shp_path, height_field, clip, stats)
-    all_geometries = [f["geometry"] for f in osm_features + shp_features]
-    extent = unary_union(all_geometries).bounds if all_geometries else clip.bounds
-    center_lon, center_lat = (extent[0] + extent[2]) / 2, (extent[1] + extent[3]) / 2
-    metric_crs = CRS.from_proj4(f"+proj=aeqd +lat_0={center_lat} +lon_0={center_lon} +datum=WGS84 +units=m")
-    project = Transformer.from_crs(4326, metric_crs, always_xy=True)
-    stats["matching_crs"] = metric_crs.to_string()
-    ground_road_footprints = []
-    if include_elements and shp_features:
-        print("提取地面主干道用于建筑避让", flush=True)
-        ground_road_footprints = load_primary_ground_road_footprints(
-            pbf_path, clip, project, stats)
-    features = fuse_buildings(osm_features, shp_features, project, stats,
-                              ground_road_footprints=ground_road_footprints)
+    with scene_stage("load_buildings"):
+        print("读取 OSM 建筑面及功能范围", flush=True)
+        osm_features = load_osm(pbf_path, clip, stats)
+        shp_features = load_shp(shp_path, height_field, clip, stats)
+    with scene_stage("fuse_buildings"):
+        all_geometries = [f["geometry"] for f in osm_features + shp_features]
+        extent = unary_union(all_geometries).bounds if all_geometries else clip.bounds
+        center_lon, center_lat = (extent[0] + extent[2]) / 2, (extent[1] + extent[3]) / 2
+        metric_crs = CRS.from_proj4(f"+proj=aeqd +lat_0={center_lat} +lon_0={center_lon} +datum=WGS84 +units=m")
+        project = Transformer.from_crs(4326, metric_crs, always_xy=True)
+        stats["matching_crs"] = metric_crs.to_string()
+        ground_road_footprints = []
+        if include_elements and shp_features:
+            print("提取地面主干道用于建筑避让", flush=True)
+            ground_road_footprints = load_primary_ground_road_footprints(
+                pbf_path, clip, project, stats)
+        features = fuse_buildings(osm_features, shp_features, project, stats,
+                                  ground_road_footprints=ground_road_footprints)
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
     props = [feature["properties"] for feature in features]
     layers = []
     children = []
     regions = []
-    building_result = {}
-    if features:
-        print(f"融合后建筑 {len(features)}，开始生成差异化建筑网格", flush=True)
-        building_result = build_features([_rings(f["geometry"]) for f in features],
-                                [p["height_m"] - p["base_height_m"] for p in props], str(output),
-                                tile_size=tile_size, out_format=out_format, building_style=building_style,
-                                workers=workers, base_heights=[p["base_height_m"] for p in props],
-                                feature_functions=[p["function"] for p in props],
-                                glass_alpha=0.82 if building_style in ("futuristic", "dark") else None)
-        building_path = output / "buildings.tileset.json"
-        (output / "tileset.json").rename(building_path)
-        building_tileset = json.loads(building_path.read_text(encoding="utf-8"))
-        building_root = building_tileset["root"]
-        children.append({"boundingVolume": building_root["boundingVolume"],
-                         "geometricError": building_tileset["geometricError"],
-                         "content": {"uri": building_path.name}})
-        regions.append(building_root["boundingVolume"]["region"])
-        layers.append({"id": "buildings", "name": "建筑", "uri": building_path.name,
-                       "count": len(features), "metadata": "building_metadata.geojson"})
-    metadata = {"type": "FeatureCollection", "features": [
-        {"type": "Feature", "geometry": mapping(f["geometry"]), "properties": f["properties"]} for f in features]}
-    (output / "building_metadata.geojson").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
-    element_result = {}
-    if include_elements:
-        print("生成道路、轨道、水面、绿地与城市设施", flush=True)
-        element_result = build_elements(pbf_path, output / "elements", clip,
-                                        tile_size=tile_size, out_format=out_format,
-                                        building_footprints=[f["geometry"] for f in features],
-                                        tree_mode=tree_mode, tree_types=tree_types,
-                                        tree_season=tree_season, tree_color=tree_color,
-                                        plant_style=plant_style, plant_types=plant_types,
-                                        grass_style=grass_style)
-        element_path = output / "elements" / "tileset.json"
-        if element_path.exists():
-            element_tileset = json.loads(element_path.read_text(encoding="utf-8"))
-            element_root = element_tileset["root"]
-            if element_root.get("children") or element_root.get("content"):
-                children.append({"boundingVolume": element_root["boundingVolume"],
-                                 "geometricError": element_tileset.get("geometricError", tile_size),
-                                 "content": {"uri": "elements/tileset.json"}})
-                regions.append(element_root["boundingVolume"]["region"])
-                layers.extend(_element_layers(output, element_root, element_result))
-    if not children:
-        raise ValueError("裁剪范围内没有可生成的建筑或城市要素")
-    region = [min(r[0] for r in regions), min(r[1] for r in regions),
-              max(r[2] for r in regions), max(r[3] for r in regions),
-              min(r[4] for r in regions), max(r[5] for r in regions)]
-    error = max(child["geometricError"] for child in children)
-    root_tileset = {"asset": {"version": "1.1" if out_format == "glb" else "1.0"},
-                    "geometricError": error, "root": {
-                        "boundingVolume": {"region": region}, "geometricError": error,
-                        "refine": "ADD", "children": children}}
-    (output / "tileset.json").write_text(json.dumps(root_tileset, ensure_ascii=False, indent=2), encoding="utf-8")
-    selectors = {kind: {"name": name, "osm_tags": [rule]}
-                 for kind, (name, rule, _) in CITY_LAYERS.items()}
-    selectors.update({kind: {"name": name, "osm_tags": tags}
-                      for kind, (name, tags) in STREET_LAYERS.items()})
-    selectors.update({"pier": {"osm_tags": ["man_made=pier"]},
-                      "barrier": {"osm_tags": ["barrier=retaining_wall", "barrier=fence", "barrier=hedge"]},
-                      "paved": {"osm_tags": ["area:highway=pedestrian", "highway=pedestrian + area=yes"]}})
-    for layer in layers:
-        definition = selectors.setdefault(layer["id"], {})
-        definition.setdefault("name", layer["name"])
-        layer["default_visible"] = True
-    (output / "scene_layers.json").write_text(json.dumps(
-        {"schema_version": 1, "layers": layers, "selectors": selectors},
-        ensure_ascii=False, indent=2), encoding="utf-8")
-    dict.update(stats, building_result)
-    building_mesh_stats = _mesh_statistics(output / "tile")
-    element_mesh_stats = _mesh_statistics(output / "elements") if (output / "elements").exists() else {}
-    stats["buildings"] = {**building_result, **building_mesh_stats, "features": len(features)}
-    stats["elements"] = element_result
-    stats["building_features"] = len(features)
-    stats["element_features"] = element_result.get("feature_count", element_result.get("features", 0))
-    stats["features"] = len(features) + stats["element_features"]
-    stats["tiles"] = sum(1 for path in output.rglob("*") if path.suffix in (".b3dm", ".glb"))
-    stats.update({
-        "triangles": building_mesh_stats.get("triangles", 0) + element_mesh_stats.get("triangles", 0),
-        "line_segments": building_mesh_stats.get("line_segments", 0) + element_mesh_stats.get("line_segments", 0),
-        "tile_bytes": building_mesh_stats.get("tile_bytes", 0) + element_mesh_stats.get("tile_bytes", 0),
-    })
-    stats["height_sources"] = dict(Counter(p["height_source"] for p in props))
-    stats["function_classes"] = dict(Counter(p["function"] for p in props))
-    stats["morphology_classes"] = dict(Counter(p["morphology"] for p in props))
-    stats["height_min_m"] = min((p["height_m"] for p in props), default=None)
-    stats["height_max_m"] = max((p["height_m"] for p in props), default=None)
-    stats["shp_match_rate"] = stats["shp_matched_buildings"] / len(shp_features) if shp_features else None
-    stats["output_extent"] = [math.degrees(value) for value in region[:4]]
-    stats["include_elements"] = include_elements
-    stats["elapsed_seconds"] = time.perf_counter() - started
-    stats["ground_elevation"] = "WGS84 ellipsoid 0 m, with tag-based building, bridge and tunnel offsets"
-    stats["matching_rule"] = ("metric intersection/min(area) >= 0.5; SHP authoritative; uncovered OSM >=1 m2 and >=20% of original retained; building parts replace OSM parent area; small SHP collisions are cleared against mapped ground-level primary roads")
-    stats["ground_road_clearance_rule"] = ("major mapped roads only; bridge/elevated/underground/nonzero-layer ways excluded; 0.25 m clearance; apply only when removed area is 1-25% of the SHP footprint and at least 50% of its area remains")
-    stats["limitations"] = ["SHP Height unit assumed metres", "Terrain elevation is unavailable", "Ground-road widths use mapped width/lanes or estimated highway-class defaults", "Roads without bridge/layer tags may still use inferred elevation profiles", "Overlapping sibling OSM parts may coexist", "OSM coverage and estimated element dimensions vary by category", "Visual appearance requires Cesium review"]
-    (output / "scene_report.json").write_text(json.dumps(dict(stats), ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(dict(stats), ensure_ascii=False, indent=2), flush=True)
+    with scene_stage("building_tiles"):
+        building_result = {}
+        if features:
+            print(f"融合后建筑 {len(features)}，开始生成差异化建筑网格", flush=True)
+            building_result = build_features([_rings(f["geometry"]) for f in features],
+                                    [p["height_m"] - p["base_height_m"] for p in props], str(output),
+                                    tile_size=tile_size, out_format=out_format, building_style=building_style,
+                                    workers=workers, base_heights=[p["base_height_m"] for p in props],
+                                    feature_functions=[p["function"] for p in props],
+                                    glass_alpha=0.82 if building_style in ("futuristic", "dark") else None)
+            building_path = output / "buildings.tileset.json"
+            (output / "tileset.json").rename(building_path)
+            building_tileset = json.loads(building_path.read_text(encoding="utf-8"))
+            building_root = building_tileset["root"]
+            children.append({"boundingVolume": building_root["boundingVolume"],
+                             "geometricError": building_tileset["geometricError"],
+                             "content": {"uri": building_path.name}})
+            regions.append(building_root["boundingVolume"]["region"])
+            layers.append({"id": "buildings", "name": "建筑", "uri": building_path.name,
+                           "count": len(features), "metadata": "building_metadata.geojson"})
+        metadata = {"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": mapping(f["geometry"]), "properties": f["properties"]} for f in features]}
+        (output / "building_metadata.geojson").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+    with scene_stage("element_tiles"):
+        element_result = {}
+        if include_elements:
+            print("生成道路、轨道、水面、绿地与城市设施", flush=True)
+            element_result = build_elements(pbf_path, output / "elements", clip,
+                                            tile_size=tile_size, out_format=out_format,
+                                            building_footprints=[f["geometry"] for f in features],
+                                            tree_mode=tree_mode, tree_types=tree_types,
+                                            tree_season=tree_season, tree_color=tree_color,
+                                            plant_style=plant_style, plant_types=plant_types,
+                                            grass_style=grass_style, export_water_areas=True)
+            scene_durations(element_result, (name for name in element_result if name.startswith("phase_")
+                                              and name.endswith("_seconds")), role="elements")
+            element_path = output / "elements" / "tileset.json"
+            if element_path.exists():
+                element_tileset = json.loads(element_path.read_text(encoding="utf-8"))
+                element_root = element_tileset["root"]
+                if element_root.get("children") or element_root.get("content"):
+                    children.append({"boundingVolume": element_root["boundingVolume"],
+                                     "geometricError": element_tileset.get("geometricError", tile_size),
+                                     "content": {"uri": "elements/tileset.json"}})
+                    regions.append(element_root["boundingVolume"]["region"])
+                    layers.extend(_element_layers(output, element_root, element_result))
+    with scene_stage("scene_report"):
+        if not children:
+            raise ValueError("裁剪范围内没有可生成的建筑或城市要素")
+        region = [min(r[0] for r in regions), min(r[1] for r in regions),
+                  max(r[2] for r in regions), max(r[3] for r in regions),
+                  min(r[4] for r in regions), max(r[5] for r in regions)]
+        error = max(child["geometricError"] for child in children)
+        root_tileset = {"asset": {"version": "1.1" if out_format == "glb" else "1.0"},
+                        "geometricError": error, "root": {
+                            "boundingVolume": {"region": region}, "geometricError": error,
+                            "refine": "ADD", "children": children}}
+        (output / "tileset.json").write_text(json.dumps(root_tileset, ensure_ascii=False, indent=2), encoding="utf-8")
+        water_lod = build_water_lod(output, element_result.pop("water_area_geometries", ())) if include_elements else None
+        if water_lod:
+            stats["water_lod"] = water_lod  # legacy report key
+        lod = ({"mode": "water_only", "uri": water_lod["entry"]} if water_lod
+               else {"mode": "detail_only", "uri": "tileset.json"})
+        stats["lod"] = lod
+        selectors = {kind: {"name": name, "osm_tags": [rule]}
+                     for kind, (name, rule, _) in CITY_LAYERS.items()}
+        selectors.update({kind: {"name": name, "osm_tags": tags}
+                          for kind, (name, tags) in STREET_LAYERS.items()})
+        selectors.update({"pier": {"osm_tags": ["man_made=pier"]},
+                          "barrier": {"osm_tags": ["barrier=retaining_wall", "barrier=fence", "barrier=hedge"]},
+                          "paved": {"osm_tags": ["area:highway=pedestrian", "highway=pedestrian + area=yes"]}})
+        for layer in layers:
+            definition = selectors.setdefault(layer["id"], {})
+            definition.setdefault("name", layer["name"])
+            layer["default_visible"] = True
+        (output / "scene_layers.json").write_text(json.dumps(
+            {"schema_version": 1, "layers": layers, "selectors": selectors, "lod": lod},
+            ensure_ascii=False, indent=2), encoding="utf-8")
+        dict.update(stats, building_result)
+        building_mesh_stats = _mesh_statistics(output / "tile")
+        element_mesh_stats = _mesh_statistics(output / "elements") if (output / "elements").exists() else {}
+        stats["buildings"] = {**building_result, **building_mesh_stats, "features": len(features)}
+        stats["elements"] = element_result
+        stats["building_features"] = len(features)
+        stats["element_features"] = element_result.get("feature_count", element_result.get("features", 0))
+        stats["features"] = len(features) + stats["element_features"]
+        stats["tiles"] = sum(1 for path in output.rglob("*") if path.suffix in (".b3dm", ".glb"))
+        stats.update({
+            "triangles": (building_mesh_stats.get("triangles", 0) + element_mesh_stats.get("triangles", 0)
+                          + (water_lod or {}).get("triangles", 0)),
+            "line_segments": building_mesh_stats.get("line_segments", 0) + element_mesh_stats.get("line_segments", 0),
+            "tile_bytes": (building_mesh_stats.get("tile_bytes", 0) + element_mesh_stats.get("tile_bytes", 0)
+                           + (water_lod or {}).get("overview_bytes", 0)),
+        })
+        stats["height_sources"] = dict(Counter(p["height_source"] for p in props))
+        stats["function_classes"] = dict(Counter(p["function"] for p in props))
+        stats["morphology_classes"] = dict(Counter(p["morphology"] for p in props))
+        stats["height_min_m"] = min((p["height_m"] for p in props), default=None)
+        stats["height_max_m"] = max((p["height_m"] for p in props), default=None)
+        stats["shp_match_rate"] = stats["shp_matched_buildings"] / len(shp_features) if shp_features else None
+        stats["output_extent"] = [math.degrees(value) for value in region[:4]]
+        stats["include_elements"] = include_elements
+        stats["elapsed_seconds"] = time.perf_counter() - started
+        stats["ground_elevation"] = "WGS84 ellipsoid 0 m, with tag-based building, bridge and tunnel offsets"
+        stats["matching_rule"] = ("metric intersection/min(area) >= 0.5; SHP authoritative; uncovered OSM >=1 m2 and >=20% of original retained; building parts replace OSM parent area; small SHP collisions are cleared against mapped ground-level primary roads")
+        stats["ground_road_clearance_rule"] = ("major mapped roads only; bridge/elevated/underground/nonzero-layer ways excluded; 0.25 m clearance; apply only when removed area is 1-25% of the SHP footprint and at least 50% of its area remains")
+        stats["limitations"] = ["SHP Height unit assumed metres", "Terrain elevation is unavailable", "Ground-road widths use mapped width/lanes or estimated highway-class defaults", "Roads without bridge/layer tags may still use inferred elevation profiles", "Overlapping sibling OSM parts may coexist", "OSM coverage and estimated element dimensions vary by category", "Visual appearance requires Cesium review"]
+        (output / "scene_report.json").write_text(json.dumps(dict(stats), ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(dict(stats), ensure_ascii=False, indent=2), flush=True)
     return dict(stats)
 
 
@@ -553,35 +589,14 @@ def _peak_memory_mb():
 
 
 def _is_scene_directory(directory):
+    marker_path = directory / "osm_scene_manifest.json"
+    if is_link(marker_path):
+        return False
     try:
-        marker = json.loads((directory / "osm_scene_manifest.json").read_text(encoding="utf-8"))
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return isinstance(marker, dict) and marker.get("generator") == "osm_city_scene" and marker.get("version") == 1
-
-
-@contextmanager
-def _output_lock(output):
-    """OS locks are released even when a GUI terminates the converter process."""
-    with output.with_name(output.name + ".lock").open("a+b") as stream:
-        stream.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            if stream.seek(0, os.SEEK_END) == 0:
-                stream.write(b"\0")
-                stream.flush()
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as error:
-                raise ValueError("另一个转换进程正在写入此输出目录") from error
-        else:
-            import fcntl
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                raise ValueError("另一个转换进程正在写入此输出目录") from error
-        yield
 
 
 def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=None,
@@ -590,67 +605,50 @@ def build(pbf_path, out_dir, shp_path=None, height_field="Height", clip_path=Non
           tree_season="summer", tree_color="season", plant_style="mesh", plant_types=None,
           grass_style="natural"):
     from shp_tiles import _resolve_workers
-    tree_types = resolve_tree_types(tree_mode, tree_types)
-    tree_season = resolve_tree_season(tree_season)
-    tree_color = resolve_tree_color(tree_color)
-    plant_style = resolve_plant_style(plant_style)
-    plant_types = resolve_plant_types(plant_types)
-    grass_style = resolve_grass_style(grass_style)
-    if not math.isfinite(tile_size) or tile_size <= 0:
-        raise ValueError("tile_size must be positive and finite")
-    _resolve_workers(workers, 1, 0)
-    if out_format not in ("b3dm", "glb") or building_style not in CITY_BUILDING_STYLES:
-        raise ValueError("Unsupported output format or building style")
-    output = Path(out_dir).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with _output_lock(output):
-        if not output.exists():
-            previous = sorted((path for path in output.parent.glob(output.name + ".previous-*")
-                               if path.is_dir() and _is_scene_directory(path)),
-                              key=lambda path: path.stat().st_mtime, reverse=True)
-            if previous:
-                previous[0].rename(output)
-        if output.exists() and (not output.is_dir() or (any(output.iterdir()) and not _is_scene_directory(output))):
-            raise ValueError("输出目录已有其他数据，请选择空目录或已有 OSM 场景目录")
-        return _publish(pbf_path, output, shp_path, height_field, clip_path, bbox,
-                        tile_size, out_format, building_style, workers, cesium_dir, include_elements,
-                        tree_mode, tree_types, tree_season, tree_color,
-                        plant_style, plant_types, grass_style)
 
-
-def _publish(pbf_path, output, shp_path, height_field, clip_path, bbox,
-             tile_size, out_format, building_style, workers, cesium_dir, include_elements=True,
-             tree_mode="all", tree_types=None, tree_season="summer", tree_color="season",
-             plant_style="mesh", plant_types=None, grass_style="natural"):
-    staging = output.with_name(output.name + ".staging-" + uuid.uuid4().hex)
-    backup = output.with_name(output.name + ".previous-" + uuid.uuid4().hex)
-    try:
-        result = _build(pbf_path, staging, shp_path, height_field, clip_path, bbox,
-                        tile_size, out_format, building_style, workers, cesium_dir, include_elements,
-                        tree_mode, tree_types, tree_season, tree_color,
-                        plant_style, plant_types, grass_style)
-        result["peak_working_set_mb"] = _peak_memory_mb()
-        (staging / "scene_report.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        (staging / "osm_scene_manifest.json").write_text(json.dumps({"generator": "osm_city_scene", "version": 1}), encoding="utf-8")
-        from osm_preview import write_preview
-        write_preview(str(staging), cesium_dir=cesium_dir)
-        if output.exists():
-            output.rename(backup)
-        try:
-            staging.rename(output)
-        except BaseException:
-            if backup.exists():
-                backup.rename(output)
-            raise
-        if backup.exists():
-            try:
-                shutil.rmtree(backup)
-            except OSError as error:
-                print(f"场景已发布，旧输出清理未完成，保留 {backup}：{error}")
+    run = SceneRun(out_dir, "osm_city_scene", _is_scene_directory)
+    with run.run():
+        # Restore a known scene before honoring cancellation on a retry.
+        with run.stage("recover", check=False):
+            run.recover()
+        with run.stage("validate"):
+            run.validate_output()
+            for source in (pbf_path, shp_path, clip_path, cesium_dir):
+                if source is not None and Path(source).resolve().is_relative_to(run.output):
+                    raise ValueError(f"输入不能位于将被替换的输出目录：{source}")
+            tree_types = resolve_tree_types(tree_mode, tree_types)
+            tree_season = resolve_tree_season(tree_season)
+            tree_color = resolve_tree_color(tree_color)
+            plant_style = resolve_plant_style(plant_style)
+            plant_types = resolve_plant_types(plant_types)
+            grass_style = resolve_grass_style(grass_style)
+            if not math.isfinite(tile_size) or tile_size <= 0:
+                raise ValueError("tile_size must be positive and finite")
+            _resolve_workers(workers, 1, 0)
+            if out_format not in ("b3dm", "glb") or building_style not in CITY_BUILDING_STYLES:
+                raise ValueError("Unsupported output format or building style")
+            if bbox is not None:
+                try:
+                    bbox = [float(value) for part in bbox for value in (
+                            part.split(",") if isinstance(part, str) else (part,))]
+                except (TypeError, ValueError) as error:
+                    raise ValueError("bbox 需为有效 WGS84 minlon,minlat,maxlon,maxlat") from error
+        with run.stage("build_scene"):
+            staging = run.make_staging()
+            result = _build(pbf_path, staging, shp_path, height_field, clip_path, bbox,
+                            tile_size, out_format, building_style, workers, cesium_dir, include_elements,
+                            tree_mode, tree_types, tree_season, tree_color,
+                            plant_style, plant_types, grass_style)
+        with run.stage("preview"):
+            result["peak_working_set_mb"] = _peak_memory_mb()
+            (staging / "scene_report.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            (staging / "osm_scene_manifest.json").write_text(json.dumps({"generator": "osm_city_scene", "version": 1}), encoding="utf-8")
+            from osm_preview import write_preview
+            from scene_readme import write_scene_readme
+            write_preview(str(staging), cesium_dir=cesium_dir, published_dir=run.output)
+            write_scene_readme(staging, kind="osm", published_dir=run.output)
+        run.publish()
         return result
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
 
 
 def main():
@@ -676,17 +674,22 @@ def main():
     parser.add_argument("--buildings-only", action="store_true",
                         help="仅生成建筑 tiles，用于调试")
     args = parser.parse_args()
-    bbox = [float(value) for part in args.bbox for value in part.split(",")] if args.bbox else None
-    build(args.pbf, args.out, shp_path=args.shp, height_field=args.height_field,
-          clip_path=args.clip, bbox=bbox, tile_size=args.tile_size,
-          out_format=args.out_format, building_style=args.building_style,
-          workers=args.workers, cesium_dir=args.cesium_dir,
-          include_elements=not args.buildings_only,
-          tree_mode=args.tree_mode, tree_types=args.tree_types,
-          tree_season=args.tree_season, tree_color=args.tree_color,
-          plant_style=args.plant_style, plant_types=args.plant_types,
-          grass_style=args.grass_style)
+    try:
+        with cli_cancellation():
+            build(args.pbf, args.out, shp_path=args.shp, height_field=args.height_field,
+                  clip_path=args.clip, bbox=args.bbox, tile_size=args.tile_size,
+                  out_format=args.out_format, building_style=args.building_style,
+                  workers=args.workers, cesium_dir=args.cesium_dir,
+                  include_elements=not args.buildings_only,
+                  tree_mode=args.tree_mode, tree_types=args.tree_types,
+                  tree_season=args.tree_season, tree_color=args.tree_color,
+                  plant_style=args.plant_style, plant_types=args.plant_types,
+                  grass_style=args.grass_style)
+    except KeyboardInterrupt:
+        print("转换已取消", file=sys.stderr, flush=True)
+        return 130
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

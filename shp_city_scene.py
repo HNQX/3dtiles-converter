@@ -5,12 +5,12 @@ import argparse
 import json
 import math
 from pathlib import Path
-import shutil
 import sys
-import tempfile
 from time import perf_counter
 from collections import Counter
 
+from scene_run import SceneRun, check_cancelled, cli_cancellation, scene_durations, scene_stage
+from shp_scene_taxonomy import SUBTYPES
 from task_spec import CITY_BUILDING_STYLES
 from tree_styles import GRASS_STYLES, resolve_grass_style
 
@@ -22,6 +22,56 @@ STYLES = tuple(CITY_BUILDING_STYLES)
 
 def _write(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+
+
+def _tileset_index(children, out_format):
+    regions = [child["boundingVolume"]["region"] for child in children]
+    union = [(min if i in (0, 1, 4) else max)(region[i] for region in regions) for i in range(6)]
+    error = max(child["geometricError"] for child in children)
+    return {"asset": {"version": "1.1" if out_format == "glb" else "1.0"},
+            "geometricError": error, "root": {"boundingVolume": {"region": union},
+            "geometricError": error, "refine": "ADD", "children": children}}
+
+
+def _write_category_indexes(stage, summaries, children, out_format):
+    categories = {role: (name, (role,)) for role, name in ROLE_NAMES.items()}
+    categories["water"] = ("水系（水面和水系线）", ("water_area", "water_line"))
+    entries = []
+    for category, (name, roles) in categories.items():
+        selected = [(layer, child) for layer, child in zip(summaries, children) if layer["role"] in roles]
+        if not selected:
+            continue
+        output = stage / "tilesets" / category
+        output.mkdir(parents=True)
+        refs = [{**child, "content": {"uri": "../../" + layer["uri"]}}
+                for layer, child in selected]
+        _write(output / "tileset.json", _tileset_index(refs, out_format))
+        entry = {"id": category, "name": name, "uri": f"tilesets/{category}/tileset.json",
+                 "layer_ids": [layer["id"] for layer, _ in selected]}
+        subtypes = []
+        for subtype, (label, _) in SUBTYPES.get(category, {}).items():
+            matches = [(layer, layer["subtypes"][subtype]) for layer, _ in selected
+                       if subtype in layer.get("subtypes", {})]
+            if not matches:
+                continue
+            check_cancelled()
+            detail = output / subtype
+            detail.mkdir()
+            refs = []
+            for _, match in matches:
+                source_index = json.loads((stage / match["uri"]).read_text(encoding="utf-8"))
+                refs.append({"boundingVolume": source_index["root"]["boundingVolume"],
+                             "geometricError": source_index["geometricError"],
+                             "content": {"uri": "../../../" + match["uri"]}})
+            _write(detail / "tileset.json", _tileset_index(refs, out_format))
+            subtypes.append({"id": subtype, "name": label,
+                             "uri": f"tilesets/{category}/{subtype}/tileset.json",
+                             "layer_ids": [layer["id"] for layer, _ in matches],
+                             "count": sum(match["count"] for _, match in matches)})
+        if subtypes:
+            entry["subtypes"] = subtypes
+        entries.append(entry)
+    return entries
 
 
 def parse_bbox(value):
@@ -46,7 +96,7 @@ def _polygon_parts(geometry):
             yield from _polygon_parts(part)
 
 
-def _building_layer(path, directory, *, height_field, bbox, tile_size, out_format, building_style, workers):
+def _building_layer(path, directory, *, height_field, bbox, tile_size, out_format, building_style, workers, compression):
     import shapefile
     from pyproj import CRS, Transformer
     from shapely import force_2d, make_valid, transform
@@ -80,7 +130,9 @@ def _building_layer(path, directory, *, height_field, bbox, tile_size, out_forma
             -bound <= coord <= bound for coord, bound in zip(reader.bbox, (180, 90, 180, 90)))) else None
         if source_bbox is not None:
             stats["input_features"] = reader.numShapes
-        for row in reader.iterShapeRecords(fields=[matched], bbox=source_bbox):
+        for index, row in enumerate(reader.iterShapeRecords(fields=[matched], bbox=source_bbox)):
+            if index % 128 == 0:
+                check_cancelled()
             stats["bbox_candidates" if source_bbox is not None else "input_features"] += 1
             if row.shape.shapeType == 0:
                 stats["empty_geometry"] += 1
@@ -121,36 +173,41 @@ def _building_layer(path, directory, *, height_field, bbox, tile_size, out_forma
     if rings:
         started = perf_counter()
         result.update(build_features(rings, heights, str(directory), tile_size=tile_size,
-                                     out_format=out_format, building_style=building_style, workers=workers))
+                                     out_format=out_format, building_style=building_style, workers=workers,
+                                     compression=compression))
         result["mesh_seconds"] = round(perf_counter() - started, 3)
     return result
 
 
 def _generate(layers, stage, *, height_field, bbox, tile_size, out_format, building_style, workers, pack_cells,
-              grass_style, cesium_dir):
+              grass_style, cesium_dir, compression, published_dir=None):
     from osm_preview import write_preview
+    from scene_readme import write_scene_readme
 
     children = []
     summaries = []
     layer_reports = []
+    output_layers = []
     water_masks = tuple(path for role, path in layers if role == "water_area")
     for index, (role, path) in enumerate(layers, 1):
         print(f"图层 {index}/{len(layers)}：{ROLE_NAMES[role]} · {path.name}", flush=True)
         layer_id = f"{index:02d}-{role}"
         relative = f"layers/{layer_id}"
         directory = stage / relative
-        if role == "building":
-            stats = _building_layer(path, directory, height_field=height_field, bbox=bbox,
-                                    tile_size=tile_size, out_format=out_format,
-                                    building_style=building_style, workers=workers)
-        else:
-            from shp_scene_elements import DEFAULT_PACK_CELLS, build_layer
+        with scene_stage("layer", index=index, role=role, source=str(path)):
+            if role == "building":
+                stats = _building_layer(path, directory, height_field=height_field, bbox=bbox,
+                                        tile_size=tile_size, out_format=out_format,
+                                        building_style=building_style, workers=workers, compression=compression)
+            else:
+                from shp_scene_elements import DEFAULT_PACK_CELLS, build_layer
 
-            stats = build_layer(path, role, directory, tile_size=tile_size, out_format=out_format,
-                                clip_bbox=bbox, water_masks=water_masks if role in {"water_line", "green"} else (),
-                                pack_cells=DEFAULT_PACK_CELLS if pack_cells is None else pack_cells,
-                                grass_style=grass_style)
+                stats = build_layer(path, role, directory, tile_size=tile_size, out_format=out_format,
+                                    clip_bbox=bbox, water_masks=water_masks if role in {"water_line", "green"} else (),
+                                    pack_cells=DEFAULT_PACK_CELLS if pack_cells is None else pack_cells,
+                                    grass_style=grass_style, split_subtypes=True, workers=workers)
         stats = dict(stats or {})
+        scene_durations(stats, ("parse_seconds", "mesh_seconds"), index=index, role=role, source=str(path))
         layer_reports.append({"role": role, "source": str(path), **stats})
         file = directory / "tileset.json"
         if not file.is_file():
@@ -163,33 +220,41 @@ def _generate(layers, stage, *, height_field, bbox, tile_size, out_format, build
         count = stats.get("features", stats.get("feature_count", 0))
         summary = {"id": layer_id, "role": role, "name": f"{ROLE_NAMES[role]} · {path.stem}",
                    "count": count, "uri": uri}
+        if stats.get("subtypes"):
+            summary["subtypes"] = {key: {**info, "uri": f"{relative}/{info['uri']}"}
+                                   for key, info in stats["subtypes"].items()}
         if stats.get("surface_material"):
             summary["surface_material"] = stats["surface_material"]
         metadata = stats.get("metadata")
         if metadata and (directory / metadata).is_file():
             summary["metadata"] = f"{relative}/{metadata}"
         summaries.append(summary)
+        output_layers.append((role, path))
     if not children:
         raise ValueError("所有图层都没有可输出的要素")
-    regions = [child["boundingVolume"]["region"] for child in children]
-    union = [(min if i in (0, 1, 4) else max)(region[i] for region in regions) for i in range(6)]
-    error = max(child["geometricError"] for child in children)
-    _write(stage / "tileset.json", {"asset": {"version": "1.1" if out_format == "glb" else "1.0"},
-           "geometricError": error, "root": {"boundingVolume": {"region": union},
-           "geometricError": error, "refine": "ADD", "children": children}})
-    _write(stage / "scene_layers.json", {"layers": summaries})
+    with scene_stage("tileset_indexes"):
+        _write(stage / "tileset.json", _tileset_index(children, out_format))
+        categories = _write_category_indexes(stage, summaries, children, out_format)
     report = {"generator": "shp_city_scene", "version": 1, "clip_bbox": bbox, "altitude": "flat_ellipsoid",
               "format": out_format, "building_style": building_style, "grass_style": grass_style,
+              "building_compression": compression,
               "building_features": sum(s["count"] for s in summaries if s["role"] == "building"),
               "element_features": sum(s["count"] for s in summaries if s["role"] != "building"), "layers": layer_reports}
+    with scene_stage("lod"):
+        from shp_scene_lod import build_scene_lod
+
+        print("生成远近景 LOD…", flush=True)
+        report["lod"] = build_scene_lod(stage, output_layers, bbox=bbox, cesium_dir=cesium_dir,
+                                        published_dir=published_dir, height_field=height_field)
+        _write(stage / "scene_layers.json", {"layers": summaries, "categories": categories, "lod": report["lod"]})
     _write(stage / "scene_report.json", report)
-    write_preview(stage, cesium_dir=cesium_dir, title="SHP 城市场景预览")
+    with scene_stage("preview"):
+        write_preview(stage, cesium_dir=cesium_dir, title="SHP 城市场景预览", published_dir=published_dir)
+        write_scene_readme(stage, kind="shp", published_dir=published_dir)
     return report
 
 
-def build(layers, out_dir, *, height_field="Height", bbox=None, tile_size=256.0,
-          out_format="b3dm", building_style="white", workers=0, pack_cells=None,
-          grass_style="natural", cesium_dir=None):
+def _validate_layers(layers, bbox, grass_style, tile_size, pack_cells, out_format, building_style, workers):
     bbox = parse_bbox(bbox)
     grass_style = resolve_grass_style(grass_style)
     if not math.isfinite(tile_size) or tile_size <= 0:
@@ -211,22 +276,32 @@ def build(layers, out_dir, *, height_field="Height", bbox=None, tile_size=256.0,
         checked.append((role, path))
     if not checked:
         raise ValueError("请至少选择一个 SHP 图层")
-    output = Path(out_dir).absolute()
-    if output.name in ("", ".", "..") or output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
-        raise ValueError("请选择一个新的或空的输出目录，不会覆盖已有数据")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.staging-", dir=output.parent))
-    try:
-        result = _generate(checked, stage, height_field=height_field, bbox=bbox, tile_size=tile_size,
-                           out_format=out_format, building_style=building_style, workers=workers, pack_cells=pack_cells,
-                           grass_style=grass_style, cesium_dir=cesium_dir)
-        if output.exists():
-            output.rmdir()  # Refuse to remove files even if another process wrote here after validation.
-        stage.rename(output)
+    return checked, bbox, grass_style
+
+
+def build(layers, out_dir, *, height_field="Height", bbox=None, tile_size=256.0,
+          out_format="b3dm", building_style="white", workers=0, pack_cells=None,
+          grass_style="natural", cesium_dir=None, compression="meshopt"):
+    run = SceneRun(out_dir, "shp_city_scene")
+    with run.run():
+        with run.stage("validate"):
+            run.validate_output()
+            checked, bbox, grass_style = _validate_layers(layers, bbox, grass_style, tile_size, pack_cells,
+                                                          out_format, building_style, workers)
+            if compression not in {"none", "meshopt"}:
+                raise ValueError("建筑压缩必须为 meshopt 或 none")
+            if compression == "meshopt" and any(role == "building" for role, _ in checked):
+                from shp_meshopt import ensure_available
+                ensure_available()
+        with run.stage("build_scene"):
+            stage = run.make_staging()
+            stage.mkdir()
+            result = _generate(checked, stage, height_field=height_field, bbox=bbox, tile_size=tile_size,
+                               out_format=out_format, building_style=building_style, workers=workers, pack_cells=pack_cells,
+                               grass_style=grass_style, cesium_dir=cesium_dir, compression=compression,
+                               published_dir=run.output)
+        run.publish()
         return result
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
 
 
 def main():
@@ -241,17 +316,24 @@ def main():
     parser.add_argument("--building-style", choices=STYLES, default="white")
     parser.add_argument("--grass-style", choices=tuple(GRASS_STYLES), default="natural")
     parser.add_argument("--cesium-dir")
-    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=0, help="网格进程数，0 自动，1 串行")
+    parser.add_argument("--building-compression", choices=("meshopt", "none"), default="meshopt",
+                        help="建筑 Meshopt 无损压缩（默认）；none 兼容旧客户端")
     args = parser.parse_args()
     try:
-        report = build(args.layer, args.out, height_field=args.height_field, bbox=args.bbox,
-                       tile_size=args.tile_size, out_format=args.out_format, building_style=args.building_style,
-                       workers=args.workers, pack_cells=args.pack_cells, grass_style=args.grass_style,
-                       cesium_dir=args.cesium_dir)
+        with cli_cancellation():
+            report = build(args.layer, args.out, height_field=args.height_field, bbox=args.bbox,
+                           tile_size=args.tile_size, out_format=args.out_format, building_style=args.building_style,
+                           workers=args.workers, pack_cells=args.pack_cells, grass_style=args.grass_style,
+                           cesium_dir=args.cesium_dir, compression=args.building_compression)
+    except KeyboardInterrupt:
+        print("转换已取消", file=sys.stderr, flush=True)
+        return 130
     except (OSError, ValueError) as error:
         print(f"转换失败：{error}", file=sys.stderr, flush=True)
         return 1
     print(f"已生成 {Path(args.out) / 'tileset.json'}（建筑 {report['building_features']}，其他要素 {report['element_features']}）", flush=True)
+    print(f"远近景入口：{Path(args.out) / report['lod']['uri']}", flush=True)
     return 0
 
 

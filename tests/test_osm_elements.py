@@ -19,7 +19,7 @@ from osm_scene_elements import (COLORS, ROAD_COLORS, _append_facility, _append_p
                                  _ground_texture, build_elements)
 
 
-def sample_pbf(path, elements=True, building=False):
+def sample_pbf(path, elements=True, building=False, *, large_water=False):
     nodes = []
     ways = []
     relations = []
@@ -43,7 +43,9 @@ def sample_pbf(path, elements=True, building=False):
         way([(0, 2), (10, 2)], {"highway": "primary", "layer": "-1"})
         way([(0, 3), (10, 3)], {"railway": "rail", "tunnel": "yes"})
         way([(0, 5), (3, 5), (3, 8), (0, 8)], {"leisure": "park"}, True)
-        outer = way([(5, 5), (10, 5), (10, 10), (5, 10)], {"natural": "water"}, True)
+        water_edge = 20 if large_water else 10
+        outer = way([(5, 5), (water_edge, 5), (water_edge, water_edge), (5, water_edge)],
+                    {"natural": "water"}, True)
         inner = way([(6, 6), (7, 6), (7, 7), (6, 7)], {}, True)
         relations.append(osmium.osm.mutable.Relation(id=1, tags={"type": "multipolygon", "natural": "water"},
                                                     members=[("w", outer, "outer"), ("w", inner, "inner")]))
@@ -1003,11 +1005,22 @@ class OSMElementsTests(unittest.TestCase):
             for name, elements, building in (("combined", True, True), ("elements", True, False), ("buildings", False, True)):
                 with self.subTest(name=name):
                     pbf = base / (name + ".osm.pbf")
-                    sample_pbf(pbf, elements, building)
+                    sample_pbf(pbf, elements, building, large_water=True)
                     output = base / name
-                    scene.build(pbf, output, tile_size=10000, building_style="white", workers=1)
+                    report = scene.build(pbf, output, tile_size=10000, building_style="white", workers=1)
+                    from scene_run import LOG_NAME
+                    entries = [json.loads(line) for line in
+                               (output / LOG_NAME).read_text(encoding="utf-8").splitlines()]
+                    durations = {entry["stage"] + "_seconds": entry["duration_seconds"]
+                                 for entry in entries if entry["event"] == "phase_timing"}
+                    self.assertTrue(durations)
+                    for name, duration in durations.items():
+                        self.assertEqual(duration, report["elements"][name])
                     self.assertTrue((output / "tileset.json").is_file())
                     self.assertEqual((output / "elements" / "tileset.json").is_file(), elements)
+                    self.assertEqual(report["lod"]["mode"], "water_only" if elements else "detail_only")
+                    self.assertTrue((output / report["lod"]["uri"]).is_file())
+                    self.assertEqual((output / "tileset.water-lod.json").is_file(), elements)
                     manifest = json.loads((output / "osm_scene_manifest.json").read_text())
                     self.assertTrue(manifest)
 
