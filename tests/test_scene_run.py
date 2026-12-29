@@ -19,7 +19,8 @@ class SceneRunTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        # SceneRun resolves the output parent; TEMP may be a junction on CI.
+        self.root = Path(temp.name).resolve()
         self.output = self.root / "scene"
         self.source = self.root / "source.shp"
         self.source.touch()

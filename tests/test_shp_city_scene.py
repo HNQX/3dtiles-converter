@@ -15,7 +15,8 @@ class ShpCitySceneTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # Tile URIs resolve to physical paths, even when TEMP is a junction.
+        self.root = Path(self.temp.name).resolve()
 
     def shape(self, stem, kind, points, crs=4326):
         path = self.root / (stem + '.shp')
